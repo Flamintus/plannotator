@@ -43,6 +43,7 @@ export function createPiReviewLoop(input: {
 		hostToken: () => input.hostToken,
 		getServerPort: input.getServerPort,
 		...(input.messages !== undefined ? { messages: input.messages } : {}),
+		liveModeDefault: () => loadConfig().reviewLiveMode === true,
 	});
 }
 

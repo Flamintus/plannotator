@@ -52,6 +52,7 @@ import {
   markReviewSendsDelivered,
   markReviewSendsRead,
   liveReviewComment,
+  setReviewLiveMode,
   readReviewJournal,
   replyInReview,
   resolveReviewComment,
@@ -75,6 +76,7 @@ export const REVIEW_THREADS_PATH = "/api/threads";
 export const REVIEW_THREADS_SEND_PATH = "/api/threads/send";
 export const REVIEW_THREADS_RESOLVE_PATH = "/api/threads/resolve";
 export const REVIEW_THREADS_LIVE_PATH = "/api/threads/live";
+export const REVIEW_THREADS_LIVE_MODE_PATH = "/api/threads/live-mode";
 export const REVIEW_THREADS_REOPEN_PATH = "/api/threads/reopen";
 export const HOST_THREADS_PATH = "/api/host/threads";
 export const HOST_THREADS_REPLY_PATH = "/api/host/threads/reply";
@@ -102,6 +104,7 @@ const PATHS: ReadonlySet<string> = new Set([
   REVIEW_THREADS_SEND_PATH,
   REVIEW_THREADS_RESOLVE_PATH,
   REVIEW_THREADS_LIVE_PATH,
+  REVIEW_THREADS_LIVE_MODE_PATH,
   REVIEW_THREADS_REOPEN_PATH,
   HOST_THREADS_PATH,
   HOST_THREADS_REPLY_PATH,
@@ -183,6 +186,8 @@ export interface ReviewLoopOptions {
   messages?: readonly HostMessage[];
   /** How an agent is named on its replies ("Claude Code"); the core's plain name by default. */
   agentName?: (author: ReviewAgent) => string;
+  /** The Live mode by default (config `reviewLiveMode`), read each time; off when absent. */
+  liveModeDefault?: () => boolean;
   /** How often the journal and the host are looked at (default 1000 ms). */
   pollMs?: number;
   /** A write that failed after the answer went (a delivery's mark, an approval's close). */
@@ -274,6 +279,7 @@ export function createReviewLoop(options: ReviewLoopOptions): ReviewLoop {
     return on;
   };
   const busy = (): boolean => options.carrier()?.busy === true;
+  const liveModeDefault = (): boolean => options.liveModeDefault?.() === true;
   const how = (): ReviewReplyHow => (options.carrier()?.toolReply && options.reviewId ? plannotatorToolReplyHow(options.reviewId) : reviewCliHow(key!));
 
   const state = (): ReviewThreadsState => {
@@ -282,6 +288,7 @@ export function createReviewLoop(options: ReviewLoopOptions): ReviewLoop {
     const view = reviewJournalView(journal, {
       busy: (session) => session === to!.session && busy(),
       ...(options.agentName ? { agentName: options.agentName } : {}),
+      liveModeDefault: liveModeDefault(),
     });
     return {
       available: true,
@@ -442,9 +449,27 @@ export function createReviewLoop(options: ReviewLoopOptions): ReviewLoop {
     if (typeof body.live !== "boolean") return { status: 400, body: { error: "live: true, or false to turn it off." } };
     const { id, live } = body as { id: string; live: boolean };
     try {
-      const comment = await retryReviewJournalWrite(() => liveReviewComment(writing, { key: key! }, id, live));
+      const comment = await retryReviewJournalWrite(() => liveReviewComment(writing, { key: key! }, id, live, liveModeDefault()));
       push();
       return { status: 200, body: { comment, ...state() } };
+    } catch (error) {
+      return journalRefusal(error);
+    }
+  };
+
+  /**
+   * The person turns the review's Live mode on or off. The page sends the
+   * drafts waiting first, after warning the person, as one thread's Live does.
+   */
+  const handleLiveMode = async (body: unknown): Promise<HostControlAnswer> => {
+    if (!available()) return unavailable();
+    if (ending) return endedRefusal();
+    if (!isRecord(body) || typeof body.live !== "boolean") return { status: 400, body: { error: "live: true, or false to turn it off." } };
+    const live = body.live;
+    try {
+      await retryReviewJournalWrite(() => setReviewLiveMode(writing, ref!, live));
+      push();
+      return { status: 200, body: state() };
     } catch (error) {
       return journalRefusal(error);
     }
@@ -523,6 +548,7 @@ export function createReviewLoop(options: ReviewLoopOptions): ReviewLoop {
       if (request.method !== "POST") return { status: 405, body: { error: "Use POST." } };
       if (request.pathname === REVIEW_THREADS_REOPEN_PATH) return handleReopen();
       if (request.pathname === REVIEW_THREADS_LIVE_PATH) return handleLive(request.body);
+      if (request.pathname === REVIEW_THREADS_LIVE_MODE_PATH) return handleLiveMode(request.body);
       return request.pathname === REVIEW_THREADS_SEND_PATH ? handleSend(request.body) : handleResolve(request.body);
     },
     messages: () => (pushedMessages ? [...pushedMessages] : null),

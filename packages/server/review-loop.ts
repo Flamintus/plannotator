@@ -67,6 +67,7 @@ export function createServerReviewLoop(input: {
     ...(input.launch?.reopen === true && input.onReopen ? { onReopen: input.onReopen } : {}),
     ...(input.pageOpen ? { pageOpen: input.pageOpen } : {}),
     agentName: inboxAgentName,
+    liveModeDefault: () => loadConfig().reviewLiveMode === true,
   });
 }
 
