@@ -54,12 +54,14 @@ import {
   REVIEW_THREAD_VIEW_VERSION,
   isReviewLiveSettable,
   isReviewSendId,
+  REVIEW_LIVE_MODE_OFF,
   reviewDraftIsLive,
   reviewLiveThreads,
   reviewSendId,
   reviewSendStatus,
   reviewSendText,
   reviewThreadView,
+  type ReviewLiveModeNow,
   type ReviewReplyNode,
   type ReviewSendStatus,
   type ReviewThreadNode,
@@ -164,17 +166,26 @@ export function isInboxCommentLiveSettable(record: Pick<InboxAnnotationRecord, "
 
 /**
  * The live threads, by id: each sent comment or sub-thread the person turned
- * Live on (`live_at`, the store's `setAnnotationLive`), the review loop's rule
- * (review-threads.ts `reviewLiveThreads`). A sub-thread has its own Live. The
- * person's next replies in a live thread go on their own (`inboxCommentDraftIsLive`).
+ * Live on (`live_at`, the store's `setAnnotationLive`), or live by the
+ * thread's Live mode (`mode`, the store's `setThreadLiveMode`) unless turned
+ * Unlive since: the review loop's rule (review-threads.ts `reviewLiveThreads`).
+ * A sub-thread has its own Live. The person's next replies in a live thread
+ * go on their own (`inboxCommentDraftIsLive`).
  */
-export function inboxLiveCommentThreads(records: readonly Pick<InboxAnnotationRecord, "id" | "re" | "sent_reply_id" | "removed_at" | "live_at">[]): Set<string> {
-  return reviewLiveThreads(records);
+export function inboxLiveCommentThreads(
+  records: readonly Pick<InboxAnnotationRecord, "id" | "re" | "sent_reply_id" | "removed_at" | "live_at" | "unlive_at">[],
+  mode: ReviewLiveModeNow = REVIEW_LIVE_MODE_OFF,
+): Set<string> {
+  return reviewLiveThreads(records, mode);
 }
 
-/** Whether a draft goes on its own, as a `now` send, as soon as it is saved: a reply of the person's under a live thread. */
-export function inboxCommentDraftIsLive(draft: Pick<InboxAnnotationRecord, "re" | "sent_reply_id" | "removed_at">, live: ReadonlySet<string>): boolean {
-  return reviewDraftIsLive(draft, live);
+/** Whether a draft goes on its own, as a `now` send, as soon as it is saved (review-threads.ts `reviewDraftIsLive`): a reply under a live thread, or a new comment or sub-thread while the thread's Live mode is on. */
+export function inboxCommentDraftIsLive(
+  draft: Pick<InboxAnnotationRecord, "re" | "parent" | "sent_reply_id" | "removed_at">,
+  live: ReadonlySet<string>,
+  mode: ReviewLiveModeNow = REVIEW_LIVE_MODE_OFF,
+): boolean {
+  return reviewDraftIsLive(draft, live, mode);
 }
 
 /** The agent session a comment send goes to. */
@@ -353,6 +364,8 @@ export function inboxCommentThreadView(input: {
   agentReplies?: readonly InboxCommentReplyRecord[];
   sends?: readonly InboxCommentSend[];
   busy?: (session: string) => boolean;
+  /** The thread's Live mode in force (review-threads.ts `reviewLiveModeOf`); off when absent. */
+  liveMode?: ReviewLiveModeNow;
 }): InboxCommentThreadView {
   const agentReplies = input.agentReplies ?? [];
   return reviewThreadView(INBOX_COMMENT_READING, {
@@ -362,6 +375,7 @@ export function inboxCommentThreadView(input: {
     messages: inboxCommentWrites(input.messages, agentReplies),
     busy: input.busy,
     agentName: inboxAgentName,
+    liveMode: input.liveMode,
   });
 }
 

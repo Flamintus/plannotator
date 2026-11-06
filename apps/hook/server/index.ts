@@ -424,7 +424,7 @@ const rawArgs = process.argv.slice(2);
 {
   const args = rawArgs;
   if (args[0] === "threads" || args[0] === "reply") {
-    const deps = { dataDir: getPlannotatorDataDir(), cwd: process.env.PLANNOTATOR_CWD || process.cwd() };
+    const deps = { dataDir: getPlannotatorDataDir(), cwd: process.env.PLANNOTATOR_CWD || process.cwd(), liveModeDefault: loadConfig().reviewLiveMode === true };
     process.exit(await (args[0] === "threads" ? runThreadsCommand : runReplyCommand)(args.slice(1), deps));
   }
 }

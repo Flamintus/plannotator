@@ -423,6 +423,15 @@ export interface PlannotatorConfig {
    */
   experimental?: { decisionMode?: boolean; persistentComments?: boolean };
   /**
+   * The review loop's Live mode by default (experimental "persistent-comments"):
+   * every review starts in Live mode, every thread live and every new comment
+   * or sub-thread sent as soon as it is saved, until the person turns the
+   * review's own Live mode off. Off unless set. Read at each request
+   * (`loadConfig`) by the screens' server, the Inbox and `plannotator threads`;
+   * written by the Inbox's and the screens' Settings.
+   */
+  reviewLiveMode?: boolean;
+  /**
    * The Board's one-time first-visit dialog (approval "inbox-board", intro
    * amendment): `shownAt` once a page on this computer or the owner's phone
    * claimed it (or the Board reveal showed it)

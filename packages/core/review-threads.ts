@@ -18,8 +18,12 @@
  * - state: open once sent, resolved by the person, open again on a reply
  *   newer than the resolution (`reviewCommentState`);
  * - live threads: a sent comment or sub-thread the person turned Live on
- *   (its `live_at`, the last toggle winning); the person's next replies in it
- *   go on their own (`reviewLiveThreads`, `reviewDraftIsLive`);
+ *   (its `live_at`, the last toggle winning), or every thread while the
+ *   review's Live mode is on, but those the person turned Unlive since
+ *   (`unlive_at`); the person's next replies in a live thread go on their
+ *   own, and while the Live mode is on so does a new comment or sub-thread
+ *   (`reviewLiveModeOf`, `reviewLiveThreads`, `reviewLiveToggle`,
+ *   `reviewDraftGoesNow`, `reviewDraftIsLive`);
  * - statuses of what a send carried: pending, delivered, read, working,
  *   replied (`reviewSendStatus`);
  * - the thread model (`reviewThreads`), the text an agent reads of a send
@@ -84,6 +88,13 @@ export interface ReviewCommentFields {
    * or absent while off. Only the person sets or clears it; a send never does.
    */
   live_at?: string | null;
+  /**
+   * Unlive, turned off by the person while the review's Live mode was on:
+   * when; null or absent otherwise. It counts only against the Live mode in
+   * force since before it (`reviewLiveThreads`): turning the mode on again
+   * makes the thread live again.
+   */
+  unlive_at?: string | null;
 }
 
 /**
@@ -479,21 +490,102 @@ export function isReviewLiveSettable(record: Pick<ReviewCommentFields, "re" | "s
 }
 
 /**
- * The live threads, by id: each sent comment or sub-thread the person turned
- * Live on (`live_at`; the last toggle written wins, as the record holds it).
- * Chosen, never inferred: a send, `now` or a Finish, makes no thread live. A
- * sub-thread has its own Live, whatever its thread's. Under a live thread the
- * person's next replies go on their own (`reviewDraftIsLive`).
+ * A review's Live mode as the person last set it: on or off, and when.
+ * Absent, the review follows the default (config `reviewLiveMode`). Only the
+ * person sets it; no agent's tool writes it.
  */
-export function reviewLiveThreads(records: readonly Pick<ReviewCommentFields, "id" | "re" | "sent_reply_id" | "removed_at" | "live_at">[]): Set<string> {
+export interface ReviewLiveMode {
+  on: boolean;
+  at: string;
+}
+
+/**
+ * The Live mode in force over a review (`reviewLiveModeOf`): on or off, and
+ * since when a thread's Unlive counts against it (`""` when the mode comes
+ * from the default: every Unlive counts).
+ */
+export interface ReviewLiveModeNow {
+  on: boolean;
+  since: string;
+}
+
+/** No Live mode: each thread is live by its own Live alone. */
+export const REVIEW_LIVE_MODE_OFF: ReviewLiveModeNow = { on: false, since: "" };
+
+/**
+ * The Live mode in force: the one the person last set on the review, else the
+ * default. Turned on, it counts from that moment; from the default, from
+ * always.
+ */
+export function reviewLiveModeOf(mode: ReviewLiveMode | null | undefined, byDefault: boolean): ReviewLiveModeNow {
+  if (mode) return { on: mode.on, since: mode.on ? mode.at : "" };
+  return { on: byDefault, since: "" };
+}
+
+/**
+ * Whether a thread is live: the person turned it Live (`live_at`), or the
+ * review's Live mode is on and the person did not turn it Unlive since the
+ * mode came on (`unlive_at`). With the mode off, a thread turned Live by
+ * itself stays live and the others are not: each thread is back to its own.
+ */
+function isReviewThreadLive(record: Pick<ReviewCommentFields, "live_at" | "unlive_at">, mode: ReviewLiveModeNow): boolean {
+  if (typeof record.live_at === "string") return true;
+  if (!mode.on) return false;
+  return !(typeof record.unlive_at === "string" && record.unlive_at >= mode.since);
+}
+
+/**
+ * The live threads, by id: each sent comment or sub-thread live by its own
+ * Live or by the review's Live mode (`isReviewThreadLive`). Chosen, never
+ * inferred: a send, `now` or a Finish, makes no thread live. A sub-thread has
+ * its own Live, whatever its thread's. Under a live thread the person's next
+ * replies go on their own (`reviewDraftIsLive`).
+ */
+export function reviewLiveThreads(
+  records: readonly Pick<ReviewCommentFields, "id" | "re" | "sent_reply_id" | "removed_at" | "live_at" | "unlive_at">[],
+  mode: ReviewLiveModeNow = REVIEW_LIVE_MODE_OFF,
+): Set<string> {
   const live = new Set<string>();
-  for (const record of records) if (isReviewLiveSettable(record) && typeof record.live_at === "string") live.add(record.id);
+  for (const record of records) if (isReviewLiveSettable(record) && isReviewThreadLive(record, mode)) live.add(record.id);
   return live;
 }
 
-/** Whether a draft goes on its own, as a `now` send, as soon as it is saved: a reply of the person's under a live thread. */
-export function reviewDraftIsLive(draft: Pick<ReviewCommentFields, "re" | "sent_reply_id" | "removed_at">, live: ReadonlySet<string>): boolean {
-  return draft.sent_reply_id === null && draft.removed_at === null && isReviewCommentReply(draft) && live.has(draft.re!);
+/**
+ * What to write when the person turns a thread Live or Unlive, or null when
+ * it already is so: Live stamps `live_at`; Unlive clears it and, while the
+ * Live mode is on, stamps `unlive_at`, so that the mode leaves this thread
+ * out until it comes on again.
+ */
+export function reviewLiveToggle(
+  record: Pick<ReviewCommentFields, "live_at" | "unlive_at">,
+  live: boolean,
+  mode: ReviewLiveModeNow,
+  at: string,
+): { live_at: string | null; unlive_at: string | null } | null {
+  if (isReviewThreadLive(record, mode) === live) return null;
+  return live ? { live_at: at, unlive_at: null } : { live_at: null, unlive_at: mode.on ? at : null };
+}
+
+/**
+ * Whether a draft goes on its own, as a `now` send, as soon as it is saved:
+ * a reply under a live thread; a new comment or sub-thread while the
+ * review's Live mode is on. The one rule, for the records
+ * (`reviewDraftIsLive`) and for a client that holds a view.
+ */
+export function reviewDraftGoesNow(draft: { kind: "comment" | "sub-thread" | "reply"; threadLive: boolean; liveMode: boolean }): boolean {
+  return draft.kind === "reply" ? draft.threadLive : draft.liveMode;
+}
+
+/** Whether a draft record goes on its own as soon as it is saved (`reviewDraftGoesNow`): a reply under a live thread, or any new comment or sub-thread while the Live mode is on. */
+export function reviewDraftIsLive(
+  draft: Pick<ReviewCommentFields, "re" | "parent" | "sent_reply_id" | "removed_at">,
+  live: ReadonlySet<string>,
+  mode: ReviewLiveModeNow = REVIEW_LIVE_MODE_OFF,
+): boolean {
+  if (draft.sent_reply_id !== null || draft.removed_at !== null) return false;
+  const reply = isReviewCommentReply(draft);
+  const kind = reply ? "reply" : typeof draft.parent === "string" ? "sub-thread" : "comment";
+  return reviewDraftGoesNow({ kind, threadLive: reply && live.has(draft.re!), liveMode: mode.on });
 }
 
 /** What became of an element a send carried, as the person sees it: never words for the agent. */
@@ -901,7 +993,7 @@ export interface ReviewThreadNode<A = ReviewAnchor> extends Omit<ReviewThread<A>
   folded: boolean;
   /** A thread a send carried: what became of it. */
   status?: ReviewSendStatus;
-  /** The person turned Live on (`reviewLiveThreads`): their replies under it go on their own as they are saved. */
+  /** Live, by its own Live or by the review's Live mode (`reviewLiveThreads`): the person's replies under it go on their own as they are saved. */
   live: boolean;
   replies: ReviewReplyNode<A>[];
   /** The sub-threads on its own words. */
@@ -915,6 +1007,8 @@ export interface ReviewThreadView<A = ReviewAnchor> {
   round: number;
   /** The threads, oldest round first (the drafts after what was sent in the round under way), each sub-thread under the message it is on. */
   threads: ReviewThreadNode<A>[];
+  /** The review's Live mode is on (`reviewLiveModeOf`): every thread is live but those turned Unlive, and a new comment or sub-thread goes as soon as it is saved. */
+  live_mode: boolean;
 }
 
 /** An agent's name when the client names none of its own: its stored name, else its host, else "An agent". */
@@ -941,6 +1035,8 @@ export function reviewThreadView<R extends ReviewCommentFields, A>(
     messages?: readonly ReviewThreadMessage[];
     busy?: (session: string) => boolean;
     agentName?: (author: ReviewAgent) => string;
+    /** The review's Live mode in force (`reviewLiveModeOf`); off when absent. */
+    liveMode?: ReviewLiveModeNow;
   },
 ): ReviewThreadView<A> {
   const agentReplies = input.agentReplies ?? [];
@@ -949,7 +1045,8 @@ export function reviewThreadView<R extends ReviewCommentFields, A>(
   const agentName = input.agentName ?? plainAgentName;
   const threads = reviewThreads(read, input.records, agentReplies, sends, { drafts: true, messages });
   const sendsById = new Map(sends.map((send) => [send.id, send]));
-  const live = reviewLiveThreads(input.records);
+  const liveMode = input.liveMode ?? REVIEW_LIVE_MODE_OFF;
+  const live = reviewLiveThreads(input.records, liveMode);
   const answered = reviewCommentLastReplies([], agentReplies);
   const statusOf = (carrier: string, thread: string): { status?: ReviewSendStatus } => {
     const send = sendsById.get(carrier);
@@ -1011,7 +1108,7 @@ export function reviewThreadView<R extends ReviewCommentFields, A>(
     if (host && reachesTop(node)) host.sub_threads.push(node);
     else top.push(node);
   }
-  return { v: REVIEW_THREAD_VIEW_VERSION, round: reviewRoundNow(input.records, sends, messages), threads: top };
+  return { v: REVIEW_THREAD_VIEW_VERSION, round: reviewRoundNow(input.records, sends, messages), threads: top, live_mode: liveMode.on };
 }
 
 // ──────────── The review journal's records ────────────

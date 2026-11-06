@@ -39,7 +39,9 @@ import {
   isReviewSendId,
   reviewCommentId,
   reviewDraftIsLive,
+  reviewLiveModeOf,
   reviewLiveThreads,
+  reviewLiveToggle,
   reviewReplyId,
   reviewRoundNow,
   reviewSendId,
@@ -55,6 +57,7 @@ import {
   type ReviewAnchor,
   type ReviewComment,
   type ReviewEntryDetail,
+  type ReviewLiveMode,
   type ReviewReplyHow,
   type ReviewSend,
   type ReviewSendMode,
@@ -108,6 +111,8 @@ export interface ReviewJournalState {
   /** The agent's replies. */
   replies: ReviewAgentReply[];
   sends: ReviewSend[];
+  /** The review's Live mode as the person last set it (`setReviewLiveMode`); null while it follows the default (config `reviewLiveMode`). */
+  live_mode: ReviewLiveMode | null;
   /** When it was last written. */
   updated_at: string | null;
 }
@@ -190,7 +195,8 @@ type JournalLine =
   | { v: number; at: string; kind: "review"; id: string; record: { key: string; target: ReviewTarget; created_at: string } }
   | { v: number; at: string; kind: "comment"; id: string; record: ReviewComment }
   | { v: number; at: string; kind: "reply"; id: string; record: ReviewAgentReply }
-  | { v: number; at: string; kind: "send"; id: string; record: ReviewSend };
+  | { v: number; at: string; kind: "send"; id: string; record: ReviewSend }
+  | { v: number; at: string; kind: "mode"; id: string; record: ReviewLiveMode };
 
 const nullableText = (field: unknown) => field === null || typeof field === "string";
 const optionalNullableText = (field: unknown) => field === undefined || nullableText(field);
@@ -217,6 +223,7 @@ function isComment(value: unknown): value is ReviewComment {
     optionalNullableText(record.resolved_at) &&
     optionalNullableText(record.unanchored_at) &&
     optionalNullableText(record.live_at) &&
+    optionalNullableText(record.unlive_at) &&
     (record.re === undefined || typeof record.re === "string") &&
     (record.parent === undefined || typeof record.parent === "string")
   );
@@ -232,6 +239,12 @@ function isAgentReply(value: unknown): value is ReviewAgentReply {
   if (!value || typeof value !== "object") return false;
   const record = value as Record<string, unknown>;
   return isReviewReplyId(record.id) && [record.re, record.text, record.created_at].every((field) => typeof field === "string") && isAgent(record.from);
+}
+
+function isLiveMode(value: unknown): value is ReviewLiveMode {
+  if (!value || typeof value !== "object") return false;
+  const record = value as Record<string, unknown>;
+  return typeof record.on === "boolean" && typeof record.at === "string";
 }
 
 function isSend(value: unknown): value is ReviewSend {
@@ -279,15 +292,25 @@ function stateOf(key: string, lines: readonly JournalLine[]): ReviewJournalState
   const comments = new Map<string, ReviewComment>();
   const replies = new Map<string, ReviewAgentReply>();
   const sends = new Map<string, ReviewSend>();
+  let liveMode: ReviewLiveMode | null = null;
   for (const line of lines) {
     if (line.kind === "review" && isTarget(line.record?.target)) target = line.record.target;
+    else if (line.kind === "mode" && isLiveMode(line.record)) liveMode = line.record;
     else if (line.kind === "comment" && isComment(line.record)) comments.set(line.id, line.record);
     else if (line.kind === "reply" && isAgentReply(line.record)) replies.set(line.id, line.record);
     else if (line.kind === "send" && isSend(line.record)) sends.set(line.id, line.record);
   }
   // A comment marked sent by a send whose own line never landed is a draft again.
   const landed = (record: ReviewComment) => (record.sent_reply_id !== null && !sends.has(record.sent_reply_id) ? { ...record, sent_reply_id: null } : record);
-  return { key, target, comments: [...comments.values()].map(landed), replies: [...replies.values()], sends: [...sends.values()], updated_at: lines.at(-1)?.at ?? null };
+  return {
+    key,
+    target,
+    comments: [...comments.values()].map(landed),
+    replies: [...replies.values()],
+    sends: [...sends.values()],
+    live_mode: liveMode,
+    updated_at: lines.at(-1)?.at ?? null,
+  };
 }
 
 /** A review as its journal holds it, or null when it has none. Takes no lock. */
@@ -502,7 +525,7 @@ function locked<T>(
 }
 
 function empty(key: string): ReviewJournalState {
-  return { key, target: null, comments: [], replies: [], sends: [], updated_at: null };
+  return { key, target: null, comments: [], replies: [], sends: [], live_mode: null, updated_at: null };
 }
 
 // ──────────── The person's side ────────────
@@ -661,33 +684,64 @@ export function resolveReviewComment(options: ReviewJournalOptions, ref: ReviewJ
 
 /**
  * The person turns Live on (`live`) or off on a sent comment or sub-thread:
- * the comment's line again with `live_at` stamped or cleared, the last one
- * written winning. Under a live thread the person's replies go on their own
- * as they are saved (`reviewJournalGoesNow`). Only the person: no agent's
- * command writes this. A draft or a reply is refused; nothing is written when
- * it is already so.
+ * the comment's line again with `live_at` and `unlive_at` as the core's
+ * `reviewLiveToggle` says, against the review's Live mode in force
+ * (`liveModeDefault`: config `reviewLiveMode`), the last one written winning.
+ * Under a live thread the person's replies go on their own as they are saved
+ * (`reviewJournalGoesNow`). Only the person: no agent's command writes this.
+ * A draft or a reply is refused; nothing is written when it is already so.
  */
-export function liveReviewComment(options: ReviewJournalOptions, ref: ReviewJournalRef, id: string, live: boolean): ReviewComment {
+export function liveReviewComment(options: ReviewJournalOptions, ref: ReviewJournalRef, id: string, live: boolean, liveModeDefault = false): ReviewComment {
   return write(options, ref, (state, at) => {
     const review = state ?? empty(keyOf(ref));
     const record = review.comments.find((comment) => comment.id === id && comment.removed_at === null);
     if (!record) throw new ReviewJournalError("not_found", `No comment or sub-thread ${id}.`);
     if (isReviewCommentReply(record)) throw new ReviewJournalError("invalid", `${id} is a reply: Live is turned on or off on the comment or sub-thread it is under (${record.re}).`);
     if (!isReviewLiveSettable(record)) throw new ReviewJournalError("conflict", `${id} is not sent yet: Live is turned on once it is sent.`);
-    if ((typeof record.live_at === "string") === live) return { lines: [], result: record };
-    const next = { ...record, live_at: live ? at : null, updated_at: at };
+    const fields = reviewLiveToggle(record, live, reviewLiveModeOf(review.live_mode, liveModeDefault), at);
+    if (!fields) return { lines: [], result: record };
+    const next = { ...record, ...fields, updated_at: at };
     return { lines: [{ kind: "comment", id, record: next }], result: next };
   });
 }
 
 /**
- * Whether the person's comment just written goes on its own, now, as a `now`
- * send: a draft reply under a live thread (the core's `reviewDraftIsLive` over
- * `reviewLiveThreads`). The client that wrote it sends it at once by its own
- * `now` send; nothing here sends it.
+ * The person turns the review's Live mode on or off: every thread live but
+ * those turned Unlive since, and a new comment or sub-thread going as soon
+ * as it is saved (the core's `reviewLiveModeOf`); off, each thread is back to
+ * its own Live. A `mode` line, the last one written winning over the default
+ * (config `reviewLiveMode`). Nothing here sends the drafts waiting: the
+ * client sends them first, as it does for one thread's Live. Only the person.
  */
-export function reviewJournalGoesNow(state: ReviewJournalState | null, comment: Pick<ReviewComment, "re" | "sent_reply_id" | "removed_at">): boolean {
-  return reviewDraftIsLive(comment, reviewLiveThreads(state?.comments ?? []));
+export function setReviewLiveMode(options: ReviewJournalOptions, ref: ReviewJournalRef, on: boolean): ReviewLiveMode {
+  return write(options, ref, (state, at) => {
+    if (state === null && !("target" in ref)) throw new ReviewJournalError("not_found", `No review ${keyOf(ref)}.`);
+    if (state?.live_mode && state.live_mode.on === on) return { lines: [], result: state.live_mode };
+    const mode: ReviewLiveMode = { on, at };
+    return { lines: [{ kind: "mode", id: keyOf(ref), record: mode }], result: mode };
+  });
+}
+
+/**
+ * Whether the person's comment just written goes on its own, now, as a `now`
+ * send: a draft reply under a live thread, or a new comment or sub-thread
+ * while the review's Live mode is on (the core's `reviewDraftIsLive` over
+ * `reviewLiveThreads`; `liveModeDefault`: config `reviewLiveMode`). The
+ * client that wrote it sends it at once by its own `now` send; nothing here
+ * sends it.
+ */
+export function reviewJournalGoesNow(
+  state: ReviewJournalState | null,
+  comment: Pick<ReviewComment, "re" | "parent" | "sent_reply_id" | "removed_at">,
+  liveModeDefault = false,
+): boolean {
+  const mode = reviewLiveModeOf(state?.live_mode, liveModeDefault);
+  return reviewDraftIsLive(comment, reviewLiveThreads(state?.comments ?? [], mode), mode);
+}
+
+/** Whether a thread is live now: by its own Live, or by the review's Live mode in force (`liveModeDefault`: config `reviewLiveMode`). */
+export function reviewJournalThreadLive(state: ReviewJournalState | null, id: string, liveModeDefault = false): boolean {
+  return reviewLiveThreads(state?.comments ?? [], reviewLiveModeOf(state?.live_mode, liveModeDefault)).has(id);
 }
 
 /**
@@ -882,12 +936,13 @@ export function replyInReview(
  */
 export function reviewJournalView(
   state: ReviewJournalState | null,
-  options: { sent?: boolean; busy?: (session: string) => boolean; agentName?: (author: ReviewAgent) => string } = {},
+  options: { sent?: boolean; busy?: (session: string) => boolean; agentName?: (author: ReviewAgent) => string; liveModeDefault?: boolean } = {},
 ): ReviewThreadView {
   const review = state ?? empty("");
-  const { sent, ...view } = options;
+  const { sent, liveModeDefault, ...view } = options;
   const records = sent ? review.comments.filter((record) => record.sent_reply_id !== null) : review.comments;
-  return reviewThreadView(REVIEW_COMMENT_READING, { records, agentReplies: review.replies, sends: review.sends, ...view });
+  const liveMode = reviewLiveModeOf(review.live_mode, liveModeDefault ?? false);
+  return reviewThreadView(REVIEW_COMMENT_READING, { records, agentReplies: review.replies, sends: review.sends, ...view, liveMode });
 }
 
 /** What the agent reads of these sends (oldest first), the person's words first, then how to answer (`how`); each comment with the lines its client wrote under it (`notes`). */

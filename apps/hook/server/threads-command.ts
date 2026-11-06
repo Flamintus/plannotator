@@ -22,6 +22,11 @@
  *   (`now`: a reply under a live thread): the client then sends it at once by
  *   its own `send` of mode `now`, hands the agent its line and marks it
  *   `delivered`; the CLI never sends it itself.
+ * - Live mode: `threads live-mode on|off` turns the review's Live mode on or
+ *   off (every thread live but those turned Unlive since, and a new comment
+ *   or sub-thread going as soon as it is saved: `comment` then says `now`).
+ *   The client sends the drafts waiting before it turns the mode on. The
+ *   default is config `reviewLiveMode` (`liveModeDefault`).
  *
  * Unreleased (HIDDEN_SUBCOMMANDS): nothing calls them until a client does.
  * stdout carries the result only (one JSON value for a client's action); a
@@ -48,10 +53,12 @@ import {
   reviewJournalAgentRead,
   reviewJournalGoesNow,
   reviewJournalKey,
+  reviewJournalThreadLive,
   reviewJournalView,
   reviewJournalWakeText,
   reviewTargetLine,
   sendReviewComments,
+  setReviewLiveMode,
   writeReviewComment,
   type ReviewCommentInput,
   type ReviewJournalRef,
@@ -61,7 +68,7 @@ import {
 import { resolve } from "node:path";
 import { THREADS_COMMAND_USAGE } from "./cli";
 
-/** The actions a client calls: `plannotator threads <action> [<json> | -]`, and `threads live <comment-id> on|off`. */
+/** The actions a client calls: `plannotator threads <action> [<json> | -]`, `threads live <comment-id> on|off` and `threads live-mode on|off`. */
 export const THREADS_CLIENT_ACTIONS = ["view", "comment", "remove", "resolve", "reopen", "anchor", "send", "delivered", "close"] as const;
 type ThreadsAction = (typeof THREADS_CLIENT_ACTIONS)[number];
 
@@ -79,6 +86,8 @@ export interface ThreadsCommandDeps {
   err?: (text: string) => void;
   /** Tests: the clock. */
   now?: () => number;
+  /** The review loop's Live mode by default (config `reviewLiveMode`); off when absent. */
+  liveModeDefault?: boolean;
 }
 
 async function readStdin(stream: ReadableStream<Uint8Array>): Promise<string | null> {
@@ -151,6 +160,7 @@ export async function runThreadsCommand(argv: readonly string[], deps: ThreadsCo
       return 0;
     }
     if (argv[0] === "live") return liveAction(argv.slice(1), deps, io);
+    if (argv[0] === "live-mode") return liveModeAction(argv.slice(1), deps, io);
     if ((THREADS_CLIENT_ACTIONS as readonly string[]).includes(argv[0] ?? "")) return clientAction(argv[0] as ThreadsAction, argv.slice(1), deps, io);
     let key: string | null = null;
     let json = false;
@@ -271,8 +281,28 @@ async function liveAction(argv: readonly string[], deps: ThreadsCommandDeps, io:
   if (flag && rest.length > (rest[0]!.includes("=") ? 1 : 2)) throw new Usage("live: --review <key>, or one JSON object, not both.");
   const args = flag ? { review: flagValue(rest, 0, "--review") } : await jsonArgs("live", rest, deps);
   const ref = refOf(args, deps.cwd);
-  const comment = liveReviewComment({ dataDir: deps.dataDir, now: deps.now }, ref, id, state === "on");
-  io.out(JSON.stringify({ review: keyOfRef(ref), comment, live: typeof comment.live_at === "string" }));
+  const byDefault = deps.liveModeDefault ?? false;
+  const comment = liveReviewComment({ dataDir: deps.dataDir, now: deps.now }, ref, id, state === "on", byDefault);
+  const review = keyOfRef(ref);
+  io.out(JSON.stringify({ review, comment, live: reviewJournalThreadLive(readReviewJournal(deps.dataDir, { key: review }), id, byDefault) }));
+  return 0;
+}
+
+/**
+ * `threads live-mode on|off [<json> | - | --review <key>]`: the review's Live
+ * mode on or off, named as for any client action or by `--review <key>`.
+ * Out: `{ review, live_mode }`. The drafts waiting are the client's to send
+ * first: nothing here sends them.
+ */
+async function liveModeAction(argv: readonly string[], deps: ThreadsCommandDeps, io: Io): Promise<number> {
+  const [state, ...rest] = argv;
+  if (state !== "on" && state !== "off") throw new Usage(`live-mode on|off: on or off, not ${state === undefined ? "nothing" : JSON.stringify(state)}.`);
+  const flag = rest[0] === "--review" || rest[0]?.startsWith("--review=") === true;
+  if (flag && rest.length > (rest[0]!.includes("=") ? 1 : 2)) throw new Usage("live-mode: --review <key>, or one JSON object, not both.");
+  const args = flag ? { review: flagValue(rest, 0, "--review") } : await jsonArgs("live-mode", rest, deps);
+  const ref = refOf(args, deps.cwd);
+  const mode = setReviewLiveMode({ dataDir: deps.dataDir, now: deps.now }, ref, state === "on");
+  io.out(JSON.stringify({ review: keyOfRef(ref), live_mode: mode.on }));
   return 0;
 }
 
@@ -285,12 +315,16 @@ async function clientAction(action: ThreadsAction, argv: readonly string[], deps
     switch (action) {
       case "view": {
         const state = readReviewJournal(deps.dataDir, ref);
-        return { review, target: state?.target ?? ("target" in ref ? ref.target : null), view: reviewJournalView(state, { agentName: inboxAgentName }) };
+        return {
+          review,
+          target: state?.target ?? ("target" in ref ? ref.target : null),
+          view: reviewJournalView(state, { agentName: inboxAgentName, liveModeDefault: deps.liveModeDefault ?? false }),
+        };
       }
       case "comment": {
         const comment = writeReviewComment(options, ref, args as unknown as ReviewCommentInput);
-        // A reply under a live thread goes now: the client sends it at once by its own `send` of mode `now`.
-        return { review, comment, now: reviewJournalGoesNow(readReviewJournal(deps.dataDir, { key: review }), comment) };
+        // A reply under a live thread, or a new comment or sub-thread in Live mode, goes now: the client sends it at once by its own `send` of mode `now`.
+        return { review, comment, now: reviewJournalGoesNow(readReviewJournal(deps.dataDir, { key: review }), comment, deps.liveModeDefault ?? false) };
       }
       case "remove":
         return { review, removed: removeReviewComment(options, ref, idOf(args)) };

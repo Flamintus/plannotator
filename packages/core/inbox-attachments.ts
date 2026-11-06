@@ -231,6 +231,13 @@ export interface InboxAnnotationRecord {
    */
   live_at?: string | null;
   /**
+   * A sent comment or sub-thread the person turned Unlive while its thread's
+   * Live mode was on: when; null or absent otherwise. It keeps the thread out
+   * of that Live mode until the mode comes on again (additive; experimental
+   * "persistent-comments", review-threads.ts `reviewLiveThreads`).
+   */
+  unlive_at?: string | null;
+  /**
    * The person's reply under a sent comment: that comment's id (additive;
    * experimental "persistent-comments", inbox-comment-threads.ts). A draft
    * until a Send carries it, like any comment; its target and anchor are the
