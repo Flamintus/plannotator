@@ -23,6 +23,7 @@ export const REVIEW_THREADS_URL = '/api/threads';
 export const REVIEW_THREADS_SEND_URL = '/api/threads/send';
 export const REVIEW_THREADS_RESOLVE_URL = '/api/threads/resolve';
 export const REVIEW_THREADS_LIVE_URL = '/api/threads/live';
+export const REVIEW_THREADS_LIVE_MODE_URL = '/api/threads/live-mode';
 export const REVIEW_THREADS_REOPEN_URL = '/api/threads/reopen';
 
 /** What a send did: its id and round when it went, or why it did not. */
@@ -106,6 +107,10 @@ export interface ReviewLoop {
   resolve: (id: string, resolved: boolean) => Promise<{ ok: boolean; error?: string }>;
   /** Live on or off on a sent comment or sub-thread: under a live thread the person's replies go on their own. */
   setLive: (id: string, live: boolean) => Promise<{ ok: boolean; error?: string }>;
+  /** The review's Live mode is on (the view's `live_mode`): every thread live but those turned Unlive, and a new comment or sub-thread goes as soon as it is saved. */
+  liveMode: boolean;
+  /** The review's Live mode on or off. The page sends the drafts waiting first, as one thread's Live does. */
+  setLiveMode: (live: boolean) => Promise<{ ok: boolean; error?: string }>;
   /**
    * Takes up the review the person ended here (its decision was reopenable):
    * the server decides again and tells the agent. `final`: it can no longer be
@@ -242,6 +247,7 @@ export function useReviewLoop(options: { enabled: boolean }): ReviewLoop {
   }, [receive]);
   const resolve = useCallback((id: string, resolved: boolean) => write(REVIEW_THREADS_RESOLVE_URL, { id, resolved }), [write]);
   const setLive = useCallback((id: string, live: boolean) => write(REVIEW_THREADS_LIVE_URL, { id, live }), [write]);
+  const setLiveMode = useCallback((live: boolean) => write(REVIEW_THREADS_LIVE_MODE_URL, { live }), [write]);
 
   const reopen = useCallback(async (): Promise<{ ok: boolean; error?: string; final?: boolean }> => {
     let response: Response;
@@ -279,6 +285,8 @@ export function useReviewLoop(options: { enabled: boolean }): ReviewLoop {
     canRetry,
     resolve,
     setLive,
+    liveMode: enabled && state?.view.live_mode === true,
+    setLiveMode,
     reopen,
     isNew,
     markSeen,

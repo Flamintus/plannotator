@@ -150,7 +150,7 @@ export async function startGoalSetupServer(
                 diffOptions?: Record<string, unknown>;
                 theme?: Record<string, unknown>;
                 favicon?: FaviconStyle;
-                conventionalComments?: boolean;
+                conventionalComments?: boolean; reviewLiveMode?: unknown;
                 conventionalLabels?: unknown[] | null;
               };
               const toSave: Record<string, unknown> = {};
@@ -169,6 +169,7 @@ export async function startGoalSetupServer(
               if (body.conventionalComments !== undefined) {
                 toSave.conventionalComments = body.conventionalComments;
               }
+              if (typeof body.reviewLiveMode === "boolean") toSave.reviewLiveMode = body.reviewLiveMode;
               if (body.conventionalLabels !== undefined) {
                 toSave.conventionalLabels = body.conventionalLabels;
               }

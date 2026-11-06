@@ -277,7 +277,7 @@ import { useAnnotationJump } from './hooks/useAnnotationJump';
 import { planRevisionBlocker, usePlanRevisions, type PlanRevisionSnapshot } from './hooks/usePlanRevisions';
 import { useReviewLoop } from './hooks/useReviewLoop';
 import { useReviewLoopPanel } from './components/ReviewLoopPanel';
-import { mergeHostMessages, reviewLoopCommentInputs, reviewLoopEndState, withoutSent, type ReviewLoopCommentInput } from './reviewLoop';
+import { mergeHostMessages, reviewLoopCommentInputs, reviewLoopDraftGoesNow, reviewLoopEndState, withoutSent, type ReviewLoopCommentInput } from './reviewLoop';
 import type { ReviewAnchor, ReviewThreadNode } from '@plannotator/core/review-threads';
 import { AgentNudgeBanner } from './components/AgentNudgeBanner';
 import { useDocumentWebMcp } from './webmcp/useDocumentWebMcp';
@@ -596,6 +596,8 @@ const App: React.FC = () => {
   const [showExport, setShowExport] = useState(false);
   const [showImport, setShowImport] = useState(false);
   const [showExitWarning, setShowExitWarning] = useState(false);
+  /** The drafts turning the Live mode on would send first, while the person decides; null when nothing is asked. */
+  const [liveModeAsk, setLiveModeAsk] = useState<number | null>(null);
   const [showSourceFileEditWarning, setShowSourceFileEditWarning] = useState(false);
   const [sourceFileEditWarningAction, setSourceFileEditWarningAction] = useState<SourceFileEditWarningAction>('send-feedback');
   const sourceFileEditWarningContinuationRef = useRef<(() => void | Promise<void>) | null>(null);
@@ -4872,6 +4874,41 @@ const App: React.FC = () => {
     if (result.ok) annotationHistory.clear();
     return result;
   };
+  /** Every comment draft of the review, on every document, sent at once (the round stays open): what turning the Live mode on sends first. */
+  const sendAllReviewDraftsNow = async () => {
+    const comments = reviewCommentsOf(reviewDraftGroups());
+    if (comments.length === 0) return null;
+    const result = await reviewLoop.send({ mode: 'now', comments });
+    if (result.ok) annotationHistory.clear();
+    return result;
+  };
+  const turnLiveMode = async (on: boolean) => {
+    const result = await reviewLoop.setLiveMode(on);
+    if (!result.ok) toast.error(on ? 'Live mode not turned on' : 'Live mode not turned off', { description: result.error });
+  };
+  /**
+   * The review's Live mode switch: off at once; on at once when no draft
+   * waits, else after the person agrees that the drafts waiting go now, as
+   * one thread's Live sends its drafts first.
+   */
+  const toggleLiveMode = () => {
+    if (reviewLoop.liveMode) {
+      void turnLiveMode(false);
+      return;
+    }
+    const waiting = reviewCommentsOf(reviewDraftGroups()).length;
+    if (waiting === 0) void turnLiveMode(true);
+    else setLiveModeAsk(waiting);
+  };
+  const confirmLiveMode = async () => {
+    setLiveModeAsk(null);
+    const sent = await sendAllReviewDraftsNow();
+    if (sent && !sent.ok) {
+      toast.error('Drafts not sent', { description: `${sent.error ?? ''} Live mode stays off.`.trim() });
+      return;
+    }
+    await turnLiveMode(true);
+  };
 
   const handleDeny = async (): Promise<boolean> => {
     setIsSubmitting(true);
@@ -5328,6 +5365,16 @@ const App: React.FC = () => {
         beforeSelection,
         afterSelection: selectionRef.current,
       });
+    }
+    // Under the review loop, a draft that goes on its own goes now: a reply under a live thread, or any new comment or sub-thread in Live mode.
+    if (reviewLoop.available && isHumanHistoryMutation(stamped)) {
+      const byId = new Map(annotationsRef.current.map((annotation) => [annotation.id, annotation] as const));
+      for (const annotation of allAnnotations) if (!byId.has(annotation.id)) byId.set(annotation.id, annotation);
+      if (reviewLoopDraftGoesNow(stamped, { index: reviewLoop.index, byId, liveMode: reviewLoop.liveMode })) {
+        void sendReviewDraftsNow([stamped]).then((result) => {
+          if (result && !result.ok) toast.error(`Not sent: ${result.error}`);
+        });
+      }
     }
     // Annotation activity keeps the HTML-surface preferences alive: re-stamp
     // the input method and chrome records so they only expire for users who
@@ -7298,6 +7345,14 @@ const App: React.FC = () => {
               onSelect: () => openCompactPlanSurface('ai'),
             }]
           : []),
+        ...(reviewLoop.available && !goalSetupMode && !documentReadOnly && !submitted
+          ? [{
+              id: 'live-mode' as const,
+              label: reviewLoop.liveMode ? 'Turn Live mode off' : 'Turn Live mode on',
+              subtitle: reviewLoop.liveMode ? 'New comments go as they are saved' : undefined,
+              onSelect: toggleLiveMode,
+            }]
+          : []),
         ...(compactReviewActions.length > 0
           ? [{
               id: 'review' as const,
@@ -7896,6 +7951,7 @@ const App: React.FC = () => {
           canShareCurrentSession={canShareCurrentSession}
           questionProgress={headerQuestionProgress}
           reviewRound={reviewLoop.available ? reviewLoop.index.count ?? undefined : undefined}
+          reviewLiveMode={reviewLoop.available && !documentReadOnly && !submitted ? { on: reviewLoop.liveMode, onToggle: toggleLiveMode } : undefined}
           annotateDecision={annotateMode ? annotateDecision : undefined}
           planDecision={annotateMode ? undefined : planDecision}
           callbackConfig={callbackConfig}
@@ -8635,6 +8691,19 @@ const App: React.FC = () => {
             content would be lost. The approve flavour is gone: approving away
             feedback is now the explicit discard menu item with its own
             confirm inside the decision control. */}
+        <ConfirmDialog
+          isOpen={liveModeAsk !== null}
+          onClose={() => setLiveModeAsk(null)}
+          onConfirm={() => void confirmLiveMode()}
+          title="Turn Live mode on?"
+          message={<>{liveModeAsk} draft{liveModeAsk === 1 ? '' : 's'} waiting will be sent now.</>}
+          subMessage="Then every thread is live, and each new comment goes as soon as it is saved."
+          confirmText="Send and turn on"
+          cancelText="Cancel"
+          variant="warning"
+          showCancel
+        />
+
         <ConfirmDialog
           isOpen={showExitWarning}
           onClose={() => setShowExitWarning(false)}

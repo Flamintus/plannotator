@@ -23,6 +23,8 @@ import type { InboxCommentSendStatus } from '@plannotator/core/inbox-comment-sen
 import { findPassage, type TextPassage } from '@plannotator/core/passage';
 import type { InboxAnnotationRecord } from '@plannotator/core/inbox-types';
 import type { ReviewThreadNode, ReviewThreadView } from '@plannotator/core/review-threads';
+/** The core's rule of what goes on its own as soon as it is saved, for the screens, which reach the core through this package. */
+export { reviewDraftGoesNow } from '@plannotator/core/review-threads';
 import { AnnotationType } from '../../types';
 import type { PassageMark } from '../../utils/passageSelection';
 

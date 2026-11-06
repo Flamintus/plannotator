@@ -1054,6 +1054,10 @@ export function getServerConfig(
   gitUser?: string;
   conventionalComments?: boolean;
   conventionalLabels?: CCLabelConfig[] | null;
+  /** The review loop's Live mode by default (always explicit). */
+  reviewLiveMode: boolean;
+  /** Experimental "persistent-comments" is on: the review loop's settings show. */
+  persistentComments: boolean;
   agentTerminalSide?: PlannotatorConfig["agentTerminalSide"];
   agentTerminalDefaultAgent?: string;
   agentSwitch?: AgentSwitchConfigValue;
@@ -1091,6 +1095,8 @@ export function getServerConfig(
     gitUser: gitUser ?? undefined,
     ...(cfg.conventionalComments !== undefined && { conventionalComments: cfg.conventionalComments }),
     ...(cfg.conventionalLabels !== undefined && { conventionalLabels: cfg.conventionalLabels }),
+    reviewLiveMode: cfg.reviewLiveMode === true,
+    persistentComments: resolveExperimental(cfg, "persistent-comments"),
     ...(isAgentTerminalSide(cfg.agentTerminalSide) && { agentTerminalSide: cfg.agentTerminalSide }),
     ...(typeof cfg.agentTerminalDefaultAgent === "string" &&
       cfg.agentTerminalDefaultAgent !== "" && {

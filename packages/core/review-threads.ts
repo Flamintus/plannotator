@@ -1007,8 +1007,12 @@ export interface ReviewThreadView<A = ReviewAnchor> {
   round: number;
   /** The threads, oldest round first (the drafts after what was sent in the round under way), each sub-thread under the message it is on. */
   threads: ReviewThreadNode<A>[];
-  /** The review's Live mode is on (`reviewLiveModeOf`): every thread is live but those turned Unlive, and a new comment or sub-thread goes as soon as it is saved. */
-  live_mode: boolean;
+  /**
+   * The review's Live mode is on (`reviewLiveModeOf`): every thread is live
+   * but those turned Unlive, and a new comment or sub-thread goes as soon as
+   * it is saved. Always written; absent (a view from before it) reads as off.
+   */
+  live_mode?: boolean;
 }
 
 /** An agent's name when the client names none of its own: its stored name, else its host, else "An agent". */

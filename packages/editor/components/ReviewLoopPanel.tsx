@@ -96,7 +96,7 @@ export interface ReviewLoopPanelInput {
   /** The person's name on the cards they write. */
   person: string;
   readOnly: boolean;
-  /** Adds the person's draft to the page (a reply or a sub-thread), painted when `paint`. */
+  /** Adds the person's draft to the page (a reply or a sub-thread), painted when `paint`; the page sends it now when it goes on its own (`reviewLoopDraftGoesNow`). */
   addDraft: (annotation: Annotation, paint: boolean) => void;
   /** Sends these drafts alone, at once (the round stays open). */
   sendNow: (drafts: readonly Annotation[]) => Promise<ReviewLoopSendResult | null>;
@@ -220,13 +220,11 @@ export function useReviewLoopPanel(input: ReviewLoopPanelInput): ReviewLoopPanel
     }
     const annotation = buildReplyAnnotation(parent, { id: generateId('reply'), text: words.text, createdA: Date.now(), author: person, mentions: words.mentions });
     const top = index.elements.get(thread)?.top.id;
+    // Saved as a draft; under a live thread it goes now (the page's `addDraft`: reviewLoopDraftGoesNow).
     addDraft(annotation, !!top && held.has(top) && annotationOwnsHighlight(annotation));
     lookAt(parentId);
-    // A live thread (the person turned Live on; the view's `live`, the core's rule): the reply goes now, as a draft's Send.
-    const node = index.elements.get(thread)?.node as ReviewThreadNode | undefined;
-    if (node?.live) void sendDrafts([annotation]);
     return true;
-  }, [index, byId, reply, person, addDraft, held, lookAt, sendDrafts]);
+  }, [index, byId, reply, person, addDraft, held, lookAt]);
 
   /** A comment on a passage of a sent message, as the selection toolbar made it: a comment, a deletion (no words), a quick label. */
   const onCommentPassage = useCallback((parentId: string, passage: TextPassage, comment: PassageComment): boolean => {

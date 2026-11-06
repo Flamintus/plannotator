@@ -23,7 +23,7 @@ import type { ReviewAnchor, ReviewReplyNode, ReviewThreadNode, ReviewThreadView 
 import { AnnotationType, type Annotation } from '@plannotator/ui/types';
 import { PASSAGE_ANNOTATION_PREFIX } from '@plannotator/ui/utils/annotationOwnsHighlight';
 import type { PassageMark } from '@plannotator/ui/utils/passageSelection';
-import { subThreadMark } from '@plannotator/ui/components/inbox-thread/sentCommentsTree';
+import { reviewDraftGoesNow, subThreadMark } from '@plannotator/ui/components/inbox-thread/sentCommentsTree';
 
 /** The loop as the page reads it while it is available. */
 export type ReviewLoopState = Extract<ReviewThreadsState, { available: true }>;
@@ -141,6 +141,26 @@ export function reviewLoopThreadOf(id: string, index: ReviewLoopIndex, byId: Rea
     at = byId.get(at)?.inReplyTo;
   }
   return null;
+}
+
+/**
+ * Whether a draft the person just saved goes now, as a `now` send (the core's
+ * `reviewDraftGoesNow`): a reply under a live thread; while the review's Live
+ * mode is on, a new comment or sub-thread too. Its kind is the one a send
+ * carries it as (`reviewLoopCommentInputs`). The page's one place to decide it.
+ */
+export function reviewLoopDraftGoesNow(
+  annotation: Pick<Annotation, 'id' | 'inReplyTo'>,
+  context: { index: ReviewLoopIndex; byId: ReadonlyMap<string, Pick<Annotation, 'id' | 'inReplyTo'>>; liveMode: boolean },
+): boolean {
+  const { index, byId, liveMode } = context;
+  if (annotation.inReplyTo && isPassageAnnotation(annotation) && index.sent.has(annotation.inReplyTo)) {
+    return reviewDraftGoesNow({ kind: 'sub-thread', threadLive: false, liveMode });
+  }
+  const thread = annotation.inReplyTo ? reviewLoopThreadOf(annotation.inReplyTo, index, byId) : null;
+  if (thread === null) return reviewDraftGoesNow({ kind: 'comment', threadLive: false, liveMode });
+  const node = index.elements.get(thread)?.node as ReviewThreadNode | undefined;
+  return reviewDraftGoesNow({ kind: 'reply', threadLive: node?.live === true, liveMode });
 }
 
 /** The milliseconds a send's or a reply's id was minted at (`snd_<ulid>`), or null. */
