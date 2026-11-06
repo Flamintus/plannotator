@@ -472,10 +472,12 @@ export interface InboxExperimentalSettings {
   decision_mode: { on: boolean; env: boolean | null };
   /** Sent comments kept in view (absent from an older Inbox). */
   persistent_comments?: { on: boolean; env: boolean | null };
+  /** The review loop's Live mode by default, config `reviewLiveMode` (absent from an older Inbox; never decided by an env var). */
+  review_live_mode?: { on: boolean; env: null };
 }
 
 /** One experimental switch saved. */
-export type InboxExperimentalChange = { decision_mode: boolean } | { persistent_comments: boolean };
+export type InboxExperimentalChange = { decision_mode: boolean } | { persistent_comments: boolean } | { review_live_mode: boolean };
 
 /** One live agent session of a thread's project (New message, record 5.x). */
 export interface LiveSession {
@@ -1289,7 +1291,7 @@ export const inboxApi = {
     post<{ annotation: InboxAnnotationRecord }>(messageUrl(messageId, `/guide/annotations`), { annotation }),
   /** A comment on the text of an agent's message (the words selected), new or edited; removed through `removeAnnotation`. */
   saveMessageAnnotation: (messageId: string, annotation: object) =>
-    post<{ annotation: InboxAnnotationRecord }>(messageUrl(messageId, `/annotations`), { annotation }),
+    post<{ annotation: InboxAnnotationRecord; sends?: InboxCommentSend[]; send_refused?: { code: string; message: string } }>(messageUrl(messageId, `/annotations`), { annotation }),
   restart: () => post<{ ok: true }>(inboxUrl('/restart'), {}),
   // The update control: the dialogs' facts, Update now, Remind me tomorrow, Check now, What's new.
   updateDetails: () => get<UpdateDetails>(inboxUrl('/update')),
@@ -1349,8 +1351,9 @@ export const inboxApi = {
   /** A page an attached HTML page links to (not attached itself), by a path relative to that page's folder: read-only. */
   linkedPage: (attachmentId: string, path: string) =>
     get<LinkedPageView>(attachmentUrl(attachmentId, `/linked-page?path=${encodeURIComponent(path)}`)),
+  /** A comment on a file, new or edited: a draft; in the thread's Live mode it goes on its own (`sends`, or `send_refused`). */
   saveAnnotation: (attachmentId: string, version: string, annotation: object) =>
-    post<{ annotation: InboxAnnotationRecord }>(inboxUrl('/annotations', undefined, machineOf(attachmentId)), { attachment_id: attachmentId, version, annotation }),
+    post<{ annotation: InboxAnnotationRecord; sends?: InboxCommentSend[]; send_refused?: { code: string; message: string } }>(inboxUrl('/annotations', undefined, machineOf(attachmentId)), { attachment_id: attachmentId, version, annotation }),
   removeAnnotation: (id: string) =>
     post<{ annotation: InboxAnnotationRecord }>(inboxUrl(`/annotations/${encodeURIComponent(id)}/remove`, undefined, machineOf(id)), {}),
   /** A sent comment's words not found in the file shown, or found again (experimental "persistent-comments"). */
@@ -1362,6 +1365,9 @@ export const inboxApi = {
   /** The person turns Live on or off on a sent comment or sub-thread: under it their replies go on their own (experimental "persistent-comments"). */
   setCommentLive: (id: string, live: boolean) =>
     post<{ annotation: InboxAnnotationRecord }>(inboxUrl(`/annotations/${encodeURIComponent(id)}/live`, undefined, machineOf(id)), { live }),
+  /** The person turns a thread's Live mode on or off: every comment thread live, and a new comment or sub-thread sent as soon as it is saved (experimental "persistent-comments"). */
+  setThreadLiveMode: (threadId: string, live: boolean) =>
+    post<{ live_mode: { on: boolean; since: string } }>(inboxUrl(`/threads/${encodeURIComponent(threadId)}/live-mode`), { live }),
   /**
    * The person's reply under a sent comment, new or edited: a draft (experimental "persistent-comments"). Under a
    * live thread (the person turned Live on) it goes on its own: `sends` names what carried it, and `send_refused`
@@ -1388,7 +1394,7 @@ export const inboxApi = {
     parentId: string,
     sub: { id: string; text: string; quote: string; quote_offset: number; mentions?: readonly string[]; type?: 'COMMENT' | 'DELETION'; isQuickLabel?: boolean; quickLabelTip?: string },
   ) =>
-    post<{ annotation: InboxAnnotationRecord }>(inboxUrl(`/annotations/${encodeURIComponent(parentId)}/subthreads`, undefined, machineOf(parentId)), { annotation: sub }),
+    post<{ annotation: InboxAnnotationRecord; sends?: InboxCommentSend[]; send_refused?: { code: string; message: string } }>(inboxUrl(`/annotations/${encodeURIComponent(parentId)}/subthreads`, undefined, machineOf(parentId)), { annotation: sub }),
   /** "Open in": the file as it is now, in a catalog app or the default app, by the attachment's id (on this computer only). */
   openIn: (attachmentId: string, appId: string) =>
     post<{ ok: boolean; error?: string }>(inboxUrl('/open-in'), { attachment_id: attachmentId, app_id: appId }),
@@ -1704,6 +1710,8 @@ export interface AttachmentsModel {
   comment_replies?: (InboxCommentReplyRecord & { seq?: number })[];
   /** The person's comment sends, which carried some of them (the same switch; absent while off or from an older Inbox). */
   comment_sends?: InboxCommentSend[];
+  /** The thread's Live mode in force (the person's, else config `reviewLiveMode`; the same switch; absent from an older Inbox). */
+  live_mode?: { on: boolean; since: string };
 }
 
 /** One version of a file: its text, and for HTML the page as annotate serves it. */

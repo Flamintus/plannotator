@@ -2645,6 +2645,8 @@ button.ib-vtime:hover { background: color-mix(in oklch, var(--primary) 22%, tran
 .pn-inbox .ib-guard p { margin: 0 0 6px; font-size: var(--ib-fs-13-5, 13.5px); line-height: 1.5; padding-left: 24px; }
 .pn-inbox .ib-guard p.ib-mut { font-size: var(--ib-fs-13, 13px); }
 .pn-inbox .ib-guard .ib-acts { margin-top: 10px; padding-left: 24px; flex-wrap: wrap; }
+/* The thread's Live mode switch, on: the Live chip's yellow (`.ib-sentb-live`), so the mode reads as the threads' Live does. */
+.pn-inbox .ib-btn[data-thread-live-mode][aria-pressed="true"] { background: color-mix(in oklab, oklch(0.8 0.16 85) 16%, var(--card)); color: oklch(0.8 0.16 85); border-color: color-mix(in oklab, oklch(0.8 0.16 85) 45%, var(--border)); font-weight: 600; }
 .pn-inbox .ib-rchip.ib-dropped { background: transparent; box-shadow: inset 0 0 0 1px var(--border); color: var(--muted-foreground); text-decoration: line-through; text-decoration-color: color-mix(in oklab, var(--muted-foreground) 70%, transparent); }
 
 /* ── Folding a thread (design record "Land", not in this repo) ─────────────

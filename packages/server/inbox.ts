@@ -423,6 +423,8 @@ export interface InboxServerOptions {
   shape?: boolean;
   /** Sent comments kept in view (experimental "persistent-comments"), decided here instead of config.json and PLANNOTATOR_EXPERIMENTAL (tests). */
   persistentComments?: boolean;
+  /** Tests: the review loop's Live mode by default (config `reviewLiveMode` otherwise). */
+  reviewLiveMode?: boolean;
   /**
    * `plannotator inbox --tailscale`: publish over the tailnet for this run
    * whatever PLANNOTATOR_INBOX_TAILSCALE / config.json `inboxTailscale` say
@@ -2082,6 +2084,8 @@ export async function startInboxServer(options: InboxServerOptions = {}): Promis
   const decisionModeOn = () => resolveExperimental(loadConfig(), "decision-mode");
   /** Sent comments kept in view, by round, and listed in read_thread (inbox-comment-threads.ts). */
   const persistentCommentsOn = () => options.persistentComments ?? resolveExperimental(loadConfig(), "persistent-comments");
+  /** The review loop's Live mode by default (config `reviewLiveMode`), read on every request; a test sets it. */
+  const liveModeDefault = () => options.reviewLiveMode ?? loadConfig().reviewLiveMode === true;
   /**
    * The Board (approval "inbox-board", 2026-10-26): on only when the person
    * turned it on (config.json `inboxBoard`), and only in a build that has the
@@ -2281,6 +2285,8 @@ export async function startInboxServer(options: InboxServerOptions = {}): Promis
   const experimentalState = () => ({
     decision_mode: { on: decisionModeOn(), env: parseExperimentalEnv("decision-mode") ?? null },
     persistent_comments: { on: persistentCommentsOn(), env: parseExperimentalEnv("persistent-comments") ?? null },
+    // Not a feature flag: the review loop's Live mode by default (config `reviewLiveMode`), shown under Comments stay after Send.
+    review_live_mode: { on: liveModeDefault(), env: null },
   });
 
   /** Each experimental switch Settings saves: its feature name (its config.json key is EXPERIMENTAL_FEATURES') and how a refusal names it. */
@@ -2292,6 +2298,15 @@ export async function startInboxServer(options: InboxServerOptions = {}): Promis
   /** Save one switch, `experimental: { decision_mode }` or `{ persistent_comments }`. `validateOnly`: check and write nothing. */
   const saveExperimental = (input: unknown, validateOnly = false) => {
     const keys = input && typeof input === "object" && !Array.isArray(input) ? Object.keys(input) : [];
+    // The review loop's Live mode by default: config.json `reviewLiveMode`, no env var.
+    if (keys.length === 1 && keys[0] === "review_live_mode") {
+      const on = (input as Record<string, unknown>).review_live_mode;
+      if (typeof on !== "boolean") throw new InboxError("validation_error", "experimental: { review_live_mode: boolean }.", { field: "experimental" });
+      if (validateOnly) return experimentalState();
+      saveConfig({ reviewLiveMode: on });
+      if ((loadConfig().reviewLiveMode === true) !== on) throw new InboxError("config_not_saved", "config.json could not be saved; nothing changed. A config.json that is not valid JSON is never written over: fix or remove it.");
+      return experimentalState();
+    }
     const name = keys.length === 1 && Object.hasOwn(EXPERIMENTAL_SWITCHES, keys[0]!) ? (keys[0] as keyof typeof EXPERIMENTAL_SWITCHES) : null;
     if (!name || typeof (input as Record<string, unknown>)[name] !== "boolean") {
       throw new InboxError("validation_error", "experimental: { decision_mode: boolean } or { persistent_comments: boolean }.", { field: "experimental" });
@@ -3154,7 +3169,7 @@ export async function startInboxServer(options: InboxServerOptions = {}): Promis
   const tagsRoute = createInboxTagsRoute({ store, serverSession, live, json });
   const stepsRoute = createInboxStepsRoute({ store, serverSession, live, stepsOn, json });
   // Comment sends (experimental "persistent-comments"): the person's comments as records of their own (packages/server/inbox-comment-sends.ts).
-  const commentSends = createInboxCommentSendRoutes({ store, serverSession, readBody: (req) => readBody(req), json, persistentCommentsOn, tagTargets: live.tagTargets });
+  const commentSends = createInboxCommentSendRoutes({ store, serverSession, readBody: (req) => readBody(req), json, persistentCommentsOn, tagTargets: live.tagTargets, liveModeDefault });
 
   // Compose: a new thread the person starts with a live agent, drafts and uploads (packages/server/inbox-compose.ts).
   const compose = createInboxCompose({
@@ -4770,7 +4785,7 @@ export async function startInboxServer(options: InboxServerOptions = {}): Promis
     return served(req, "local");
   };
 
-  attachmentRoutes = createInboxAttachmentRoutes({ store, serverSession, readBody, streamIdleMs: options.streamIdleMs, scheduleImageCapture: imageCapture.schedule, persistentCommentsOn, liveCommentReply: commentSends.liveReply, liveCommentReplyAgain: commentSends.liveReplyAgain });
+  attachmentRoutes = createInboxAttachmentRoutes({ store, serverSession, readBody, streamIdleMs: options.streamIdleMs, scheduleImageCapture: imageCapture.schedule, persistentCommentsOn, liveComment: commentSends.live, liveMode: commentSends.liveMode, liveModeDefault, liveCommentReplyAgain: commentSends.liveReplyAgain });
   const started = startOnLoopback(fetch, previous?.port ?? null);
   server = started.server;
   portChanged = started.portChanged;

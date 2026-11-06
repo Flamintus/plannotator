@@ -380,6 +380,13 @@ export interface InboxMessage {
   created_at: string;
   /** On a thread's root: when the thread was resolved, or null while open. */
   resolved_at: string | null;
+  /**
+   * On a thread's root: the Live mode of its comment threads as the person
+   * last set it (experimental "persistent-comments", review-threads.ts
+   * `reviewLiveModeOf`); absent or null while it follows the default (config
+   * `reviewLiveMode`). Only the person sets it.
+   */
+  live_mode?: { on: boolean; at: string } | null;
   /** The sender's idempotency key, when one was given. */
   idempotency_key: string | null;
   /**

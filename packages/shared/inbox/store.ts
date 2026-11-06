@@ -199,6 +199,7 @@ import {
   type InboxCommentSendMode,
   type InboxWakeItem,
 } from "@plannotator/core/inbox-comment-sends";
+import { reviewLiveModeOf, reviewLiveToggle, type ReviewLiveMode } from "@plannotator/core/review-threads";
 import {
   inboxInitiativeNameKey,
   INBOX_INITIATIVE_NAME_MAX,
@@ -5115,16 +5116,40 @@ export class InboxStore {
    * their own as they are saved (inbox-comment-sends.ts). The person alone
    * does: no agent tool writes it. Nothing is written when it is already so.
    */
-  setAnnotationLive(id: string, live: boolean): InboxAnnotationRecord {
+  setAnnotationLive(id: string, live: boolean, liveModeDefault = false): InboxAnnotationRecord {
     const record = this.annotations.get(id);
     if (!record) throw new InboxError("annotation_not_found", `No annotation ${id}.`);
     if (isInboxCommentReply(record)) throw new InboxError("validation_error", "A reply follows the Live of the comment it is under.", { field: "id" });
     if (!isInboxCommentLiveSettable(record)) throw new InboxError("validation_error", "Only a sent comment is Live; a draft goes by its own Send.", { field: "id" });
-    if ((typeof record.live_at === "string") === live) return record;
     const at = this.stamp();
-    const next = { ...record, live_at: live ? at : null, updated_at: at };
+    const fields = reviewLiveToggle(record, live, reviewLiveModeOf(this.threadLiveMode(record.thread_id), liveModeDefault), at);
+    if (!fields) return record;
+    const next = { ...record, ...fields, updated_at: at };
     this.appendAnnotation(next, at);
     return next;
+  }
+
+  /** A thread's Live mode for its comments as the person last set it (on its root), or null while it follows the default. */
+  threadLiveMode(threadId: string): ReviewLiveMode | null {
+    return this.messages.get(threadId)?.live_mode ?? null;
+  }
+
+  /**
+   * The person turns a thread's Live mode on or off (experimental
+   * "persistent-comments"): its root again with `live_mode`, the last one
+   * written winning over the default. On, every comment thread in it is live
+   * but those turned Unlive since, and a new comment or sub-thread goes as
+   * soon as it is saved; off, each thread is back to its own Live. The window
+   * sends the drafts waiting first. Nothing is written when it is already so.
+   */
+  setThreadLiveMode(threadId: string, on: boolean): ReviewLiveMode {
+    if (!this.isThreadRoot(threadId)) throw new InboxError("thread_not_found", `No thread ${threadId}.`);
+    const root = this.messages.get(threadId)!;
+    if (root.live_mode && root.live_mode.on === on) return root.live_mode;
+    const at = this.stamp();
+    const mode: ReviewLiveMode = { on, at };
+    this.appendMessage({ ...root, live_mode: mode }, at);
+    return mode;
   }
 
   /**

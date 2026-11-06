@@ -611,6 +611,25 @@ function CapabilitiesSection({
                 </span>
               </div>
             )}
+            {experimental.persistent_comments?.on && experimental.review_live_mode && (
+              <div className="ib-prow">
+                <span className="ib-txt">
+                  <span className="ib-l" id="ib-review-live-mode-label">
+                    Live mode by default
+                  </span>
+                  <span className="ib-desc">
+                    Every review starts in Live mode: every comment thread live, and each new comment sent as soon as it is saved. A thread's own Live mode switch wins.
+                  </span>
+                </span>
+                <span className="ib-ctl">
+                  <Switch
+                    on={experimental.review_live_mode.on}
+                    labelledBy="ib-review-live-mode-label"
+                    onClick={() => onToggleExperimental({ review_live_mode: !experimental.review_live_mode!.on })}
+                  />
+                </span>
+              </div>
+            )}
           </div>
         </section>
       )}

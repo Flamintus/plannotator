@@ -102,6 +102,7 @@ const NO_RECORDS: readonly InboxAnnotationRecord[] = [];
 const NO_REPLIES: readonly (InboxCommentReplyRecord & { seq?: number })[] = [];
 const NO_SESSIONS: readonly string[] = [];
 const NO_SENDS: readonly InboxCommentSend[] = [];
+const NO_LIVE_MODE = { on: false, since: '' } as const;
 const NO_WRITES: ReadonlyMap<string, InboxAnnotationRecord> = new Map();
 const NO_IDS: ReadonlySet<string> = new Set();
 const NO_PASSAGES: readonly TextPassage[] = [];
@@ -188,6 +189,8 @@ export function useSentComments(input: {
   const listed = files?.sent_comments ?? NO_RECORDS;
   const agentReplies = files?.comment_replies ?? NO_REPLIES;
   const sends = files?.comment_sends ?? NO_SENDS;
+  /** The thread's Live mode in force, as the files say (the person's, else the default). */
+  const liveMode = files?.live_mode ?? NO_LIVE_MODE;
   const [written, setWritten] = useState(NO_WRITES);
   const records = useMemo(() => withSentWrites(listed, written), [listed, written]);
   /** The drafts comment sends carry (never a guided review's, which goes with the person's verdict). */
@@ -239,8 +242,8 @@ export function useSentComments(input: {
   const { replyRounds, replies, subThreads, passages, statuses, live } = useMemo(() => {
     const all = [...records, ...drafts];
     const busy = (session: string) => connections[session]?.busy === true;
-    return sentCommentsParts(inboxCommentThreadView({ messages, records: all, agentReplies, sends, busy }), all);
-  }, [messages, records, drafts, agentReplies, sends, connections]);
+    return sentCommentsParts(inboxCommentThreadView({ messages, records: all, agentReplies, sends, busy, liveMode }), all);
+  }, [messages, records, drafts, agentReplies, sends, connections, liveMode]);
   /** The agents' replies newer than the person's look (comment sends only: the seqs are this Inbox's). */
   const fresh = useMemo<ReadonlySet<string>>(
     () => (sendsOn && newSince !== null ? new Set(agentReplies.filter((reply) => typeof reply.seq === 'number' && reply.seq > newSince).map((reply) => reply.id)) : NO_IDS),
@@ -307,7 +310,7 @@ export function useSentComments(input: {
   const subThread = useCallback<SubThreadSave>(async (parentId, passage, comment) => {
     const { text, mentions } = comment;
     try {
-      const { annotation } = await inboxApi.saveSubThread(parentId, {
+      const answer = await inboxApi.saveSubThread(parentId, {
         id: newUuid(),
         text,
         quote: passage.quote,
@@ -315,7 +318,13 @@ export function useSentComments(input: {
         ...passageCommentFields(comment),
         ...(mentions && mentions.length > 0 ? { mentions } : {}),
       });
-      keepDraft(annotation);
+      // In the thread's Live mode it went on its own (the server's rule): the files read again show it sent.
+      if (answer.sends && answer.sends.length > 0) {
+        reloadRef.current?.();
+        return true;
+      }
+      keepDraft(answer.annotation);
+      if (answer.send_refused) onErrorRef.current(`Your comment is saved but did not go: ${answer.send_refused.message}`);
       return true;
     } catch (cause) {
       onErrorRef.current(cause instanceof InboxApiError ? cause.message : 'The comment was not saved.');
@@ -331,6 +340,24 @@ export function useSentComments(input: {
       return true;
     } catch (cause) {
       onErrorRef.current(cause instanceof InboxApiError ? cause.message : 'The comment was not sent. Press Send again.');
+      return false;
+    }
+  }, []);
+  /**
+   * The thread's Live mode on or off: off at once; on, the drafts waiting go first, all in one `now` send (the
+   * window warns the person before), then the mode; a send that did not go leaves the mode off. True once done.
+   */
+  const setLiveMode = useCallback(async (on: boolean, waiting: readonly string[] = []): Promise<boolean> => {
+    try {
+      if (on && waiting.length > 0) {
+        await inboxApi.sendComments(threadRef.current, { mode: 'now', comment_ids: waiting, idempotency_key: `live-mode:${newUuid()}` });
+      }
+      await inboxApi.setThreadLiveMode(threadRef.current, on);
+      reloadRef.current?.();
+      return true;
+    } catch (cause) {
+      reloadRef.current?.();
+      onErrorRef.current(cause instanceof InboxApiError ? cause.message : on ? 'Live mode was not turned on.' : 'Live mode was not turned off.');
       return false;
     }
   }, []);
@@ -406,6 +433,9 @@ export function useSentComments(input: {
     subThread: canResolve ? subThread : undefined,
     sendable,
     send: sendAction,
+    /** The thread's Live mode, where comment sends go (absent elsewhere). */
+    liveMode: sendAction ? liveMode.on : false,
+    setLiveMode: sendAction ? setLiveMode : undefined,
     count,
     sends,
     agentReplies,

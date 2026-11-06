@@ -231,8 +231,12 @@ export interface InboxAttachmentRoutesContext {
    * person resolve one, reply under it or comment on a passage of it. Absent: off.
    */
   persistentCommentsOn?: () => boolean;
-  /** The person's reply just saved under a comment: under a live thread it goes on its own (inbox-comment-sends.ts). Absent: it stays a draft. */
-  liveCommentReply?: (record: InboxAnnotationRecord) => { annotation: InboxAnnotationRecord };
+  /** The person's comment just saved (a reply, a sub-thread, a comment): when it goes on its own it goes now (inbox-comment-sends.ts `liveComment`). Absent: it stays a draft. */
+  liveComment?: (record: InboxAnnotationRecord) => { annotation: InboxAnnotationRecord };
+  /** A thread's Live mode in force (inbox-comment-sends.ts `inboxThreadLiveMode`). Absent: off. */
+  liveMode?: (threadId: string) => { on: boolean; since: string };
+  /** The Live mode by default (config `reviewLiveMode`), read each time. Absent: off. */
+  liveModeDefault?: () => boolean;
   /** The same reply saved again once it went on its own: its answer again, or null (inbox-comment-sends.ts). */
   liveCommentReplyAgain?: (commentId: string, annotation: Record<string, unknown>) => { annotation: InboxAnnotationRecord } | null;
 }
@@ -296,6 +300,8 @@ export function createInboxAttachmentRoutes(context: InboxAttachmentRoutesContex
         ...(context.persistentCommentsOn?.()
           ? {
               sent_comments: store.sentAnnotations(threadId),
+              // The thread's Live mode in force (the person's, else the default): every thread live but those turned Unlive.
+              live_mode: context.liveMode?.(threadId) ?? { on: false, since: "" },
               comment_replies: store.commentReplies(threadId).map((reply) => ({ ...reply, seq: store.commentReplyCursor(reply.id) ?? undefined })),
               comment_sends: store.commentSends(threadId),
             }
@@ -558,7 +564,8 @@ export function createInboxAttachmentRoutes(context: InboxAttachmentRoutesContex
         version: body.version,
         annotation: body.annotation,
       });
-      return json({ annotation: record });
+      // In the thread's Live mode a new comment goes as soon as it is saved (experimental "persistent-comments").
+      return json(context.persistentCommentsOn?.() ? (context.liveComment?.(record) ?? { annotation: record }) : { annotation: record });
     }
 
     // A comment on the text of an agent's message (approval
@@ -570,7 +577,9 @@ export function createInboxAttachmentRoutes(context: InboxAttachmentRoutesContex
       if (req.method !== "POST") return json({ error: "Use POST." }, 405);
       const body = await guardedBody(req);
       if (body instanceof Response) return body;
-      return json({ annotation: store.saveMessageAnnotation(messageAnnotation[1]!, body.annotation) });
+      const record = store.saveMessageAnnotation(messageAnnotation[1]!, body.annotation);
+      // In the thread's Live mode a new comment goes as soon as it is saved (experimental "persistent-comments").
+      return json(context.persistentCommentsOn?.() ? (context.liveComment?.(record) ?? { annotation: record }) : { annotation: record });
     }
 
     // A comment on the diff of the guided review a message carries: the review
@@ -622,7 +631,20 @@ export function createInboxAttachmentRoutes(context: InboxAttachmentRoutesContex
       const body = await guardedBody(req);
       if (body instanceof Response) return body;
       if (typeof body.live !== "boolean") throw new InboxError("validation_error", "live: a boolean.", { field: "live" });
-      return json({ annotation: store.setAnnotationLive(live[1]!, body.live) });
+      return json({ annotation: store.setAnnotationLive(live[1]!, body.live, context.liveModeDefault?.() === true) });
+    }
+
+    // The person turns a thread's Live mode on or off: every comment thread in it live, and a new comment or
+    // sub-thread sent as soon as it is saved (experimental "persistent-comments"). The window sends the drafts first.
+    const liveMode = /^\/api\/inbox\/threads\/([A-Za-z0-9_]+)\/live-mode$/.exec(path);
+    if (liveMode) {
+      if (req.method !== "POST") return json({ error: "Use POST." }, 405);
+      if (!context.persistentCommentsOn?.()) return json({ error: "Sent comments are not kept in view.", code: "persistent_comments_off" }, 409);
+      const body = await guardedBody(req);
+      if (body instanceof Response) return body;
+      if (typeof body.live !== "boolean") throw new InboxError("validation_error", "live: a boolean.", { field: "live" });
+      store.setThreadLiveMode(liveMode[1]!, body.live);
+      return json({ live_mode: context.liveMode?.(liveMode[1]!) ?? { on: body.live, since: "" } });
     }
 
     // The person's reply under a sent comment, a draft the next Send carries (experimental "persistent-comments").
@@ -636,7 +658,7 @@ export function createInboxAttachmentRoutes(context: InboxAttachmentRoutesContex
       const again = context.liveCommentReplyAgain?.(reply[1]!, annotation);
       if (again) return json(again);
       const saved = store.saveCommentReply(reply[1]!, annotation);
-      return json(context.liveCommentReply?.(saved) ?? { annotation: saved });
+      return json(context.liveComment?.(saved) ?? { annotation: saved });
     }
 
     // The person's sub-thread on a passage of a message of a comment thread, a draft the next Send carries (experimental "persistent-comments").
@@ -647,7 +669,9 @@ export function createInboxAttachmentRoutes(context: InboxAttachmentRoutesContex
       const body = await guardedBody(req);
       if (body instanceof Response) return body;
       const annotation = body.annotation && typeof body.annotation === "object" && !Array.isArray(body.annotation) ? (body.annotation as Record<string, unknown>) : {};
-      return json({ annotation: store.saveSubThread(subThread[1]!, annotation) });
+      const saved = store.saveSubThread(subThread[1]!, annotation);
+      // In the thread's Live mode a new sub-thread goes as soon as it is saved.
+      return json(context.liveComment?.(saved) ?? { annotation: saved });
     }
 
     const deleteThread = /^\/api\/inbox\/threads\/([A-Za-z0-9_]+)\/delete$/.exec(path);

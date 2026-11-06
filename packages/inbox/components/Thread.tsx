@@ -2255,6 +2255,8 @@ export function ThreadPane({ notice, thread, threadSteps = null, codeReview = fa
   const latestSend = useRef<(options?: { despiteReplaced?: boolean; routed?: boolean; stayFull?: boolean; endedChecked?: ReadonlySet<string> }) => Promise<void>>(async () => {});
   /** Finish round's key (comment sends): one per press, kept until a Finish went, so a retry answers what it wrote. */
   const finishKey = useRef<string | null>(null);
+  /** The thread's Live mode asked for while drafts wait: how many go first; null while nothing is asked. */
+  const [liveModeAsk, setLiveModeAsk] = useState<number | null>(null);
   /** What the route choice is for: a reply, or a Re-ask (the same choice, its own words). */
   const [routeFor, setRouteFor] = useState<'reply' | 'reask'>('reply');
   const reaskRef = useRef<HTMLButtonElement>(null);
@@ -2320,6 +2322,7 @@ export function ThreadPane({ notice, thread, threadSteps = null, codeReview = fa
     try {
       const result = await inboxApi.saveMessageAnnotation(messageId, annotation);
       saveRecord(result.annotation);
+      if (result.send_refused) setError(`Your comment is saved but did not go: ${result.send_refused.message}`);
       return true;
     } catch (cause) {
       setError(cause instanceof InboxApiError ? cause.message : 'The comment was not saved.');
@@ -2498,8 +2501,16 @@ export function ThreadPane({ notice, thread, threadSteps = null, codeReview = fa
     return counts;
   }, [fileRecords]);
   const saveRecord = useCallback(
-    (record: InboxAnnotationRecord) => patchRecords((list) => [...list.filter((r) => r.id !== record.id), record]),
-    [patchRecords],
+    (record: InboxAnnotationRecord) => {
+      // A comment that went on its own as it was saved (the thread's Live mode) is no draft: the files read again show it sent.
+      if (record.sent_reply_id !== null) {
+        patchRecords((list) => list.filter((r) => r.id !== record.id));
+        void reloadFiles();
+        return;
+      }
+      patchRecords((list) => [...list.filter((r) => r.id !== record.id), record]);
+    },
+    [patchRecords, reloadFiles],
   );
   const dropRecord = useCallback((id: string) => patchRecords((list) => list.filter((r) => r.id !== id)), [patchRecords]);
   const editRecord = async (record: InboxAnnotationRecord, text: string) => {
@@ -4349,6 +4360,73 @@ export function ThreadPane({ notice, thread, threadSteps = null, codeReview = fa
     <button type="button" className="ib-btn" data-finish-round="" onClick={() => void finishRound()} disabled={sending || voice.busy}>
       Send Feedback
     </button>
+  ) : null;
+  /**
+   * The thread's Live mode switch (experimental "persistent-comments", with comment sends): off at once; on at once
+   * with no draft waiting, else after the guard says the drafts waiting go now (`liveModeGuard`), as one thread's Live
+   * sends its drafts first.
+   */
+  const turnLiveMode = async () => {
+    const set = sentComments.setLiveMode;
+    if (!set) return;
+    if (sentComments.liveMode) {
+      await set(false);
+      return;
+    }
+    if (sentComments.sendable.length === 0) await set(true);
+    else setLiveModeAsk(sentComments.sendable.length);
+  };
+  const confirmLiveMode = async () => {
+    setLiveModeAsk(null);
+    await sentComments.setLiveMode?.(true, sentComments.sendable.map((record) => record.id));
+  };
+  const liveModeButton = sendsOn && !resolved && sentComments.setLiveMode ? (
+    <button
+      type="button"
+      className="ib-btn"
+      data-thread-live-mode=""
+      aria-pressed={sentComments.liveMode}
+      onClick={() => void turnLiveMode()}
+      disabled={sending || voice.busy}
+      title={sentComments.liveMode
+        ? 'Live mode is on: every comment thread is live and each new comment goes as soon as it is saved. Click to turn it off.'
+        : 'Turn Live mode on: every comment thread live, and each new comment sent as soon as it is saved.'}
+    >
+      {'\u26a1'} Live mode
+    </button>
+  ) : null;
+  const liveModeGuard = liveModeAsk !== null ? (
+    <div
+      className="ib-guard"
+      role="alertdialog"
+      aria-modal="false"
+      aria-labelledby="ib-live-mode-guard-h"
+      tabIndex={-1}
+      data-live-mode-guard=""
+      onKeyDown={(event) => {
+        if (event.key === 'Escape') {
+          event.preventDefault();
+          event.stopPropagation();
+          setLiveModeAsk(null);
+        }
+      }}
+    >
+      <h3 id="ib-live-mode-guard-h">
+        <Icon name="warn" />
+        Turn Live mode on?
+      </h3>
+      <p>
+        {liveModeAsk} draft{liveModeAsk === 1 ? '' : 's'} waiting will be sent now. Then every comment thread is live, and each new comment goes as soon as it is saved.
+      </p>
+      <div className="ib-acts">
+        <button type="button" className="ib-btn ib-pri" data-live-mode-confirm="" onClick={() => void confirmLiveMode()} autoFocus>
+          Send and turn on
+        </button>
+        <button type="button" className="ib-btn" onClick={() => setLiveModeAsk(null)}>
+          Cancel
+        </button>
+      </div>
+    </div>
   ) : null;
 
   const resolve = async (next: boolean) => {
@@ -6219,6 +6297,7 @@ export function ThreadPane({ notice, thread, threadSteps = null, codeReview = fa
             ) : (
               <>
               {error && errorLine}
+              {liveModeGuard}
               {/* Send's row (approval "inbox-reply-recipient"): Send and Cancel, then at the right "Draft  Saved 4:51 PM
                   Discard" and, with more than one agent, who gets the reply. On a phone the pill sits after Cancel and
                   the Draft line is above the box (the owner, 2026-11-03), so the first save grows the foot upward and
@@ -6230,6 +6309,7 @@ export function ThreadPane({ notice, thread, threadSteps = null, codeReview = fa
                     Send
                   </button>
                   {finishButton}
+                  {liveModeButton}
                   <button type="button" className="ib-btn ib-ghost" onClick={() => closeBox()}>
                     Cancel
                   </button>
@@ -6250,6 +6330,7 @@ export function ThreadPane({ notice, thread, threadSteps = null, codeReview = fa
         ) : (
           <>
           {error && errorLine}
+          {liveModeGuard}
           {/* Buttons on the left in today's order, the draft status and the skip chip at the right end (approval
               "thread-foot-status-right", option A). Too narrow for one line, the status takes its own line ABOVE the
               buttons (wrap-reverse; one item per line aligns to the start), so it never wraps between them. */}
@@ -6262,6 +6343,7 @@ export function ThreadPane({ notice, thread, threadSteps = null, codeReview = fa
                 </button>
               )}
               {finishButton}
+              {liveModeButton}
               <button
                 type="button"
                 className="ib-btn"

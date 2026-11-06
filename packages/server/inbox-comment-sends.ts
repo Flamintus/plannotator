@@ -33,7 +33,7 @@
  * Live threads: once the person turned Live on for a thread (the record's
  * `live_at`, `POST /api/inbox/annotations/:id/live`; a send never does), the
  * person's reply under it goes on its own as it is saved, whichever client
- * saved it (`liveCommentReply`, from the reply route), so every client has
+ * saved it (`liveComment`, from the comment, sub-thread and reply routes), so every client has
  * one rule; the same save sent again (a lost answer) answers what it sent
  * (`liveCommentReplyAgain`). Under a thread with Live off it stays a draft.
  *
@@ -51,6 +51,7 @@ import {
   type InboxCommentSend,
   type InboxCommentSendMode,
 } from "@plannotator/core/inbox-comment-sends";
+import { reviewLiveModeOf, type ReviewLiveModeNow } from "@plannotator/core/review-threads";
 import { inboxCommentRoundNow, inboxCommentRounds, inboxCommentThreads } from "@plannotator/core/inbox-comment-threads";
 import type { InboxAnnotationRecord, InboxMessage, InboxTag } from "@plannotator/core/inbox-types";
 import { checkServerSession, INBOX_SERVER_SESSION_MISMATCH_ERROR, serverSessionMismatchBody } from "@plannotator/core/server-session";
@@ -59,6 +60,8 @@ import type { InboxStore } from "@plannotator/shared/inbox/store";
 
 export interface InboxCommentSendsContext {
   store: InboxStore;
+  /** The Live mode by default (config `reviewLiveMode`), read each time; off when absent. */
+  liveModeDefault?: () => boolean;
   /** The sessions the person's `@` tags name, as a reply's tags (inbox-sessions.ts `tagTargets`): refuses one that cannot be tagged. Absent: no tags ride. */
   tagTargets?: (value: { session: string }[]) => InboxTag[];
 }
@@ -221,19 +224,28 @@ function namedDrafts(store: InboxStore, threadId: string, ids: readonly string[]
   });
 }
 
+/** The Live mode in force over a thread's comments: the one the person set on it, else the default. */
+export function inboxThreadLiveMode(context: InboxCommentSendsContext, threadId: string): ReviewLiveModeNow {
+  return reviewLiveModeOf(context.store.threadLiveMode(threadId), context.liveModeDefault?.() === true);
+}
+
 /**
- * The person's reply just saved under a comment (the reply route, any
- * client): under a live thread it goes on its own, as a `now` send, and the
- * answer is the reply as sent with its sends. A refusal (a tag that cannot
- * be reached) leaves it a draft and says why (`send_refused`).
+ * The person's comment just saved (a reply under a comment, a sub-thread, a
+ * comment on a message or a file; any client): when it goes on its own (a
+ * reply under a live thread, or any new comment or sub-thread while the
+ * thread's Live mode is on) it goes now, as a `now` send, and the answer is
+ * the comment as sent with its sends. A refusal (a tag that cannot be
+ * reached) leaves it a draft and says why (`send_refused`).
  */
-export function liveCommentReply(
+export function liveComment(
   context: InboxCommentSendsContext,
   record: InboxAnnotationRecord,
 ): { annotation: InboxAnnotationRecord; sends?: InboxCommentSend[]; send_refused?: { code: string; message: string } } {
   const { store } = context;
-  const live = inboxLiveCommentThreads(store.sentAnnotations(record.thread_id));
-  if (!inboxCommentDraftIsLive(record, live)) return { annotation: record };
+  if (!isInboxCommentSendable(record)) return { annotation: record };
+  const mode = inboxThreadLiveMode(context, record.thread_id);
+  const live = inboxLiveCommentThreads(store.sentAnnotations(record.thread_id), mode);
+  if (!inboxCommentDraftIsLive(record, live, mode)) return { annotation: record };
   try {
     const { sends } = sendComments(context, record.thread_id, { mode: "now", comment_ids: [record.id], idempotency_key: `live:${record.id}` });
     return { annotation: store.annotation(record.id) ?? record, sends };
@@ -282,7 +294,10 @@ export function createInboxCommentSendRoutes(options: InboxCommentSendsContext &
     finishRequest: (value: unknown) => finishRoundRequest(value, persistentCommentsOn()),
     /** The Finish riding the reply just written, in the same turn (see `finishRoundWith`). */
     finishWith: (reply: InboxMessage | null, finish: { idempotency_key: string } | null) => finishRoundWith(options, reply, finish),
-    liveReply: (record: InboxAnnotationRecord) => liveCommentReply(options, record),
+    /** A comment just saved: it goes now when it goes on its own (`liveComment`). */
+    live: (record: InboxAnnotationRecord) => liveComment(options, record),
+    /** The thread's Live mode in force. */
+    liveMode: (threadId: string) => inboxThreadLiveMode(options, threadId),
     liveReplyAgain: (commentId: string, annotation: Record<string, unknown>) => liveCommentReplyAgain(options, commentId, annotation),
   };
 }

@@ -3921,7 +3921,7 @@ function Inbox() {
 
   const toggleExperimental = async (change: InboxExperimentalChange) => {
     setSettingsError(null);
-    const [key, on] = Object.entries(change)[0] as ['decision_mode' | 'persistent_comments', boolean];
+    const [key, on] = Object.entries(change)[0] as ['decision_mode' | 'persistent_comments' | 'review_live_mode', boolean];
     setSettings((current) =>
       current
         ? { ...current, experimental: { decision_mode: { on: false, env: null }, ...current.experimental, [key]: { on, env: current.experimental?.[key]?.env ?? null } } }
