@@ -7842,7 +7842,11 @@ button.ib-sentb-quote:hover, button.ib-sentb-quote:focus-visible { color: var(--
 .ib-sentb-left { flex: 1 1 14em; display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 6px; min-width: 0; }
 .ib-sentb-left > .ib-sentb-quote { flex: 0 1 auto; }
 .ib-sentb-inds { display: inline-flex; flex-wrap: wrap; align-items: baseline; min-width: 0; }
-.ib-sentb-right { flex: none; margin-left: auto; }
+.ib-sentb-right { flex: none; }
+/* The right of a head and of a folded line: its buttons first, then the round and the state, last (the bench, R47). */
+.ib-sentb-end { flex: none; display: inline-flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 4px 10px; margin-left: auto; }
+.ib-sentb-end > .ib-sentb-acts { margin-left: 0; }
+.ib-sentb-endmarks { display: inline-flex; padding-right: 10px; cursor: pointer; }
 .ib-sentb-ind { flex: none; font-size: var(--ib-fs-12, 12px); color: var(--muted-foreground); white-space: nowrap; }
 .ib-sentb-ind[data-sent-tone] { background: none; color: var(--ib-sent-tone); font-weight: 600; }
 .ib-sentb-inds > .ib-sentb-ind + .ib-sentb-ind::before, .ib-sentb-after > .ib-sentb-ind:first-child::before, .ib-sentb-meta > .ib-sentb-ind::before { content: "\00b7"; margin: 0 6px; color: var(--muted-foreground); font-weight: 400; }
@@ -7883,7 +7887,7 @@ button.ib-sentb-quote:hover, button.ib-sentb-quote:focus-visible { color: var(--
 /* A folded box (any, by hand; a resolved thread with nothing open under it, by default): one line, its passage, what its
    head says and how much it holds, a press on it opens the box; a draft's Send after it. */
 .ib-sentb-card[data-sent-folded] { display: flex; align-items: center; background: transparent; }
-.ib-sentb-card[data-sent-folded] > .ib-sentb-acts { padding-right: 8px; }
+.ib-sentb-card[data-sent-folded] > .ib-sentb-fold { flex: 1 1 auto; width: auto; }
 .ib-sentb-fold { display: flex; align-items: center; gap: 8px; width: 100%; min-width: 0; padding: 6px 10px; border: 0; background: none; color: var(--muted-foreground); font: inherit; font-size: var(--ib-fs-12-5, 12.5px); text-align: left; cursor: pointer; }
 .ib-sentb-fold:hover, .ib-sentb-fold:focus-visible { background: var(--muted); color: var(--foreground); }
 .ib-sentb-fquote { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -7891,6 +7895,11 @@ button.ib-sentb-quote:hover, button.ib-sentb-quote:focus-visible { color: var(--
 /* Resolve / Reopen and Reply, at a thread's head here and on a sent card's foot in the file's panel. */
 .ib-sentc-act { flex: none; padding: 2px 6px; border-radius: 6px; background: none; border: 0; color: var(--muted-foreground); font: inherit; font-size: var(--ib-fs-12, 12px); cursor: pointer; }
 .ib-sentc-act:hover, .ib-sentc-act:focus-visible { background: var(--muted); color: var(--foreground); }
+/* In a box, a button reads as one: framed, on a light ground (the bench, R47). */
+.ib-sentb-card .ib-sentc-act { border: 1px solid var(--border); background: color-mix(in oklch, var(--muted) 45%, var(--card)); color: var(--foreground); }
+.ib-sentb-card .ib-sentc-act:hover, .ib-sentb-card .ib-sentc-act:focus-visible { background: var(--muted); }
+.ib-sentb-card .ib-sentc-act[aria-pressed="true"] { border-color: oklch(0.8 0.16 85); }
+.ib-sentb-card .ib-sentc-act.ib-sentb-send { color: var(--primary); font-weight: 600; }
 /* A draft's Send (comment sends): the one action of a draft, so it reads as one; on a reply row, at the row's end, after its Edit. */
 .ib-sentc-act.ib-sentb-send { color: var(--primary); font-weight: 600; }
 .ib-sentc-act.ib-sentb-send:disabled { opacity: 0.55; cursor: default; }

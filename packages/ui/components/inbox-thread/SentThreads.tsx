@@ -803,9 +803,14 @@ function SentThreadBox<R extends SentThreadRecord>({ record, root, lost, tree, v
               ...(images > 0 ? [<span key="images" className="ib-sentb-ind" data-sent-images={images}>{plural(images, 'image')}</span>] : []),
             ]}
           />
-          <BoxRightMarks fresh={held.fresh} round={round} state={state} />
         </button>
-        {send}
+        {/* On the right, its buttons first, then New, the round and the state, last (a press there unfolds it too). */}
+        <span className="ib-sentb-end">
+          {send}
+          <span className="ib-sentb-endmarks" onClick={toggleFold}>
+            <BoxRightMarks fresh={held.fresh} round={round} state={state} />
+          </span>
+        </span>
       </div>
     );
   }
@@ -873,7 +878,8 @@ function SentThreadBox<R extends SentThreadRecord>({ record, root, lost, tree, v
           )}
           <BoxLeftMarks orphaned={orphaned} live={liveMark} />
         </span>
-        <BoxRightMarks round={round} state={state} />
+        {/* On the right, its buttons first, then the round and the state, last. */}
+        <span className="ib-sentb-end">
         {send}
         {!draft && (onReply || onResolve || liveButton) && (
           <span className="ib-sentb-acts">
@@ -896,6 +902,8 @@ function SentThreadBox<R extends SentThreadRecord>({ record, root, lost, tree, v
             )}
           </span>
         )}
+        <BoxRightMarks round={round} state={state} />
+        </span>
       </div>
       {/* A deletion with no words says it all at its head (unless its words are being written). */}
       {(!(deletion && words.trim() === '') || editing(id)) && (
