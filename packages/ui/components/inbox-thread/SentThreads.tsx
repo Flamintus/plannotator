@@ -246,7 +246,7 @@ export type SentState = 'draft' | InboxCommentSendStatus | 'resolved';
 /**
  * The colour a state's chip takes, the one source of it (`data-sent-tone`, styled alike in the Inbox's and the
  * screens' CSS, and the frame of the box where the person is, `data-sent-box-tone`): a draft light blue, sent orange,
- * replied green; the others none (resolved has the success colour of its own).
+ * replied violet, as the terminal's; the others none, grey (resolved has the success colour of its own).
  */
 export type SentTone = 'draft' | 'sent' | 'replied';
 export function sentTone(state: SentState | undefined): SentTone | undefined {
