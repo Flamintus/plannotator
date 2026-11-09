@@ -7904,3 +7904,11 @@ button.ib-sentb-quote:hover, button.ib-sentb-quote:focus-visible { color: var(--
 .ib-sentb-subs > .ib-sentc-box, .ib-sentb-msg > .ib-sentc-box { padding: 0; }
 .ib-sentc-area { width: 100%; resize: vertical; font: inherit; font-size: var(--ib-fs-13-5, 13.5px); padding: 6px 8px; border-radius: 6px; border: 1px solid var(--border); background: var(--background); color: var(--foreground); }
 .ib-sentc-acts { display: flex; justify-content: flex-end; gap: 4px; }
+
+/* A sent comment's place whose words are gone (packages/core/place.ts; SentComments.tsx `data-place-marked`): the block
+   its box is under is marked, a grey bar at its left and a faint tint, as the words are not there to highlight. */
+[data-block-id]:has(+ [data-below-block] [data-place-marked]) {
+  box-shadow: -10px 0 0 -7px color-mix(in srgb, var(--muted-foreground) 55%, transparent);
+  background: color-mix(in srgb, var(--muted-foreground) 7%, transparent);
+  border-radius: 2px;
+}

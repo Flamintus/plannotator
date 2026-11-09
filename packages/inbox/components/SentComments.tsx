@@ -81,6 +81,7 @@ import {
   type InboxCommentSend,
 } from '@plannotator/core/inbox-comment-sends';
 import type { TextPassage } from '@plannotator/core/passage';
+import { blockAtLine, blockLines, linesText, quoteIn, trackPlace } from '@plannotator/core/place';
 import type { InboxAnnotationRecord, InboxCommentReplyRecord } from '@plannotator/core/inbox-types';
 import { AnnotationType, type Annotation, type Block } from '@plannotator/ui/types';
 import { SentCardChips, SentSendButton, sentThreadSlots, useSentThreadsView, type ReplyInput, type SubThreadSave } from '@plannotator/ui/components/inbox-thread/SentThreads';
@@ -706,9 +707,34 @@ export function useSentFileComments(input: {
    * the panel edits (not read-only, never a deletion) has Edit in its box too,
    * saved the same way. Undefined: no sent comment here.
    */
-  const slotsFor = (blocks: readonly Block[], { selected, onEdit }: { selected?: string | null; onEdit?: (id: string, text: string) => void } = {}) => {
+  const slotsFor = (
+    blocks: readonly Block[],
+    { selected, onEdit, previous = [] }: { selected?: string | null; onEdit?: (id: string, text: string) => void; previous?: readonly { text: string; blocks: readonly Block[] }[] } = {},
+  ) => {
     if (roots.length === 0) return undefined;
-    const movedHere = moved.key === (view?.key ?? '') ? moved.blocks : undefined;
+    const viewerMoved = moved.key === (view?.key ?? '') ? moved.blocks : undefined;
+    // A sent comment's block follows its lines from a text it was on (the text shown before the file changed, or the
+    // text as sent), as the review loop's threads do (packages/core/place.ts): checked, else its words looked for
+    // elsewhere, else kept where they went, Unanchored there. The text whose block holds its words is the one it was on.
+    const placed = new Map<string, string>();
+    const marked = new Set<string>();
+    if (view && previous.length > 0) {
+      for (const record of roots) {
+        const annotation = annotationOf(record);
+        const quote = annotation.originalText ?? '';
+        const from = previous
+          .map((text) => ({ text, lines: blockLines(text.blocks.find((block) => block.id === annotation.blockId) ?? {}) }))
+          .filter((entry) => entry.lines !== null && entry.text.text !== view.text);
+        const base = from.find((entry) => quote !== '' && quoteIn(linesText(entry.text.text, entry.lines!), quote)) ?? from[0];
+        if (!base) continue;
+        const tracked = trackPlace({ lines: base.lines!, lines_text: linesText(base.text.text, base.lines!), quote }, view.text, base.text.text);
+        const at = blockAtLine(blocks, tracked.lines[0]);
+        if (!at) continue;
+        placed.set(record.id, at);
+        if (!tracked.quoteHere) marked.add(at);
+      }
+    }
+    const movedHere = placed.size === 0 ? viewerMoved : new Map([...(viewerMoved ?? []), ...placed]);
     const onLive = sent?.onLive;
     const actions = live ? { onResolve, onReply: sent?.onReply, onSubThread, ...(onSend ? { onSend } : {}), ...(onLive ? { onLive } : {}) } : {};
     const editable = (id: string) => {
@@ -716,7 +742,16 @@ export function useSentFileComments(input: {
       return !readOnly && !!draft && annotationOf(draft).type !== AnnotationType.DELETION;
     };
     const edit = onEdit ? { canEdit: editable, onEdit } : {};
-    return sentThreadSlots(roots, blocks, { group: 'file', tree: sentTree, view: threadsView, selected, passageToolbar: FILE_TOOLBAR, ...edit, ...actions }, { moved: movedHere });
+    const slots = sentThreadSlots(roots, blocks, { group: 'file', tree: sentTree, view: threadsView, selected, passageToolbar: FILE_TOOLBAR, ...edit, ...actions }, { moved: movedHere, kept: new Set(placed.keys()) });
+    if (marked.size === 0) return slots;
+    // A place whose words are gone is marked, as they are not there to highlight (inbox.css, `data-place-marked`).
+    return {
+      ...slots,
+      below: (block: { id: string }) => {
+        const node = slots.below(block);
+        return node && marked.has(block.id) ? <div data-place-marked="">{node}</div> : node;
+      },
+    };
   };
 
   return {

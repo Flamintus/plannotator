@@ -20,7 +20,7 @@
 import type { ReviewThreadsState } from '@plannotator/core/external-annotation';
 import { passageOffset } from '@plannotator/ui/utils/passageSelection';
 import type { ReviewAnchor, ReviewPlaceFields, ReviewReplyNode, ReviewThreadNode, ReviewThreadView } from '@plannotator/core/review-threads';
-import { linesText, placeBase, textHash, trackPlace } from '@plannotator/core/place';
+import { blockAtLine, linesText, placeBase, textHash, trackPlace } from '@plannotator/core/place';
 import { AnnotationType, type Annotation } from '@plannotator/ui/types';
 import { PASSAGE_ANNOTATION_PREFIX } from '@plannotator/ui/utils/annotationOwnsHighlight';
 import type { PassageMark } from '@plannotator/ui/utils/passageSelection';
@@ -192,17 +192,6 @@ export function reviewLoopSentToDraw(input: {
       : { ...(drawn as Annotation), id: node.id });
   }
   return out;
-}
-
-/** The block a line (1-based) is in: the last one starting at or before it, else the first. */
-export function blockAtLine(blocks: readonly { id: string; startLine?: number }[], line: number): string | null {
-  let at: string | null = null;
-  for (const block of blocks) {
-    if (typeof block.startLine !== 'number') continue;
-    if (block.startLine > line) return at ?? block.id;
-    at = block.id;
-  }
-  return at;
 }
 
 /** Where a thread is in the text the page shows (packages/core/place.ts). */

@@ -1464,8 +1464,36 @@ export const AttachmentPane = forwardRef<AttachmentPaneHandle, AttachmentPanePro
   // The document's blocks keep their identity across saves (the Viewer re-renders on a new array);
   // only code comments, which carry their own lines, derive blocks from the annotations.
   const documentBlocks = useMemo(() => (view && !isCode ? attachmentBlocks(kind, view.text, attachment.name) : []), [view, kind, isCode, attachment.name]);
+  // The texts a sent comment may have been made on, its block followed from them (packages/core/place.ts): the text
+  // shown before the file changed on disk, and the text as sent when the file changed since.
+  const [shownTexts, setShownTexts] = useState<{ id: string; text: string | null; previous: string | null }>({ id: attachment.id, text: null, previous: null });
+  if (view && (shownTexts.id !== attachment.id || shownTexts.text !== view.text)) {
+    setShownTexts({ id: attachment.id, text: view.text, previous: shownTexts.id === attachment.id ? shownTexts.text : null });
+  }
+  const [sentText, setSentText] = useState<{ id: string; sha: string; text: string } | null>(null);
+  const sentSha = attachment.sent_sha256 ?? '';
+  const changedSince = !!(view?.attachment ?? attachment).changed_since_sent;
+  useEffect(() => {
+    if (!readsText || isCode || !changedSince || effectiveVersion === 'sent' || sentSha === '') return;
+    if (sentText?.id === attachment.id && sentText.sha === sentSha) return;
+    let cancelled = false;
+    source.view(attachment, 'sent').then((next) => {
+      if (!cancelled) setSentText({ id: attachment.id, sha: sentSha, text: next.text });
+    }).catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [attachment.id, sentSha, changedSince, effectiveVersion, readsText, isCode, source]);
+  const previousTexts = useMemo(() => {
+    if (isCode) return [];
+    const texts = [sentText?.id === attachment.id && changedSince ? sentText.text : null, shownTexts.id === attachment.id ? shownTexts.previous : null];
+    return texts
+      .filter((text, index): text is string => text !== null && texts.indexOf(text) === index)
+      .map((text) => ({ text, blocks: attachmentBlocks(kind, text, attachment.name) }));
+  }, [isCode, sentText, changedSince, shownTexts, attachment.id, kind, attachment.name]);
   // A Markdown or text file's sent comments, as threads under the blocks they are on (and in the panel).
-  const sentThreads = view && isText ? sentFile.slotsFor(documentBlocks, { selected: selectedId, onEdit: (id, text) => edit(id, { text }) }) : undefined;
+  const sentThreads = view && isText ? sentFile.slotsFor(documentBlocks, { selected: selectedId, onEdit: (id, text) => edit(id, { text }), previous: previousTexts }) : undefined;
   const commentBlocks = useMemo(() => (isCode ? codeCommentBlocks(annotations) : []), [isCode, annotations]);
   const blocks = isCode ? commentBlocks : documentBlocks;
   // A Markdown file with 4 or more headings has Contents (contents.ts). On a desktop, Side by side and Full screen

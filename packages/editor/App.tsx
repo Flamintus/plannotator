@@ -277,8 +277,8 @@ import { useAnnotationJump } from './hooks/useAnnotationJump';
 import { planRevisionBlocker, usePlanRevisions, type PlanRevisionSnapshot } from './hooks/usePlanRevisions';
 import { useReviewLoop } from './hooks/useReviewLoop';
 import { useReviewLoopPanel } from './components/ReviewLoopPanel';
-import { blockAtLine, mergeHostMessages, reviewLoopCommentInputs, reviewLoopDraftGoesNow, reviewLoopEndState, reviewLoopPlaces, reviewLoopSentToDraw, withoutSent, type ReviewLoopCommentInput } from './reviewLoop';
-import { linesText, trackPlace } from '@plannotator/core/place';
+import { mergeHostMessages, reviewLoopCommentInputs, reviewLoopDraftGoesNow, reviewLoopEndState, reviewLoopPlaces, reviewLoopSentToDraw, withoutSent, type ReviewLoopCommentInput } from './reviewLoop';
+import { blockAtLine, blockLines, linesText, trackPlace } from '@plannotator/core/place';
 import type { ReviewAnchor, ReviewThreadNode } from '@plannotator/core/review-threads';
 import { AgentNudgeBanner } from './components/AgentNudgeBanner';
 import { useDocumentWebMcp } from './webmcp/useDocumentWebMcp';
@@ -3074,8 +3074,8 @@ const App: React.FC = () => {
     const oldBlocks = before !== next ? parseMarkdownToBlocks(before, { frontmatter: parseFrontmatterRef.current }) : null;
     const followed = (a: Annotation): string | null => {
       const block = oldBlocks?.find((entry) => entry.id === a.blockId);
-      if (!block || typeof block.startLine !== 'number') return null;
-      const lines: [number, number] = [block.startLine, Math.max(block.startLine, block.startLine + (block.content ?? '').replace(/\n+$/, '').split('\n').length - 1)];
+      const lines = block ? blockLines(block) : null;
+      if (!lines) return null;
       const place = trackPlace({ lines, lines_text: linesText(before, lines), quote: a.originalText }, next, before);
       return blockAtLine(newBlocks, place.lines[0]);
     };

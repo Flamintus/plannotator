@@ -295,6 +295,24 @@ export function trackPlace(place: Place, current: string, previous?: string): Tr
   return result([start, end], false);
 }
 
+/** The block a line (1-based) is in, of blocks in the text's order: the last one starting at or before it, else the first. */
+export function blockAtLine(blocks: readonly { id: string; startLine?: number }[], line: number): string | null {
+  let at: string | null = null;
+  for (const block of blocks) {
+    if (typeof block.startLine !== 'number') continue;
+    if (block.startLine > line) return at ?? block.id;
+    at = block.id;
+  }
+  return at;
+}
+
+/** The lines a block of a text spans, from its first line and its content's line count. */
+export function blockLines(block: { startLine?: number; content?: string }): PlaceLines | null {
+  if (typeof block.startLine !== 'number' || block.startLine < 1) return null;
+  const span = (block.content ?? '').replace(/\n+$/, '').split('\n').length;
+  return [block.startLine, block.startLine + Math.max(0, span - 1)];
+}
+
 /**
  * The text a place's lines are counted in, of the ones a client holds: the
  * current one when `hash` names it, else the previous one when `hash` names
