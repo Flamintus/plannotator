@@ -2919,6 +2919,18 @@ const App: React.FC = () => {
     return `${path}${separator}client=${encodeURIComponent(draftClientId)}`;
   }, [draftClientId]);
 
+  // The comments the drafts keep: what waits, never what was sent (the review's journal draws that back).
+  const draftableAnnotations = useMemo(() => withoutSent(annotations, reviewSent), [annotations, reviewSent]);
+  const draftFeedbackDocuments = useCallback(() => {
+    const documents = linkedDocHook.getFeedbackDocuments();
+    if (reviewSent.size === 0) return documents;
+    return {
+      ...documents,
+      root: documents.root ? { ...documents.root, annotations: withoutSent(documents.root.annotations, reviewSent) } : null,
+      documents: new Map([...documents.documents].map(([path, doc]) => [path, { ...doc, annotations: withoutSent(doc.annotations, reviewSent) }])),
+    };
+  }, [linkedDocHook.getFeedbackDocuments, reviewSent]);
+
   // Every other document's comments, saved under that document's own path.
   const {
     unbackedPaths: unbackedDraftDocuments,
@@ -2931,8 +2943,9 @@ const App: React.FC = () => {
     submitted: !!submitted || isSubmitting,
     activePath: linkedDocHook.filepath,
     rootPath: sourceFilePath ?? null,
-    getFeedbackDocuments: linkedDocHook.getFeedbackDocuments,
-    annotations,
+    getFeedbackDocuments: draftFeedbackDocuments,
+    // What was sent lives in the review's journal, which draws it back: the drafts keep only what waits.
+    annotations: draftableAnnotations,
     globalAttachments,
     setAnnotations,
     setGlobalAttachments,
@@ -2957,13 +2970,13 @@ const App: React.FC = () => {
   const { annotations: draftAnnotations, globalAttachments: draftGlobalAttachments } = useMemo(
     () => composeSessionDraft({
       enabled: documentDraftsEnabled,
-      live: { annotations: allAnnotations, globalAttachments },
-      feedbackDocuments: linkedDocHook.getFeedbackDocuments(),
+      live: { annotations: withoutSent(allAnnotations, reviewSent), globalAttachments },
+      feedbackDocuments: draftFeedbackDocuments(),
       externalAnnotations,
       rootPath: sourceFilePath ?? null,
       unbackedPaths: unbackedDraftDocuments,
     }),
-    [documentDraftsEnabled, linkedDocHook.getFeedbackDocuments, externalAnnotations, allAnnotations, globalAttachments, sourceFilePath, unbackedDraftDocuments],
+    [documentDraftsEnabled, draftFeedbackDocuments, externalAnnotations, allAnnotations, reviewSent, globalAttachments, sourceFilePath, unbackedDraftDocuments],
   );
 
   // Auto-save annotation drafts
@@ -5700,8 +5713,8 @@ const App: React.FC = () => {
     if (added.length === 0) return;
     annotationsRef.current = [...current, ...added];
     setAnnotations(annotationsRef.current);
-    const timer = setTimeout(() => viewerRef.current?.applySharedAnnotations(added.filter(annotationOwnsHighlight)), 100);
-    return () => clearTimeout(timer);
+    // Painted once the text is drawn; never cancelled by this effect running again for the annotations it just added.
+    setTimeout(() => viewerRef.current?.applySharedAnnotations(added.filter(annotationOwnsHighlight)), 100);
   }, [reviewView, isLoading, allAnnotations, reviewHere]);
   const reviewPanel = useReviewLoopPanel({
     loop: reviewLoop,
