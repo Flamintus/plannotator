@@ -20,7 +20,7 @@
 import type { ReviewThreadsState } from '@plannotator/core/external-annotation';
 import { passageOffset } from '@plannotator/ui/utils/passageSelection';
 import type { ReviewAnchor, ReviewPlaceFields, ReviewReplyNode, ReviewThreadNode, ReviewThreadView } from '@plannotator/core/review-threads';
-import { blockAtLine, linesText, placeBase, textHash, trackPlace } from '@plannotator/core/place';
+import { blockAtLine, linesText, placeBase, textHash, trackPlace } from '@plannotator/ui/utils/place';
 import { AnnotationType, type Annotation } from '@plannotator/ui/types';
 import { PASSAGE_ANNOTATION_PREFIX } from '@plannotator/ui/utils/annotationOwnsHighlight';
 import type { PassageMark } from '@plannotator/ui/utils/passageSelection';

@@ -278,7 +278,7 @@ import { planRevisionBlocker, usePlanRevisions, type PlanRevisionSnapshot } from
 import { useReviewLoop } from './hooks/useReviewLoop';
 import { useReviewLoopPanel } from './components/ReviewLoopPanel';
 import { mergeHostMessages, reviewLoopCommentInputs, reviewLoopDraftGoesNow, reviewLoopEndState, reviewLoopPlaces, reviewLoopSentToDraw, withoutSent, type ReviewLoopCommentInput } from './reviewLoop';
-import { blockAtLine, blockLines, linesText, trackPlace } from '@plannotator/core/place';
+import { blockAtLine, blockLines, linesText, trackPlace } from '@plannotator/ui/utils/place';
 import type { ReviewAnchor, ReviewThreadNode } from '@plannotator/core/review-threads';
 import { AgentNudgeBanner } from './components/AgentNudgeBanner';
 import { useDocumentWebMcp } from './webmcp/useDocumentWebMcp';
