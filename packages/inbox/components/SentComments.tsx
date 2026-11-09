@@ -88,7 +88,7 @@ import { AnnotationType, type Annotation, type Block } from '@plannotator/ui/typ
 import { SentCardChips, SentSendButton, sentThreadSlots, useSentThreadsView, type ReplyInput, type SubThreadSave } from '@plannotator/ui/components/inbox-thread/SentThreads';
 import type { PassageToolbarOptions } from '@plannotator/ui/components/PassageToolbar';
 import { passageCommentFields } from '@plannotator/ui/utils/passageSelection';
-import { SentListLine } from '@plannotator/ui/components/inbox-thread/CommentListMeta';
+import { SentListLine, SentListState, type SentListEntry } from '@plannotator/ui/components/inbox-thread/CommentListMeta';
 import { boxPath, type SentCommentsTree } from '@plannotator/ui/components/inbox-thread/sentCommentsTree';
 import { InboxApiError, inboxApi, type AttachmentsModel } from '../api';
 import { annotationOf, isFileComment } from '../attachments';
@@ -475,8 +475,8 @@ export function useSentFileComments(input: {
   repaint: (annotations: Annotation[]) => void;
   /**
    * The file draws its threads in its text (a Markdown or text file, `slotsFor`): the panel is then a flat list
-   * (R7), each of the person's comments alone, a reply or a sub-thread too, with ui's `CommentListMeta` line,
-   * no agent's card, no fold and no tree. Absent: the threads as cards, as before (a code, HTML, image or video file).
+   * (R7), each of the person's comments alone, a reply or a sub-thread too, with ui's `CommentListState` at its
+   * top right and `CommentListMeta` line under it, no agent's card, no fold and no tree. Absent: the threads as cards, as before (a code, HTML, image or video file).
    */
   inFlow?: boolean;
 }) {
@@ -557,15 +557,29 @@ export function useSentFileComments(input: {
   }, [sentRecords, sent?.rounds, sent?.replyRounds]);
 
   const statuses = sent?.tree.statuses;
+  /** Flat: a card's record (a sent comment, or a draft here) and its entry in the boxes' tree, for its state and its line. */
+  const flatRecord = (annotation: Annotation) => sentById.get(annotation.id) ?? (draftIds.has(annotation.id) ? fileRecords.find((r) => r.id === annotation.id) : undefined);
+  const flatEntry = (record: InboxAnnotationRecord): SentListEntry => ({ id: record.id, sent_reply_id: record.sent_reply_id, reply: isInboxCommentReply(record), images: annotationOf(record).images?.length ?? 0 });
   /**
    * A card's state after its own header, as a box's head says it (ui's `SentCardChips`): a draft's Draft; a sent
-   * one's kind (a thread's), its round, what became of it (comment sends), Live and ✓ Resolved.
+   * one's kind (a thread's), its round, what became of it (comment sends), Live and ✓ Resolved. Flat: the list's
+   * (ui's `SentListState`, its round or Draft and its state at the card's top right), as the screens' panel.
    */
   const withSentRound = (header: ((annotation: Annotation) => ReactNode) | undefined) =>
-    !sent || flat
+    !sent
       ? header
       : (annotation: Annotation) => {
           const own = header?.(annotation) ?? null;
+          if (flat) {
+            const record = flatRecord(annotation);
+            if (!record) return own;
+            return (
+              <>
+                {own}
+                <SentListState entry={flatEntry(record)} tree={sentTree} />
+              </>
+            );
+          }
           if (draftIds.has(annotation.id)) {
             return (
               <>
@@ -621,11 +635,11 @@ export function useSentFileComments(input: {
   const sendableHere = useMemo(() => new Set(onSend ? drafts.filter((r) => r.path === path && r.version === version && isInboxCommentSendable(r)).map((r) => r.id) : []), [onSend, drafts, path, version]);
   /** Flat: ui's list line under each comment (`SentListLine`), as the screens' panel and the comments list. */
   const flatFooter = (annotation: Annotation): ReactNode => {
-    const record = sentById.get(annotation.id) ?? (draftIds.has(annotation.id) ? fileRecords.find((r) => r.id === annotation.id) : undefined);
+    const record = flatRecord(annotation);
     if (!record) return null;
     return (
       <SentListLine
-        entry={{ id: record.id, sent_reply_id: record.sent_reply_id, reply: isInboxCommentReply(record), images: annotationOf(record).images?.length ?? 0 }}
+        entry={flatEntry(record)}
         tree={sentTree}
         {...(!readOnly && onSend && sendableHere.has(record.id) ? { onSend: () => onSend(record.id) } : {})}
         {...(!readOnly && onResolve ? { onResolve: (resolved: boolean) => onResolve(record, resolved) } : {})}

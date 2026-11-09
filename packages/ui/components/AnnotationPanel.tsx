@@ -214,7 +214,9 @@ interface PanelProps {
   renderCardFooter?: (annotation: Annotation) => React.ReactNode;
   /** Host slot rendered inside the header row of each plan-annotation card,
     *  after `author · time` and before the built-in edit/delete actions — the
-    *  place for a status stamp (resolved, needs reply, a reviewer badge). Twin
+    *  place for a status stamp (resolved, needs reply, a reviewer badge); it
+    *  fills the row up to the actions, so what the host gives `ml-auto` sits
+    *  at the top right. Twin
     *  of `renderCardFooter`: the panel stays presentation-only, clicks inside
     *  the slot do not select the card, and it renders under `readOnly` too
     *  (a stamp is a read affordance). Default: nothing rendered, and no
@@ -1439,12 +1441,15 @@ const AnnotationCard: React.FC<{
         <CardByline author={annotation.author} isMe={isMe} timestamp={annotation.createdA} />
         {/* Host header slot (a status stamp etc.) — interactions inside it
             must not toggle card selection, exactly like the footer slot.
-            Rendered under readOnly too: its contents are host-owned. */}
+            Rendered under readOnly too: its contents are host-owned. It takes
+            the row's free space, so what the host pushes right (`ml-auto`)
+            sits at the top right, just before the actions; a press on that
+            free space, not on the host's content, still selects the card. */}
         {header != null && header !== false && (
           <div
             data-annotation-card-header="true"
-            className="flex min-w-0 items-center"
-            onClick={(e: React.MouseEvent) => e.stopPropagation()}
+            className="flex min-w-0 grow items-center"
+            onClick={(e: React.MouseEvent) => { if (e.target !== e.currentTarget) e.stopPropagation(); }}
             onKeyDown={(e: React.KeyboardEvent) => e.stopPropagation()}
           >
             {header}

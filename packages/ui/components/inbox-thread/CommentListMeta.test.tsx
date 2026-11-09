@@ -1,5 +1,6 @@
 /**
- * The line a flat list adds under one comment (`CommentListMeta`): a draft
+ * What a flat list adds to one comment, its state at its head's top right
+ * (`CommentListState`) and its line under it (`CommentListMeta`): a draft
  * says "Draft" and has Send (once, again only when it did not go); a sent
  * one its round, its send's status, "Resolved" with Reopen (Resolve while
  * open), and how many replies are under its passage, never their words;
@@ -33,7 +34,12 @@ async function draw(element: ReactElement): Promise<HTMLElement> {
 test.skipIf(!hasDom)('a draft: "Draft" and Send, pressed once, again only when it did not go', async () => {
   const pressed: number[] = [];
   let answer = false;
-  const host = await draw(<meta.CommentListMeta draft onSend={async () => { pressed.push(1); return answer; }} />);
+  const host = await draw(
+    <>
+      <meta.CommentListState draft />
+      <meta.CommentListMeta draft onSend={async () => { pressed.push(1); return answer; }} />
+    </>,
+  );
   // Pinned on purpose: a draft's word is the person's choice (Draft, R31), the one every list and box says.
   expect(host.querySelector('[data-comment-meta-round]')?.textContent).toBe('Draft');
   const send = host.querySelector<HTMLButtonElement>('[data-comment-meta-send]')!;
@@ -47,7 +53,12 @@ test.skipIf(!hasDom)('a draft: "Draft" and Send, pressed once, again only when i
 
 test.skipIf(!hasDom)('a resolved thread: its round, Resolved alone with Reopen, and what its box holds counted', async () => {
   const resolved: boolean[] = [];
-  const host = await draw(<meta.CommentListMeta round={2} status="replied" resolved counts={{ messages: 4, subThreads: 1, images: 0 }} onResolve={(next) => resolved.push(next)} />);
+  const host = await draw(
+    <>
+      <meta.CommentListState round={2} status="replied" resolved />
+      <meta.CommentListMeta resolved counts={{ messages: 4, subThreads: 1, images: 0 }} onResolve={(next) => resolved.push(next)} />
+    </>,
+  );
   expect(host.querySelector('[data-comment-meta-round]')?.textContent).toBe('Round 2');
   expect(host.querySelector('[data-comment-meta-status]')).toBeNull();
   expect(host.querySelector('[data-comment-meta-resolved]')?.textContent).toBe('Resolved');
@@ -58,13 +69,18 @@ test.skipIf(!hasDom)('a resolved thread: its round, Resolved alone with Reopen, 
 });
 
 test.skipIf(!hasDom)('an open thread offers Resolve; a reply (no state of its own) none; nothing to say draws nothing', async () => {
-  const open = await draw(<meta.CommentListMeta round={1} resolved={false} onResolve={() => {}} />);
+  const open = await draw(<meta.CommentListMeta resolved={false} onResolve={() => {}} />);
   expect(open.querySelector('[data-comment-meta-resolve="resolve"]')).not.toBeNull();
   expect(open.querySelector('[data-comment-meta-resolved]')).toBeNull();
   await act(async () => root!.unmount());
-  const reply = await draw(<meta.CommentListMeta round={1} onResolve={() => {}} />);
+  const reply = await draw(<meta.CommentListMeta onResolve={() => {}} />);
   expect(reply.querySelector('[data-comment-meta-resolve]')).toBeNull();
   await act(async () => root!.unmount());
-  const none = await draw(<meta.CommentListMeta />);
-  expect(none.querySelector('[data-comment-meta]')).toBeNull();
+  const none = await draw(
+    <>
+      <meta.CommentListState />
+      <meta.CommentListMeta />
+    </>,
+  );
+  expect(none.childElementCount).toBe(0);
 });

@@ -39,8 +39,10 @@ export interface AnnotationsListProps {
    * read-only (no Edit or Remove). Absent: the drafts only, as before.
    */
   sent?: readonly InboxAnnotationRecord[];
-  /** One more line under a comment (its round, resolution, Send, the replies under its passage); absent: none. */
+  /** One more line under a comment (Send, Resolve or Reopen, then what its box holds); absent: none. */
   meta?: (record: InboxAnnotationRecord) => ReactNode;
+  /** Its round and state, at the right of its row's head; absent: none. */
+  metaHead?: (record: InboxAnnotationRecord) => ReactNode;
 }
 
 /** What opens the list, and marks a press on it as not a click outside: a press there toggles the list itself. */
@@ -73,6 +75,7 @@ export function AnnotationsList({
   onEditing,
   sent,
   meta,
+  metaHead,
   at,
   press,
   onClose,
@@ -247,9 +250,14 @@ export function AnnotationsList({
                   Unanchored
                 </span>
               )}
-              {!isEditing && !isSent && (
+              {!isEditing && (
                 <>
                   <span className="ib-sp" />
+                  {metaHead?.(record)}
+                </>
+              )}
+              {!isEditing && !isSent && (
+                <>
                   <button type="button" className="ib-aa" onClick={() => onEditing({ id: record.id, text: annotation.text ?? '' })}>
                     Edit
                   </button>

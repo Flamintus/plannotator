@@ -21,11 +21,12 @@
  * - The annotations panel stays today's list, one comment per card with its
  *   controls, flat (a reply or a sub-thread is a card of its own, no tree):
  *   the page's own annotations only (a sent one takes no edit or delete),
- *   each with one more line (ui's `SentListLine`, read from the boxes' tree
- *   as the Inbox's lists read theirs): its round or "Draft", what became of its send,
- *   "Resolved" alone once resolved, with Resolve or Reopen, Send for a draft, and
- *   what its box holds, "2 messages · 1 sub-thread · 1 image" (the replies are read in the box), and Reply, which
- *   opens the reply field in its box.
+ *   each read from the boxes' tree as the Inbox's lists read theirs: at its
+ *   top right (ui's `SentListState`) its round or "Draft" and what became of
+ *   its send, "Resolved" alone once resolved, or "Not delivered"; one more
+ *   line under it (ui's `SentListLine`) with Send for a draft, Reply, which
+ *   opens the reply field in its box, Resolve or Reopen, Retry, then what its
+ *   box holds, "2 messages · 1 sub-thread · 1 image" (the replies are read in the box).
  *
  * A document the viewer does not draw in blocks (an HTML page) has nowhere
  * to put a box: there the panel keeps the threads as cards, as before
@@ -40,7 +41,7 @@
 import React, { useCallback, useEffect, useMemo, useRef } from 'react';
 import type { TextPassage } from '@plannotator/core/passage';
 import type { ReviewThreadNode, ReviewReplyNode } from '@plannotator/core/review-threads';
-import { SentListLine } from '@plannotator/ui/components/inbox-thread/CommentListMeta';
+import { SentListLine, SentListState } from '@plannotator/ui/components/inbox-thread/CommentListMeta';
 import { SentCardChips, sentThreadSlots, useSentThreadsView } from '@plannotator/ui/components/inbox-thread/SentThreads';
 import type { PassageToolbarOptions } from '@plannotator/ui/components/PassageToolbar';
 import { boxPath, sentThreadsFromView, type SentCommentsTree, type SentReplyRow, type SentThreadRecord } from '@plannotator/ui/components/inbox-thread/sentCommentsTree';
@@ -447,8 +448,13 @@ export function useReviewLoopPanel(input: ReviewLoopPanelInput): ReviewLoopPanel
   }, [boxes, blocks, lastBlock, threadsView, selected, boxActions, places]);
   const belowBlock = slotted?.belowBlock;
 
-  // ── In the text: the panel's flat list, one more line per comment ──
-  const listLine = useCallback((annotation: Annotation): React.ReactNode => {
+  // ── In the text: the panel's flat list, each comment's state at its top right and one more line under it ──
+  /**
+   * A card's entry in the boxes' tree, what carried it (null: a draft) and why that did not arrive (`failure`: the
+   * send's word, null when it gave none; undefined when it arrived, or a draft). Null: a card with neither (another's
+   * draft, an agent's reply).
+   */
+  const listEntry = useCallback((annotation: Annotation) => {
     const element = index.elements.get(annotation.id);
     const draft = !element || element.node.draft;
     // A draft of the person's own only (never an agent's comment on the page); never an agent's reply.
@@ -456,13 +462,17 @@ export function useReviewLoopPanel(input: ReviewLoopPanelInput): ReviewLoopPanel
     if (element?.kind === 'reply' && (element.node as ReviewReplyNode).author.kind === 'agent') return null;
     const reply = element?.kind === 'reply';
     const carrier = draft ? null : reply ? (element.node as ReviewReplyNode).message_id : (element!.node as ReviewThreadNode).reply_id;
-    const notDelivered = carrier !== null && failed.has(carrier);
-    const retry = carrier !== null && !readOnly && notDelivered && loop.canRetry(carrier);
+    return { entry: { id: annotation.id, sent_reply_id: carrier, reply, images: annotation.images?.length ?? 0 }, carrier, failure: carrier === null ? undefined : failed.get(carrier) };
+  }, [index, failed]);
+  const listLine = useCallback((annotation: Annotation): React.ReactNode => {
+    const listed = listEntry(annotation);
+    if (!listed) return null;
+    const { entry, carrier, failure } = listed;
+    const retry = carrier !== null && !readOnly && failure !== undefined && loop.canRetry(carrier);
     return (
       <SentListLine
-        entry={{ id: annotation.id, sent_reply_id: carrier, reply, images: annotation.images?.length ?? 0 }}
+        entry={entry}
         tree={boxes?.tree ?? NO_TREE}
-        withoutStatus={notDelivered}
         {...(readOnly
           ? {}
           : {
@@ -472,11 +482,6 @@ export function useReviewLoopPanel(input: ReviewLoopPanelInput): ReviewLoopPanel
               ...(inText && boxes ? { onReply: () => replyInBox(annotation.id) } : {}),
             })}
       >
-        {notDelivered && (
-          <span className={`${CHIP} bg-destructive/15 text-destructive`} data-review-loop-chip="failed" title={failed.get(carrier) ?? undefined}>
-            Not delivered
-          </span>
-        )}
         {retry && (
           <PressButton
             action="retry"
@@ -492,11 +497,26 @@ export function useReviewLoopPanel(input: ReviewLoopPanelInput): ReviewLoopPanel
         )}
       </SentListLine>
     );
-  }, [index, readOnly, sendDrafts, failed, loop, resolveThread, notify, boxes, inText, replyInBox]);
+  }, [listEntry, readOnly, sendDrafts, loop, resolveThread, notify, boxes, inText, replyInBox]);
 
-  /** A card's state, as a box's head says it (ui's `SentCardChips`), plus the screens' own: New, Not delivered. */
+  /**
+   * A card's state, as a box's head says it, plus the screens' own: New, Not delivered. In the text, the flat list's
+   * (ui's `SentListState`, at the card's top right); else its chips (ui's `SentCardChips`).
+   */
   const renderCardHeader = useCallback((annotation: Annotation): React.ReactNode => {
-    if (inText) return null;
+    if (inText) {
+      const listed = listEntry(annotation);
+      if (!listed) return null;
+      return (
+        <SentListState entry={listed.entry} tree={boxes?.tree ?? NO_TREE} withoutStatus={listed.failure !== undefined}>
+          {listed.failure !== undefined && (
+            <span className={`${CHIP} bg-destructive/15 text-destructive`} data-review-loop-chip="failed" title={listed.failure ?? undefined}>
+              Not delivered
+            </span>
+          )}
+        </SentListState>
+      );
+    }
     const element = index.elements.get(annotation.id);
     if (!element || element.node.draft) {
       // A draft of the person's own (never an agent's comment on the page): Draft, as its box says.
@@ -528,7 +548,7 @@ export function useReviewLoopPanel(input: ReviewLoopPanelInput): ReviewLoopPanel
         )}
       </>
     );
-  }, [index, failed, loop, inText]);
+  }, [index, failed, loop, inText, listEntry, boxes]);
 
   const renderCardFooter = useCallback((annotation: Annotation): React.ReactNode => {
     if (inText) return listLine(annotation);

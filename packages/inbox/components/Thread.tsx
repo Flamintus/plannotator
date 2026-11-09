@@ -146,7 +146,7 @@ import { useSentComments } from './SentComments';
 import { unfoldOpenThreads } from '../sentComments';
 import { isInboxCommentSendable } from '@plannotator/core/inbox-comment-sends';
 import { isInboxCommentReply } from '@plannotator/core/inbox-comment-threads';
-import { SentListLine } from '@plannotator/ui/components/inbox-thread/CommentListMeta';
+import { SentListLine, SentListState, type SentListEntry } from '@plannotator/ui/components/inbox-thread/CommentListMeta';
 
 export { routeSendAnnotations, sendTargetsOf, type SendTarget };
 
@@ -2544,16 +2544,19 @@ export function ThreadPane({ notice, thread, threadSteps = null, codeReview = fa
     else if (listHome && (records.some((record) => record.id === id) || sentComments.records.some((record) => record.id === id))) setCommentsList((open) => ({ at: id, press: (open?.press ?? 0) + 1 }));
   };
   /**
-   * A comment's line in the list (experimental "persistent-comments"; ui's `SentListLine`, as the screens' panel and
-   * the file's): a draft "Not sent" (and Send, with comment sends); a sent one its round, what became of its send, its
-   * resolution with Resolve or Reopen, and what its box holds (messages, sub-threads, images; read in its box). Off: no line.
+   * A comment in the list (experimental "persistent-comments"; ui's `SentListState` and `SentListLine`, as the screens'
+   * panel and the file's): at its head's right, a draft's Draft, a sent one's round and what became of its send or its
+   * resolution; in its line, a draft's Send (with comment sends), a sent one's Resolve or Reopen, then what its box
+   * holds (messages, sub-threads, images; read in its box). Off: neither.
    */
+  const commentEntry = (record: InboxAnnotationRecord): SentListEntry => ({ id: record.id, sent_reply_id: record.sent_reply_id, reply: isInboxCommentReply(record), images: Array.isArray((record.annotation as { images?: unknown }).images) ? ((record.annotation as { images: unknown[] }).images.length) : 0 });
+  const commentHead = (record: InboxAnnotationRecord): React.ReactNode => <SentListState entry={commentEntry(record)} tree={sentComments.tree} />;
   const commentMeta = (record: InboxAnnotationRecord): React.ReactNode => {
     if (!files?.sent_comments) return null;
     const { send, resolve } = sentComments;
     return (
       <SentListLine
-        entry={{ id: record.id, sent_reply_id: record.sent_reply_id, reply: isInboxCommentReply(record), images: Array.isArray((record.annotation as { images?: unknown }).images) ? ((record.annotation as { images: unknown[] }).images.length) : 0 }}
+        entry={commentEntry(record)}
         tree={sentComments.tree}
         {...(send && isInboxCommentSendable(record) ? { onSend: () => send(record.id) } : {})}
         {...(resolve ? { onResolve: (resolved: boolean) => resolve(record, resolved) } : {})}
@@ -2564,7 +2567,7 @@ export function ThreadPane({ notice, thread, threadSteps = null, codeReview = fa
   const commentsListProps: AnnotationsListProps = {
     records,
     // A guided review's sent comments are not drawn (they went with the person's verdict): not listed either.
-    ...(files?.sent_comments ? { sent: sentListed, meta: commentMeta } : {}),
+    ...(files?.sent_comments ? { sent: sentListed, meta: commentMeta, metaHead: commentHead } : {}),
     attachments: allFiles,
     onEdit: editRecord,
     onRemove: removeRecord,
