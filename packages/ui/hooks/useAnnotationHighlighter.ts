@@ -2067,7 +2067,13 @@ export function useAnnotationHighlighter({
       if (manualMarks.length > 0) targetElements = Array.from(manualMarks);
     }
 
-    if (targetElements.length === 0) return;
+    if (targetElements.length === 0) {
+      // No words of its own painted (a comment on the whole document, or one whose words are gone): its thread's box
+      // in the text, where the host draws one (ui `SentThreads`, `data-sent-comment`), is where it is.
+      const box = containerRef.current.querySelector(`[data-sent-comment="${CSS.escape(selectedAnnotationId)}"]`);
+      box?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      return;
+    }
 
     targetElements.forEach(el => el.classList.add('focused'));
     targetElements[0].scrollIntoView({ behavior: 'smooth', block: 'center' });
