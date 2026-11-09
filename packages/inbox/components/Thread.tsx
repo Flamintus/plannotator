@@ -2546,8 +2546,8 @@ export function ThreadPane({ notice, thread, threadSteps = null, codeReview = fa
   /**
    * A comment in the list (experimental "persistent-comments"; ui's `SentListState` and `SentListLine`, as the screens'
    * panel and the file's): at its head's right, a draft's Draft, a sent one's round and what became of its send or its
-   * resolution; in its line, a draft's Send (with comment sends), a sent one's Resolve or Reopen, then what its box
-   * holds (messages, sub-threads, images; read in its box). Off: neither.
+   * resolution; in its line, what its box holds (messages, sub-threads, images; read in its box), then at its right a
+   * draft's Send (with comment sends), a sent one's Resolve or Reopen. Off: neither.
    */
   const commentEntry = (record: InboxAnnotationRecord): SentListEntry => ({ id: record.id, sent_reply_id: record.sent_reply_id, reply: isInboxCommentReply(record), images: Array.isArray((record.annotation as { images?: unknown }).images) ? ((record.annotation as { images: unknown[] }).images.length) : 0 });
   const commentHead = (record: InboxAnnotationRecord): React.ReactNode => <SentListState entry={commentEntry(record)} tree={sentComments.tree} />;

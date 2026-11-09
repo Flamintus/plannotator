@@ -6,12 +6,12 @@
  * (`CommentListState`): its round ("Round 2", or "Draft" for a draft) and its
  * state, what became of its send (Queued, Delivered, Read, Working, Replied)
  * or its resolution ("Resolved", in the colour the boxes give it, in place of
- * what became of its send). In the line under it (`CommentListMeta`): its
- * controls first, framed: Send for a draft (it goes alone, at once), Reply
- * (where the host opens its box's field) and Resolve or Reopen for a sent
- * thread; then what its box holds, as its folded line counts it ("2 messages
- * · 1 sub-thread · 1 image", `boxCounts`; the replies themselves are read in
- * the thread's box, in the text).
+ * what became of its send). In the line under it (`CommentListMeta`): what
+ * its box holds, as its folded line counts it ("2 messages · 1 sub-thread · 1
+ * image", `boxCounts`; the replies themselves are read in the thread's box,
+ * in the text), then at its right its controls, framed: Send for a draft (it
+ * goes alone, at once), Reply (where the host opens its box's field) and
+ * Resolve or Reopen for a sent thread.
  *
  * One element for every list: the screens' annotations panel and the Inbox
  * window's lists, each entry read from the boxes' tree by one mapping
@@ -124,8 +124,8 @@ export function SentListState({ entry, tree, withoutStatus = false, children }: 
 }
 
 /**
- * The line under one entry of a flat list (`readEntry`): a draft's Send (`onSend`); a thread's Reply (`onReply`) and
- * Resolve or Reopen (`onResolve`), then what its box holds. `children`: the host's own controls (a Retry).
+ * The line under one entry of a flat list (`readEntry`): a thread's box counted, then at its right a draft's Send
+ * (`onSend`), a thread's Reply (`onReply`) and Resolve or Reopen (`onResolve`). `children`: the host's own controls (a Retry).
  */
 export function SentListLine({
   entry,
@@ -181,7 +181,7 @@ export function CommentListState({ draft = false, round, status, resolved, child
   );
 }
 
-/** The rounds' line under one comment of a flat list, its controls then its counts; nothing when there is nothing to say. */
+/** The rounds' line under one comment of a flat list, its counts then its controls at its right; nothing when there is nothing to say. */
 export function CommentListMeta({ draft = false, resolved, counts, onSend, onResolve, onReply, children }: Omit<CommentListMetaProps, 'round' | 'status'>) {
   // Reply and Resolve belong to a thread, the one with a state of its own (never a draft, never a reply).
   const thread = !draft && resolved !== undefined;
@@ -189,8 +189,13 @@ export function CommentListMeta({ draft = false, resolved, counts, onSend, onRes
   if (!actions && !counts) return null;
   return (
     <div className="mt-1.5 flex flex-wrap items-center gap-x-1.5 gap-y-1 text-[11px] text-muted-foreground" data-comment-meta="">
+      {counts && (
+        <span className="min-w-0 truncate" data-comment-meta-replies={counts.messages - 1} data-comment-meta-counts="">
+          {boxCounts(counts.messages, counts.subThreads, counts.images)}
+        </span>
+      )}
       {actions && (
-        <span className="flex shrink-0 items-center gap-1">
+        <span className="ml-auto flex shrink-0 items-center gap-1">
           {draft && onSend && <SendButton onSend={onSend} className={`${ACTION} font-semibold text-primary`} />}
           {thread && onReply && (
             <button
@@ -219,11 +224,6 @@ export function CommentListMeta({ draft = false, resolved, counts, onSend, onRes
             </button>
           )}
           {children}
-        </span>
-      )}
-      {counts && (
-        <span className="min-w-0 truncate" data-comment-meta-replies={counts.messages - 1} data-comment-meta-counts="">
-          {boxCounts(counts.messages, counts.subThreads, counts.images)}
         </span>
       )}
     </div>

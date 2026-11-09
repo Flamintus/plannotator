@@ -39,7 +39,7 @@ export interface AnnotationsListProps {
    * read-only (no Edit or Remove). Absent: the drafts only, as before.
    */
   sent?: readonly InboxAnnotationRecord[];
-  /** One more line under a comment (Send, Resolve or Reopen, then what its box holds); absent: none. */
+  /** One more line under a comment (what its box holds, then Send, Resolve or Reopen at its right); absent: none. */
   meta?: (record: InboxAnnotationRecord) => ReactNode;
   /** Its round and state, at the right of its row's head; absent: none. */
   metaHead?: (record: InboxAnnotationRecord) => ReactNode;
