@@ -46,6 +46,9 @@ export interface TrackedPlace {
 /** Beyond this many cells, a difference's middle is read as replaced whole. */
 const MAX_CELLS = 4_000_000;
 
+/** Beyond this many pairs of a removed and an added line, a changed run is not paired. */
+const MAX_PAIRS = 400;
+
 /** The text's fingerprint: FNV-1a, 32 bits, over its UTF-8 bytes, in hexadecimal. */
 export function textHash(text: string): string {
   let hash = 0x811c9dc5;
@@ -72,7 +75,9 @@ export function linesText(text: string, lines: PlaceLines): string {
 /**
  * Where each line of `previous` went in `current`: index i (0-based) holds
  * the 1-based new line, the next new line for a removed one, 0 for one
- * removed at the end.
+ * removed at the end. Within a run of changed lines, a removed line goes to
+ * the added line most like it, when one is at least half alike: a line
+ * retouched where lines were added before it goes to its new version.
  */
 export function lineMap(previous: readonly string[], current: readonly string[]): number[] {
   const m = previous.length;
@@ -94,6 +99,9 @@ export function lineMap(previous: readonly string[], current: readonly string[])
   const next = (j: number) => (pre + j < n ? pre + j + 1 : 0);
   if (newCount === 0 || (oldCount + 1) * (newCount + 1) > MAX_CELLS) {
     for (let i = 0; i < oldCount; i++) map[pre + i] = next(0);
+    const removed = Array.from({ length: oldCount }, (_, i) => pre + i);
+    const added = Array.from({ length: newCount }, (_, j) => pre + j);
+    pairChanged(map, previous, current, removed, added);
     return map;
   }
   // lcs[i * width + j]: the longest common run of old[i..] and new[j..], over the middle.
@@ -108,19 +116,50 @@ export function lineMap(previous: readonly string[], current: readonly string[])
   }
   let i = 0;
   let j = 0;
+  let removed: number[] = [];
+  let added: number[] = [];
   while (i < oldCount) {
     if (j < newCount && previous[pre + i] === current[pre + j]) {
+      pairChanged(map, previous, current, removed, added);
+      removed = [];
+      added = [];
       map[pre + i] = pre + j + 1;
       i++;
       j++;
     } else if (j >= newCount || lcs[(i + 1) * width + j]! >= lcs[i * width + j + 1]!) {
       map[pre + i] = next(j);
+      removed.push(pre + i);
       i++;
     } else {
+      added.push(pre + j);
       j++;
     }
   }
+  for (; j < newCount; j++) added.push(pre + j);
+  pairChanged(map, previous, current, removed, added);
   return map;
+}
+
+/**
+ * Within a run of changed lines, each removed line (`removed`, indices of
+ * `previous`) goes to the added line (`added`, indices of `current`) most
+ * like it, the first on a tie, when it is at least half alike.
+ */
+function pairChanged(map: number[], previous: readonly string[], current: readonly string[], removed: readonly number[], added: readonly number[]): void {
+  if (removed.length === 0 || added.length === 0 || removed.length * added.length > MAX_PAIRS) return;
+  for (const i of removed) {
+    const old = (previous[i] ?? '').trim();
+    let best = -1;
+    let at = -1;
+    for (const k of added) {
+      const ratio = levenshteinRatio(old, (current[k] ?? '').trim());
+      if (ratio > best) {
+        best = ratio;
+        at = k;
+      }
+    }
+    if (at >= 0 && best >= 0.5) map[i] = at + 1;
+  }
 }
 
 /** Lines `start..end` of the previous text, as `map` sends them into a text of `count` lines (crit's remapLines). */
