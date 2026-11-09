@@ -2436,8 +2436,10 @@ const App: React.FC = () => {
   // mutates the Viewer DOM, so reconciling new content against the old subtree throws
   // removeChild errors — a changed key remounts it cleanly instead. StickyHeaderLane
   // observes a node inside Viewer, so it re-anchors off the same token.
+  // A linked document reloaded from disk (an agent's edit, applyEditedDocument) remounts too: the old
+  // highlights' DOM would otherwise outlive its words.
   const viewerContentKey = linkedDocHook.isActive
-    ? `doc:${linkedDocHook.filepath}`
+    ? `doc:${linkedDocHook.filepath}:${editGeneration}`
     : annotateSource === 'message' && selectedMessageId
       ? `msg:${selectedMessageId}`
       : `plan:${editGeneration}`;
