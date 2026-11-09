@@ -202,12 +202,17 @@ const nullableText = (field: unknown) => field === null || typeof field === "str
 const optionalNullableText = (field: unknown) => field === undefined || nullableText(field);
 const isLines = (field: unknown) => field === undefined || (Array.isArray(field) && field.length === 2 && field.every((n) => Number.isInteger(n) && n >= 1) && field[1] >= field[0]);
 
+/** The fields that let a place follow its text (`ReviewPlaceFields`): optional strings. */
+const isPlaceFields = (on: Record<string, unknown>) =>
+  (on.lines_text === undefined || (typeof on.lines_text === "string" && on.lines_text.length <= QUOTE_MAX)) &&
+  (on.text_hash === undefined || (typeof on.text_hash === "string" && /^[0-9a-f]{8}$/.test(on.text_hash)));
+
 function isAnchor(value: unknown): value is ReviewAnchor {
   if (!value || typeof value !== "object") return false;
   const on = value as Record<string, unknown>;
   if (on.kind === "message") return typeof on.message_id === "string";
-  if (on.kind === "file") return typeof on.path === "string" && on.path !== "" && isLines(on.lines);
-  if (on.kind === "plan") return (on.version === undefined || (Number.isInteger(on.version) && (on.version as number) >= 1)) && isLines(on.lines);
+  if (on.kind === "file") return typeof on.path === "string" && on.path !== "" && isLines(on.lines) && isPlaceFields(on);
+  if (on.kind === "plan") return (on.version === undefined || (Number.isInteger(on.version) && (on.version as number) >= 1)) && isLines(on.lines) && isPlaceFields(on);
   return false;
 }
 

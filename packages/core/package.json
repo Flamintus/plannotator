@@ -63,6 +63,7 @@
     "./inbox-comment-sends": "./inbox-comment-sends.ts",
     "./review-threads": "./review-threads.ts",
     "./passage": "./passage.ts",
+    "./place": "./place.ts",
     "./diagram-anchor": "./diagram-anchor.ts",
     "./image-region": "./image-region.ts",
     "./open-in-apps": "./open-in-apps.ts",

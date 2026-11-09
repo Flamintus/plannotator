@@ -49,10 +49,20 @@ import { ulid } from "./ulid";
 export type ReviewAnchor =
   /** A passage of an agent's message: the message of the session the person picked (`message_id` as the client names it). */
   | { kind: "message"; message_id: string }
-  /** A file's words: its path as the client names it, and the lines they are on when known. */
-  | { kind: "file"; path: string; lines?: [number, number] }
-  /** The plan under review: the version commented and the lines, when known. */
-  | { kind: "plan"; version?: number; lines?: [number, number] };
+  /** A file's words: its path as the client names it, and the lines they are on when known (`ReviewPlaceFields`). */
+  | ({ kind: "file"; path: string; lines?: [number, number] } & ReviewPlaceFields)
+  /** The plan under review: the version commented and the lines, when known (`ReviewPlaceFields`). */
+  | ({ kind: "plan"; version?: number; lines?: [number, number] } & ReviewPlaceFields);
+
+/**
+ * What lets a comment's lines follow the text when it changes (packages/core/place.ts):
+ * the lines' text when the comment was made (never refreshed), and the fingerprint
+ * (`textHash`) of the text the lines are counted in (written again when they move).
+ */
+export interface ReviewPlaceFields {
+  lines_text?: string;
+  text_hash?: string;
+}
 
 /** The agent session that wrote a reply. */
 export interface ReviewAgent {

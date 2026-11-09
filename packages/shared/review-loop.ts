@@ -48,6 +48,7 @@ import { readHostMessagesValue, type HostMessage } from "./host-messages";
 import { plannotatorToolReplyHow } from "./plannotator-tool";
 import {
   ReviewJournalError,
+  anchorReviewComment,
   closeReviewJournal,
   markReviewSendsDelivered,
   markReviewSendsRead,
@@ -70,13 +71,14 @@ import {
   type ReviewCommentInput,
   type ReviewTarget,
 } from "./review-journal";
-import type { ReviewAgent, ReviewReplyHow, ReviewSend, ReviewSendMode } from "@plannotator/core/review-threads";
+import type { ReviewAgent, ReviewAnchor, ReviewReplyHow, ReviewSend, ReviewSendMode } from "@plannotator/core/review-threads";
 
 export const REVIEW_THREADS_PATH = "/api/threads";
 export const REVIEW_THREADS_SEND_PATH = "/api/threads/send";
 export const REVIEW_THREADS_RESOLVE_PATH = "/api/threads/resolve";
 export const REVIEW_THREADS_LIVE_PATH = "/api/threads/live";
 export const REVIEW_THREADS_LIVE_MODE_PATH = "/api/threads/live-mode";
+export const REVIEW_THREADS_ANCHOR_PATH = "/api/threads/anchor";
 export const REVIEW_THREADS_REOPEN_PATH = "/api/threads/reopen";
 export const HOST_THREADS_PATH = "/api/host/threads";
 export const HOST_THREADS_REPLY_PATH = "/api/host/threads/reply";
@@ -105,6 +107,7 @@ const PATHS: ReadonlySet<string> = new Set([
   REVIEW_THREADS_RESOLVE_PATH,
   REVIEW_THREADS_LIVE_PATH,
   REVIEW_THREADS_LIVE_MODE_PATH,
+  REVIEW_THREADS_ANCHOR_PATH,
   REVIEW_THREADS_REOPEN_PATH,
   HOST_THREADS_PATH,
   HOST_THREADS_REPLY_PATH,
@@ -475,6 +478,28 @@ export function createReviewLoop(options: ReviewLoopOptions): ReviewLoop {
     }
   };
 
+  /**
+   * Where a comment's words are now, as the page found them after its text
+   * changed on disk (packages/core/place.ts): its place (`on`, the same kind)
+   * and whether its words are gone (`unanchored`). Not a person's act: it is
+   * written while the review is ending too.
+   */
+  const handleAnchor = async (body: unknown): Promise<HostControlAnswer> => {
+    if (!available()) return unavailable();
+    if (!isRecord(body) || typeof body.id !== "string" || !body.id) return { status: 400, body: { error: "id: the comment or sub-thread." } };
+    if (typeof body.unanchored !== "boolean") return { status: 400, body: { error: "unanchored: whether its words are gone." } };
+    if (body.on !== undefined && !isRecord(body.on)) return { status: 400, body: { error: "on: its place, of the same kind." } };
+    const { id, unanchored } = body as { id: string; unanchored: boolean };
+    const on = body.on as ReviewAnchor | undefined;
+    try {
+      const comment = await retryReviewJournalWrite(() => anchorReviewComment(writing, { key: key! }, id, { ...(on ? { on } : {}), unanchored }));
+      push();
+      return { status: 200, body: { comment, ...state() } };
+    } catch (error) {
+      return journalRefusal(error);
+    }
+  };
+
   // ── The host's side ──
 
   const handleHost = async (request: ReviewLoopRequest): Promise<HostControlAnswer> => {
@@ -549,6 +574,7 @@ export function createReviewLoop(options: ReviewLoopOptions): ReviewLoop {
       if (request.pathname === REVIEW_THREADS_REOPEN_PATH) return handleReopen();
       if (request.pathname === REVIEW_THREADS_LIVE_PATH) return handleLive(request.body);
       if (request.pathname === REVIEW_THREADS_LIVE_MODE_PATH) return handleLiveMode(request.body);
+      if (request.pathname === REVIEW_THREADS_ANCHOR_PATH) return handleAnchor(request.body);
       return request.pathname === REVIEW_THREADS_SEND_PATH ? handleSend(request.body) : handleResolve(request.body);
     },
     messages: () => (pushedMessages ? [...pushedMessages] : null),
