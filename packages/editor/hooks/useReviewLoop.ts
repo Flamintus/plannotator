@@ -17,6 +17,7 @@
  * is handed over again by the same key (the server writes nothing twice).
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { ReviewAnchor } from '@plannotator/core/review-threads';
 import { EMPTY_REVIEW_LOOP_INDEX, indexReviewLoop, readReviewLoopState, type ReviewLoopCommentInput, type ReviewLoopIndex, type ReviewLoopState } from '../reviewLoop';
 
 export const REVIEW_THREADS_URL = '/api/threads';
@@ -25,6 +26,7 @@ export const REVIEW_THREADS_RESOLVE_URL = '/api/threads/resolve';
 export const REVIEW_THREADS_LIVE_URL = '/api/threads/live';
 export const REVIEW_THREADS_LIVE_MODE_URL = '/api/threads/live-mode';
 export const REVIEW_THREADS_REOPEN_URL = '/api/threads/reopen';
+export const REVIEW_THREADS_ANCHOR_URL = '/api/threads/anchor';
 
 /** What a send did: its id and round when it went, or why it did not. */
 export interface ReviewLoopSendResult {
@@ -111,6 +113,8 @@ export interface ReviewLoop {
   liveMode: boolean;
   /** The review's Live mode on or off. The page sends the drafts waiting first, as one thread's Live does. */
   setLiveMode: (live: boolean) => Promise<{ ok: boolean; error?: string }>;
+  /** Where a comment's words are now, after the text changed on disk (packages/core/place.ts): its place, and whether its words are gone. */
+  anchor: (id: string, on: ReviewAnchor, unanchored: boolean) => Promise<{ ok: boolean; error?: string }>;
   /**
    * Takes up the review the person ended here (its decision was reopenable):
    * the server decides again and tells the agent. `final`: it can no longer be
@@ -248,6 +252,7 @@ export function useReviewLoop(options: { enabled: boolean }): ReviewLoop {
   const resolve = useCallback((id: string, resolved: boolean) => write(REVIEW_THREADS_RESOLVE_URL, { id, resolved }), [write]);
   const setLive = useCallback((id: string, live: boolean) => write(REVIEW_THREADS_LIVE_URL, { id, live }), [write]);
   const setLiveMode = useCallback((live: boolean) => write(REVIEW_THREADS_LIVE_MODE_URL, { live }), [write]);
+  const anchor = useCallback((id: string, on: ReviewAnchor, unanchored: boolean) => write(REVIEW_THREADS_ANCHOR_URL, { id, on, unanchored }), [write]);
 
   const reopen = useCallback(async (): Promise<{ ok: boolean; error?: string; final?: boolean }> => {
     let response: Response;
@@ -287,6 +292,7 @@ export function useReviewLoop(options: { enabled: boolean }): ReviewLoop {
     setLive,
     liveMode: enabled && state?.view.live_mode === true,
     setLiveMode,
+    anchor,
     reopen,
     isNew,
     markSeen,

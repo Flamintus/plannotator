@@ -935,8 +935,15 @@ export function useAnnotationHighlighter({
 
   // --- Helpers ---
 
-  const findTextInDOM = useCallback((searchText: string): Range | null => {
+  const findTextInDOM = useCallback((searchText: string, blockId?: string): Range | null => {
     if (!containerRef.current) return null;
+    // The block the words were last placed in (a thread's place, followed
+    // through the text's changes: packages/core/place.ts) is searched first,
+    // then the whole document, as before.
+    const placeRoot = blockId
+      ? containerRef.current.querySelector(`[data-block-id="${CSS.escape(blockId)}"]`)
+      : null;
+    let root: Node = containerRef.current;
 
     // Search for an exact substring match inside the container's text tree.
     // Falls back to a multi-text-node walk when the match spans siblings.
@@ -944,7 +951,7 @@ export function useAnnotationHighlighter({
       if (!needle || !containerRef.current) return null;
 
       const walker = document.createTreeWalker(
-        containerRef.current,
+        root,
         NodeFilter.SHOW_TEXT,
         {
           acceptNode: (node) => isAnnotationExcludedTextNode(node)
@@ -1067,15 +1074,19 @@ export function useAnnotationHighlighter({
     // transform the renderer applies to plain text (emoji shortcodes +
     // smart punctuation) so annotations made before those transforms
     // shipped can still re-bind to their target after reload.
-    const direct = searchOnce(searchText);
-    if (direct) return direct;
-
-    const transformed = transformPlainText(searchText);
-    if (transformed !== searchText) {
-      return searchOnce(transformed);
+    const search = (): Range | null => {
+      const direct = searchOnce(searchText);
+      if (direct) return direct;
+      const transformed = transformPlainText(searchText);
+      return transformed !== searchText ? searchOnce(transformed) : null;
+    };
+    if (placeRoot) {
+      root = placeRoot;
+      const inPlace = search();
+      if (inPlace) return inPlace;
+      root = containerRef.current;
     }
-
-    return null;
+    return search();
   }, []);
 
   /** The annotation a selection's source makes, or null for a blank quote. No side effects. */
@@ -1389,7 +1400,7 @@ export function useAnnotationHighlighter({
         } catch {}
       }
 
-      const range = findTextInDOM(ann.originalText);
+      const range = findTextInDOM(ann.originalText, ann.blockId || undefined);
       if (!range) {
         if (rejectedRestoreText !== null) {
           onRestoreMismatchRef.current?.(ann, rejectedRestoreText);

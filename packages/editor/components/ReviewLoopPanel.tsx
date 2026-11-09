@@ -36,7 +36,7 @@
  * under it is open); the agent's replies are cards under their comment;
  * words selected in a sent card offer a sub-thread on that passage.
  */
-import React, { useCallback, useMemo } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef } from 'react';
 import type { TextPassage } from '@plannotator/core/passage';
 import type { ReviewThreadNode, ReviewReplyNode } from '@plannotator/core/review-threads';
 import { SentListLine } from '@plannotator/ui/components/inbox-thread/CommentListMeta';
@@ -49,13 +49,14 @@ import { buildReplyAnnotation } from '@plannotator/ui/utils/annotationReply';
 import { passageCommentFields, type PassageComment, type PassageMark } from '@plannotator/ui/utils/passageSelection';
 import { generateId } from '@plannotator/ui/utils/generateId';
 import type { ReviewLoop, ReviewLoopSendResult } from '../hooks/useReviewLoop';
-import { EMPTY_REVIEW_LOOP_INDEX, isPassageAnnotation, reviewLoopCards, reviewLoopPassages, reviewLoopThreadOf, type ReviewLoopElement } from '../reviewLoop';
+import { EMPTY_REVIEW_LOOP_INDEX, isPassageAnnotation, reviewLoopCards, reviewLoopPassages, reviewLoopThreadOf, type ReviewLoopElement, type ReviewLoopPlace } from '../reviewLoop';
 
 const CHIP = 'ml-1 shrink-0 rounded px-1.5 py-0.5 text-[9px] font-medium';
 const ACTION = 'rounded px-1.5 py-0.5 text-[11px] text-muted-foreground transition-colors hover:bg-muted hover:text-foreground disabled:cursor-default disabled:opacity-50';
 const NO_PASSAGES: readonly PassageMark[] = [];
 /** The screens' document selection toolbar (the `Viewer`'s, every action): a passage of a box's message offers the same. */
 const DOCUMENT_TOOLBAR: PassageToolbarOptions = {};
+const NO_PLACES: ReadonlyMap<string, ReviewLoopPlace> = new Map();
 const NO_TREE: SentCommentsTree<SentThreadRecord> = { rounds: new Map(), resolved: new Set(), replies: new Map(), subThreads: new Map(), openBelow: new Set(), passages: new Map() };
 
 type CardParts = { quote?: boolean; images?: boolean; text?: boolean; actions?: boolean; reply?: boolean; passage?: boolean };
@@ -114,6 +115,8 @@ export interface ReviewLoopPanelInput {
   blocks: readonly Block[];
   /** The comment selected on the page (its card, its highlight): its box is where the person is. */
   selected?: string | null;
+  /** Where each thread on the document shown is, its lines followed through the text's changes (`reviewLoopPlaces`). */
+  places?: ReadonlyMap<string, ReviewLoopPlace>;
 }
 
 export interface ReviewLoopPanelProps {
@@ -131,7 +134,7 @@ export interface ReviewLoopPanelProps {
 
 /** The panel's props under the loop; null while it is not available (the panel is today's). */
 export function useReviewLoopPanel(input: ReviewLoopPanelInput): ReviewLoopPanelProps | null {
-  const { loop, annotations, here, person, readOnly, addDraft, sendNow, select, reply, edit, notify, blocks, selected = null } = input;
+  const { loop, annotations, here, person, readOnly, addDraft, sendNow, select, reply, edit, notify, blocks, selected = null, places = NO_PLACES } = input;
   const { index, state } = loop;
   const inText = input.threadsInText;
   const held = useMemo(() => new Map(annotations.map((annotation) => [annotation.id, annotation])), [annotations]);
@@ -308,16 +311,21 @@ export function useReviewLoopPanel(input: ReviewLoopPanelInput): ReviewLoopPanel
     const passages = reviewLoopPassages({ index: EMPTY_REVIEW_LOOP_INDEX, drafts: subDrafts, offsets: loop.offsets, wordsOf: (id) => byId.get(id)?.text });
     return { top, replies, subThreads, passages };
   }, [textView, annotations, index, byId, loop.offsets]);
-  /** A thread's drawing data: the page's annotation when it holds it (its block); else its words, under the block they are found in. */
+  /**
+   * A thread's drawing data: the page's annotation when it holds it; else its words. Its block is its place
+   * (`places`, its lines followed through the text's changes) when the journal knows its lines; else the page's
+   * annotation's, else the block its words are found in.
+   */
   const annotationOf = useCallback((id: string): Record<string, unknown> | undefined => {
     const own = held.get(id);
-    if (own) return own as unknown as Record<string, unknown>;
+    const place = places.get(id)?.blockId ?? undefined;
+    if (own) return (place && place !== own.blockId ? { ...own, blockId: place } : own) as unknown as Record<string, unknown>;
     const element = index.elements.get(id);
     if (!element || element.kind !== 'thread' || element.under !== null) return undefined;
     const node = element.node as ReviewThreadNode;
-    const block = node.quote ? blocks.find((entry) => entry.content.includes(node.quote))?.id : undefined;
+    const block = place ?? (node.quote ? blocks.find((entry) => entry.content.includes(node.quote))?.id : undefined);
     return { originalText: node.quote, text: node.text, ...(block ? { blockId: block } : {}) };
-  }, [held, index, blocks]);
+  }, [held, index, blocks, places]);
   /**
    * The boxes' tree, read from the whole view with the page's drafts (the boxes and the panel's list read it), and the
    * threads on what the page shows now, the page's own drafts after the sent ones.
@@ -336,8 +344,28 @@ export function useReviewLoopPanel(input: ReviewLoopPanelInput): ReviewLoopPanel
     });
     const shown = new Set(textView.threads.filter((thread) => here(thread)).map((thread) => thread.id));
     const drafts: SentThreadRecord[] = ownDrafts.top.map((annotation) => ({ id: annotation.id, annotation: annotation as unknown as Record<string, unknown>, sent_reply_id: null }));
-    return { tree: built.tree, roots: [...built.threads.filter((record) => shown.has(record.id)), ...drafts] };
-  }, [textView, ownDrafts, index, loop, annotationOf, here]);
+    // A thread with a place is Unanchored when its words were not found there or elsewhere (Orphaned), and stays at its place.
+    const placed = (record: SentThreadRecord): SentThreadRecord => {
+      const place = places.get(record.id);
+      if (!place) return record;
+      const { unanchored_at: _was, ...rest } = record;
+      return place.found ? rest : { ...rest, unanchored_at: 'unanchored' };
+    };
+    return { tree: built.tree, roots: [...built.threads.filter((record) => shown.has(record.id)).map(placed), ...drafts] };
+  }, [textView, ownDrafts, index, loop, annotationOf, here, places]);
+  // A thread the page followed from the text its lines were counted in: its new place written to the journal, once per text.
+  const anchored = useRef(new Set<string>());
+  const anchor = loop.anchor;
+  useEffect(() => {
+    if (readOnly) return;
+    for (const [id, place] of places) {
+      if (!place.move) continue;
+      const key = `${id}:${place.move.on.kind !== 'message' ? place.move.on.text_hash : ''}`;
+      if (anchored.current.has(key)) continue;
+      anchored.current.add(key);
+      void anchor(id, place.move.on, place.move.unanchored);
+    }
+  }, [places, anchor, readOnly]);
   const foldedIds = useMemo(() => new Set(boxes ? [...boxes.tree.resolved].filter((id) => !boxes.tree.openBelow.has(id)) : []), [boxes]);
   const threadsView = useSentThreadsView(!!boxes && boxes.roots.length > 0 && !readOnly, foldedIds);
   const boxActions = useMemo(
@@ -370,20 +398,23 @@ export function useReviewLoopPanel(input: ReviewLoopPanelInput): ReviewLoopPanel
   const lastBlock = blocks.length > 0 ? blocks[blocks.length - 1]!.id : null;
   const belowBlock = useMemo(() => {
     if (!boxes || boxes.roots.length === 0) return undefined;
-    const slots = sentThreadSlots(boxes.roots, blocks, { group: 'doc', tree: boxes.tree, view: threadsView, selected, ...boxActions });
+    const kept = new Set([...places].filter(([, place]) => place.blockId !== null).map(([id]) => id));
+    // A place whose quote is gone is marked, as the passage is not there to highlight (packages/editor/reviewLoopBoxes.css).
+    const marked = new Set([...places].filter(([, place]) => !place.quoteHere && place.blockId !== null).map(([, place]) => place.blockId!));
+    const slots = sentThreadSlots(boxes.roots, blocks, { group: 'doc', tree: boxes.tree, view: threadsView, selected, ...boxActions }, { kept });
     // The screens' viewer has no slot after the document: what goes at its end goes under its last block.
     return (block: Block): React.ReactNode => {
       const below = slots.below(block);
       const after = block.id === lastBlock ? slots.after : null;
       if (!below && !after) return null;
       return (
-        <div className="pn-review-boxes" data-review-loop-boxes={block.id}>
+        <div className="pn-review-boxes" data-review-loop-boxes={block.id} data-place-marked={marked.has(block.id) ? '' : undefined}>
           {below}
           {after}
         </div>
       );
     };
-  }, [boxes, blocks, lastBlock, threadsView, selected, boxActions]);
+  }, [boxes, blocks, lastBlock, threadsView, selected, boxActions, places]);
 
   // ── In the text: the panel's flat list, one more line per comment ──
   const listLine = useCallback((annotation: Annotation): React.ReactNode => {

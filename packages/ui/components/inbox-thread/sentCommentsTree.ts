@@ -172,19 +172,21 @@ function walkThreadView<A, R extends SentThreadRecord>(
  * under the block its passage starts in (`annotation.blockId`, or where the
  * viewer found its words since, `moved`), several on one block in the order
  * given; a thread whose block is not drawn, or whose words were not found
- * (`unanchored`, or its kept `unanchored_at`), at the document's end.
+ * (`unanchored`, or its kept `unanchored_at`), at the document's end, unless
+ * its place is kept (`kept`: its lines followed through the text's changes,
+ * packages/core/place.ts), where it stays, Unanchored.
  */
 export function placeThreads<R extends SentThreadRecord>(
   records: readonly R[],
   blockIds: ReadonlySet<string>,
-  found: { moved?: ReadonlyMap<string, string>; unanchored?: ReadonlySet<string> } = {},
+  found: { moved?: ReadonlyMap<string, string>; unanchored?: ReadonlySet<string>; kept?: ReadonlySet<string> } = {},
 ): { byBlock: Map<string, R[]>; rest: R[] } {
   const byBlock = new Map<string, R[]>();
   const rest: R[] = [];
   for (const record of records) {
     const stored = record.annotation.blockId;
     const block = found.moved?.get(record.id) ?? (typeof stored === 'string' ? stored : '');
-    const lost = found.unanchored ? found.unanchored.has(record.id) : typeof record.unanchored_at === 'string';
+    const lost = (found.unanchored ? found.unanchored.has(record.id) : typeof record.unanchored_at === 'string') && !found.kept?.has(record.id);
     if (lost || !blockIds.has(block)) rest.push(record);
     else byBlock.set(block, [...(byBlock.get(block) ?? []), record]);
   }

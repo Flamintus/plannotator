@@ -19,7 +19,8 @@
  */
 import type { ReviewThreadsState } from '@plannotator/core/external-annotation';
 import { passageOffset } from '@plannotator/ui/utils/passageSelection';
-import type { ReviewAnchor, ReviewReplyNode, ReviewThreadNode, ReviewThreadView } from '@plannotator/core/review-threads';
+import type { ReviewAnchor, ReviewPlaceFields, ReviewReplyNode, ReviewThreadNode, ReviewThreadView } from '@plannotator/core/review-threads';
+import { linesText, placeBase, textHash, trackPlace } from '@plannotator/core/place';
 import { AnnotationType, type Annotation } from '@plannotator/ui/types';
 import { PASSAGE_ANNOTATION_PREFIX } from '@plannotator/ui/utils/annotationOwnsHighlight';
 import type { PassageMark } from '@plannotator/ui/utils/passageSelection';
@@ -176,13 +177,80 @@ export function reviewLoopSentToDraw(input: {
   view: ReviewThreadView | null | undefined;
   held: ReadonlySet<string>;
   here: (top: ReviewThreadNode) => boolean;
+  /** Where each thread is now (`reviewLoopPlaces`): its block, when its place moved since it was sent. */
+  places?: ReadonlyMap<string, ReviewLoopPlace>;
 }): Annotation[] {
   const out: Annotation[] = [];
   for (const node of input.view?.threads ?? []) {
     if (node.draft || node.parent || input.held.has(node.id) || !input.here(node)) continue;
     const drawn = node.annotation as Partial<Annotation> | undefined;
     if (!drawn || typeof drawn.blockId !== 'string' || typeof drawn.originalText !== 'string') continue;
-    out.push({ ...(drawn as Annotation), id: node.id });
+    const place = input.places?.get(node.id)?.blockId;
+    // Moved: its stored positions no longer lead to its words; its words are looked for in its place first.
+    out.push(place && place !== drawn.blockId
+      ? { ...(drawn as Annotation), id: node.id, blockId: place, startMeta: undefined, endMeta: undefined }
+      : { ...(drawn as Annotation), id: node.id });
+  }
+  return out;
+}
+
+/** The block a line (1-based) is in: the last one starting at or before it, else the first. */
+export function blockAtLine(blocks: readonly { id: string; startLine?: number }[], line: number): string | null {
+  let at: string | null = null;
+  for (const block of blocks) {
+    if (typeof block.startLine !== 'number') continue;
+    if (block.startLine > line) return at ?? block.id;
+    at = block.id;
+  }
+  return at;
+}
+
+/** Where a thread is in the text the page shows (packages/core/place.ts). */
+export interface ReviewLoopPlace {
+  /** The block its place starts in. */
+  blockId: string | null;
+  /** Its words were found (at the place followed, or elsewhere); else Orphaned, at the place followed. */
+  found: boolean;
+  /** Its quote is in its place (highlighted there); else the place itself is marked. */
+  quoteHere: boolean;
+  /** Its new place, to write to the journal: the page followed its lines from the text they were counted in. */
+  move: { on: ReviewAnchor; unanchored: boolean } | null;
+}
+
+/**
+ * Where each top thread on what the page shows is (`here`), for the ones the
+ * journal knows the lines of: followed from the text they were counted in
+ * when the page holds it (`previous`, by `text_hash`), then checked, else
+ * looked for elsewhere, else kept, not found. A thread followed from a
+ * previous text carries its move, for the journal, when its place changed.
+ */
+export function reviewLoopPlaces(input: {
+  view: ReviewThreadView | null | undefined;
+  text: string;
+  previous: readonly string[];
+  blocks: readonly { id: string; startLine?: number }[];
+  here: (top: ReviewThreadNode) => boolean;
+}): Map<string, ReviewLoopPlace> {
+  const out = new Map<string, ReviewLoopPlace>();
+  if (!input.view || input.blocks.length === 0) return out;
+  let hash: string | null = null;
+  for (const node of input.view.threads) {
+    const on = node.on;
+    if (node.parent || on.kind === 'message' || !on.lines || !input.here(node)) continue;
+    const base = placeBase(on.text_hash, input.text);
+    const from = base === 'unknown' && on.text_hash !== undefined
+      ? input.previous.find((text) => text !== input.text && textHash(text) === on.text_hash)
+      : undefined;
+    const tracked = trackPlace({ lines: on.lines, lines_text: on.lines_text, quote: node.quote }, input.text, from);
+    // Followed from the text its lines were counted in: written again, counted in this one now (its `text_hash`).
+    const moved = from !== undefined;
+    hash ??= textHash(input.text);
+    out.set(node.id, {
+      blockId: blockAtLine(input.blocks, tracked.lines[0]),
+      found: tracked.found,
+      quoteHere: tracked.quoteHere,
+      move: moved ? { on: { ...on, lines: tracked.lines, text_hash: hash }, unanchored: !tracked.found } : null,
+    });
   }
   return out;
 }
@@ -332,6 +400,17 @@ function blockLines(blocks: readonly { id: string; startLine?: number; content?:
 }
 
 /**
+ * What lets a comment's lines follow its text when it changes (packages/core/place.ts),
+ * when the page knows the text its blocks were read from: the lines' text, unless too
+ * long for a record, and the text's fingerprint.
+ */
+function placeFields(text: string | undefined, lines: [number, number]): ReviewPlaceFields {
+  if (text === undefined) return {};
+  const words = linesText(text, lines);
+  return { ...(words !== '' && words.length <= QUOTE_MAX ? { lines_text: words } : {}), text_hash: textHash(text) };
+}
+
+/**
  * The person's drafts as a send carries them, in order: a reply under a sent
  * thread (`re`, a comment), a sub-thread on a passage of a sent message
  * (`parent`), and any other annotation as a comment on the place it is on
@@ -341,7 +420,7 @@ function blockLines(blocks: readonly { id: string; startLine?: number; content?:
  * under the entry.
  */
 export function reviewLoopCommentInputs(
-  groups: readonly { on: ReviewAnchor; annotations: readonly Annotation[]; blocks?: readonly { id: string; startLine?: number; content?: string }[] }[],
+  groups: readonly { on: ReviewAnchor; annotations: readonly Annotation[]; blocks?: readonly { id: string; startLine?: number; content?: string }[]; text?: string }[],
   context: {
     index: ReviewLoopIndex;
     /** The page's annotations and the panel's cards, by id (to walk a reply draft up to its thread). */
@@ -381,7 +460,7 @@ export function reviewLoopCommentInputs(
       const lines = on.kind !== 'message' && !on.lines && annotation.type !== AnnotationType.GLOBAL_COMMENT ? blockLines(group.blocks, annotation.blockId) : null;
       out.push({
         ...base,
-        on: lines && on.kind !== 'message' ? { ...on, lines } : on,
+        on: lines && on.kind !== 'message' ? { ...on, lines, ...placeFields(group.text, lines) } : on,
         quote: annotation.type === AnnotationType.GLOBAL_COMMENT ? '' : clip(annotation.originalText ?? '', QUOTE_MAX),
         ...kind,
         annotation: annotation as unknown as Record<string, unknown>,

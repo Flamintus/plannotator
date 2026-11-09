@@ -277,7 +277,8 @@ import { useAnnotationJump } from './hooks/useAnnotationJump';
 import { planRevisionBlocker, usePlanRevisions, type PlanRevisionSnapshot } from './hooks/usePlanRevisions';
 import { useReviewLoop } from './hooks/useReviewLoop';
 import { useReviewLoopPanel } from './components/ReviewLoopPanel';
-import { mergeHostMessages, reviewLoopCommentInputs, reviewLoopDraftGoesNow, reviewLoopEndState, reviewLoopSentToDraw, withoutSent, type ReviewLoopCommentInput } from './reviewLoop';
+import { blockAtLine, mergeHostMessages, reviewLoopCommentInputs, reviewLoopDraftGoesNow, reviewLoopEndState, reviewLoopPlaces, reviewLoopSentToDraw, withoutSent, type ReviewLoopCommentInput } from './reviewLoop';
+import { linesText, trackPlace } from '@plannotator/core/place';
 import type { ReviewAnchor, ReviewThreadNode } from '@plannotator/core/review-threads';
 import { AgentNudgeBanner } from './components/AgentNudgeBanner';
 import { useDocumentWebMcp } from './webmcp/useDocumentWebMcp';
@@ -587,6 +588,13 @@ const App: React.FC = () => {
     () => blocksForRenderAs(displayedMarkdown, renderAs, parseFrontmatter, activeParseDocPath),
     [renderAs, displayedMarkdown, parseFrontmatter, activeParseDocPath],
   );
+  // The text shown before this one (an agent's edit on disk, another file): a thread's lines follow from the
+  // text they were counted in to this one when it is that one (packages/core/place.ts, by `text_hash`).
+  const [shownTexts, setShownTexts] = useState<{ current: string; previous: string | null }>({ current: displayedMarkdown, previous: null });
+  if (shownTexts.current !== displayedMarkdown) setShownTexts({ current: displayedMarkdown, previous: shownTexts.current });
+  // The document as the page last applied it: what an edit replaces (`applyEditedDocument`).
+  const markdownRef = useRef(markdown);
+  markdownRef.current = markdown;
   // A config file's version diff shows its chunks as code, in the language
   // (and under the same size limit) its document block already resolved.
   const planDiffCodeDocument = useMemo(
@@ -3060,6 +3068,17 @@ const App: React.FC = () => {
     // Match the display parse (blocks memo) — the active document's
     // frontmatter rule must apply here too or the remapped blockIds drift.
     const newBlocks = parseMarkdownToBlocks(next, { frontmatter: parseFrontmatterRef.current });
+    // A comment's block follows its lines from the text replaced to this one, as a thread's place does
+    // (packages/core/place.ts): checked there, else its words looked for elsewhere, else kept as followed.
+    const before = markdownRef.current;
+    const oldBlocks = before !== next ? parseMarkdownToBlocks(before, { frontmatter: parseFrontmatterRef.current }) : null;
+    const followed = (a: Annotation): string | null => {
+      const block = oldBlocks?.find((entry) => entry.id === a.blockId);
+      if (!block || typeof block.startLine !== 'number') return null;
+      const lines: [number, number] = [block.startLine, Math.max(block.startLine, block.startLine + (block.content ?? '').replace(/\n+$/, '').split('\n').length - 1)];
+      const place = trackPlace({ lines, lines_text: linesText(before, lines), quote: a.originalText }, next, before);
+      return blockAtLine(newBlocks, place.lines[0]);
+    };
     // An answer follows its question by key, not by quote: the prompt is the
     // quote, and a reworded prompt is a different question (blockId '' then,
     // so the panel lists the answer as unanchored and it still exports).
@@ -3067,11 +3086,11 @@ const App: React.FC = () => {
     const remapped = sourceAnnotations.map((a) => {
       if (isQuestionAnswerRow(a)) return remapAnswer(a);
       if (a.diffContext || a.type === AnnotationType.GLOBAL_COMMENT || a.id.startsWith('ann-checkbox-')) return a;
-      const blk = newBlocks.find((b) => b.content.includes(a.originalText));
-      if ((blk?.id ?? '') === a.blockId) return a;
+      const blk = followed(a) ?? newBlocks.find((b) => b.content.includes(a.originalText))?.id ?? '';
+      if (blk === a.blockId) return a;
       // Block moved: also strip startMeta/endMeta — fromStore() anchors by
       // positional parent index without validating text. Text-search is safe.
-      return { ...a, blockId: blk?.id ?? '', startMeta: undefined, endMeta: undefined };
+      return { ...a, blockId: blk, startMeta: undefined, endMeta: undefined };
     });
     setMarkdown(next);
     setEditGeneration((g) => g + 1);
@@ -5707,17 +5726,28 @@ const App: React.FC = () => {
   // from the journal: back among the page's annotations, its highlight painted, never sent again
   // (`reviewLoopDraftGoesNow` leaves what was sent alone).
   const reviewView = reviewLoop.available ? reviewLoop.state?.view : undefined;
+  // Where each thread on the document shown is, its lines followed through the text's changes (packages/core/place.ts).
+  const reviewPlaces = useMemo(
+    () => reviewLoopPlaces({
+      view: reviewView,
+      text: displayedMarkdown,
+      previous: [shownTexts.previous, previousPlan].filter((text): text is string => typeof text === 'string'),
+      blocks,
+      here: reviewHere,
+    }),
+    [reviewView, displayedMarkdown, shownTexts.previous, previousPlan, blocks, reviewHere],
+  );
   useEffect(() => {
     if (!reviewView || isLoading) return;
     const current = annotationsRef.current;
     const held = new Set([...current, ...allAnnotations].map((annotation) => annotation.id));
-    const added = reviewLoopSentToDraw({ view: reviewView, held, here: reviewHere });
+    const added = reviewLoopSentToDraw({ view: reviewView, held, here: reviewHere, places: reviewPlaces });
     if (added.length === 0) return;
     annotationsRef.current = [...current, ...added];
     setAnnotations(annotationsRef.current);
     // Painted once the text is drawn; never cancelled by this effect running again for the annotations it just added.
     setTimeout(() => viewerRef.current?.applySharedAnnotations(added.filter(annotationOwnsHighlight)), 100);
-  }, [reviewView, isLoading, allAnnotations, reviewHere]);
+  }, [reviewView, isLoading, allAnnotations, reviewHere, reviewPlaces]);
   const reviewPanel = useReviewLoopPanel({
     loop: reviewLoop,
     annotations: allAnnotations,
@@ -5738,6 +5768,7 @@ const App: React.FC = () => {
     threadsInText: renderAs !== 'html' && !isEditingMarkdown && !isPlanDiffActive,
     blocks,
     selected: selectedAnnotationId,
+    places: reviewPlaces,
   });
 
   const annotationDocumentGroups = useMemo(() => {

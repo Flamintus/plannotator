@@ -115,3 +115,11 @@ button.ib-sentb-quote:hover, button.ib-sentb-quote:focus-visible { color: var(--
 .pn-review-boxes .ib-btn.ib-pri { background: var(--primary); border-color: var(--primary); color: var(--primary-foreground); }
 .pn-review-boxes .ib-btn.ib-ghost { border-color: transparent; background: transparent; color: var(--muted-foreground); }
 .pn-review-boxes .ib-btn.ib-sm { height: 28px; padding: 0 10px; font-size: 12.5px; }
+
+/* A thread's place whose quote is gone (packages/core/place.ts; ReviewLoopPanel's `data-place-marked`): the block its
+   box is under is marked, a grey bar at its left and a faint tint, as the passage is not there to highlight. */
+[data-block-id]:has(+ [data-below-block] .pn-review-boxes[data-place-marked]) {
+  box-shadow: -10px 0 0 -7px color-mix(in srgb, var(--muted-foreground) 55%, transparent);
+  background: color-mix(in srgb, var(--muted-foreground) 7%, transparent);
+  border-radius: 2px;
+}
