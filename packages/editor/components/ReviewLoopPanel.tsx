@@ -23,7 +23,7 @@
  *   the page's own annotations only (a sent one takes no edit or delete),
  *   each with one more line (ui's `SentListLine`, read from the boxes' tree
  *   as the Inbox's lists read theirs): its round or "Draft", what became of its send,
- *   "✓ Resolved" with Resolve or Reopen, Send for a draft, and
+ *   "Resolved" alone once resolved, with Resolve or Reopen, Send for a draft, and
  *   what its box holds, "2 messages · 1 sub-thread · 1 image" (the replies are read in the box), and Reply, which
  *   opens the reply field in its box.
  *
