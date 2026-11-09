@@ -947,7 +947,7 @@ function SentThreadBox<R extends SentThreadRecord>({ record, root, lost, tree, v
  * (`subs`, counted), and whether an agent's reply among them, at any depth, is New (`fresh`); and whether the comment
  * selected on the page is one of the messages under it, at any depth (`selected`).
  */
-function heldUnder(
+export function heldUnder(
   id: string,
   replies: ReadonlyMap<string, readonly SentReplyRow[]>,
   subThreads: ReadonlyMap<string, readonly SentThreadRecord[]>,

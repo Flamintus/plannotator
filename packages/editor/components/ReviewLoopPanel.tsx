@@ -370,6 +370,13 @@ export function useReviewLoopPanel(input: ReviewLoopPanelInput): ReviewLoopPanel
   }, [places, anchor, readOnly]);
   const foldedIds = useMemo(() => new Set(boxes ? [...boxes.tree.resolved].filter((id) => !boxes.tree.openBelow.has(id)) : []), [boxes]);
   const threadsView = useSentThreadsView(!!boxes && boxes.roots.length > 0 && !readOnly, foldedIds);
+  /** Reply from the column: the thread's box drawn open with its reply field, brought into view, as the box's own Reply opens it. */
+  const replyInBox = useCallback((id: string) => {
+    const byDefault = foldedIds.has(id);
+    if (threadsView.isFolded(id, byDefault)) threadsView.toggleFold(id, byDefault);
+    threadsView.setBox((open) => ({ at: id, text: open?.at === id && !open.passage ? open.text : '', opened: (open?.opened ?? 0) + 1 }));
+    setTimeout(() => document.querySelector(`[data-sent-comment="${CSS.escape(id)}"]`)?.scrollIntoView({ block: 'nearest', behavior: 'smooth' }), 60);
+  }, [foldedIds, threadsView]);
   const boxActions = useMemo(
     () => ({
       onOpen: (record: SentThreadRecord) => onSelect(record.id),
@@ -434,10 +441,17 @@ export function useReviewLoopPanel(input: ReviewLoopPanelInput): ReviewLoopPanel
     const retry = carrier !== null && !readOnly && notDelivered && loop.canRetry(carrier);
     return (
       <SentListLine
-        entry={{ id: annotation.id, sent_reply_id: carrier, reply }}
+        entry={{ id: annotation.id, sent_reply_id: carrier, reply, images: annotation.images?.length ?? 0 }}
         tree={boxes?.tree ?? NO_TREE}
         withoutStatus={notDelivered}
-        {...(readOnly ? {} : { onSend: () => sendDrafts([annotation]), onResolve: (resolved: boolean) => void resolveThread(annotation.id, resolved) })}
+        {...(readOnly
+          ? {}
+          : {
+              onSend: () => sendDrafts([annotation]),
+              onResolve: (resolved: boolean) => void resolveThread(annotation.id, resolved),
+              // Its box is in the text: Reply opens its field there.
+              ...(inText && boxes ? { onReply: () => replyInBox(annotation.id) } : {}),
+            })}
       >
         {notDelivered && (
           <span className={`${CHIP} bg-destructive/15 text-destructive`} data-review-loop-chip="failed" title={failed.get(carrier) ?? undefined}>
@@ -459,7 +473,7 @@ export function useReviewLoopPanel(input: ReviewLoopPanelInput): ReviewLoopPanel
         )}
       </SentListLine>
     );
-  }, [index, readOnly, sendDrafts, failed, loop, resolveThread, notify, boxes]);
+  }, [index, readOnly, sendDrafts, failed, loop, resolveThread, notify, boxes, inText, replyInBox]);
 
   /** A card's state, as a box's head says it (ui's `SentCardChips`), plus the screens' own: New, Not delivered. */
   const renderCardHeader = useCallback((annotation: Annotation): React.ReactNode => {

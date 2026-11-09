@@ -625,10 +625,11 @@ export function useSentFileComments(input: {
     if (!record) return null;
     return (
       <SentListLine
-        entry={{ id: record.id, sent_reply_id: record.sent_reply_id, reply: isInboxCommentReply(record) }}
+        entry={{ id: record.id, sent_reply_id: record.sent_reply_id, reply: isInboxCommentReply(record), images: annotationOf(record).images?.length ?? 0 }}
         tree={sentTree}
         {...(!readOnly && onSend && sendableHere.has(record.id) ? { onSend: () => onSend(record.id) } : {})}
         {...(!readOnly && onResolve ? { onResolve: (resolved: boolean) => onResolve(record, resolved) } : {})}
+        {...(!readOnly && sent?.onReply && sentIds.has(record.id) ? { onReply: () => replyInBox(record.id) } : {})}
       />
     );
   };
@@ -682,6 +683,13 @@ export function useSentFileComments(input: {
   const roots = useMemo(() => sentHere.filter((record) => !isInboxCommentUnderAnother(record)), [sentHere]);
   const live = !readOnly && !!onResolve;
   const threadsView = useSentThreadsView(live && !!onSubThread && roots.length > 0, foldedIds);
+  /** Reply from the panel's list: the thread's box in the text drawn open with its reply field, brought into view. */
+  const replyInBox = (id: string) => {
+    const byDefault = foldedIds.has(id);
+    if (threadsView.isFolded(id, byDefault)) threadsView.toggleFold(id, byDefault);
+    threadsView.setBox((open) => ({ at: id, text: open?.at === id && !open.passage ? open.text : '', opened: (open?.opened ?? 0) + 1 }));
+    setTimeout(() => document.querySelector(`[data-sent-comment="${CSS.escape(id)}"]`)?.scrollIntoView({ block: 'nearest', behavior: 'smooth' }), 60);
+  };
   const [moved, setMoved] = useState<{ key: string; blocks: ReadonlyMap<string, string> }>({ key: '', blocks: new Map() });
   /** What the viewer found of the comments' words: Unanchored as above, and the block each one's words are in now. */
   const reportRestore = useCallback(

@@ -2546,14 +2546,14 @@ export function ThreadPane({ notice, thread, threadSteps = null, codeReview = fa
   /**
    * A comment's line in the list (experimental "persistent-comments"; ui's `SentListLine`, as the screens' panel and
    * the file's): a draft "Not sent" (and Send, with comment sends); a sent one its round, what became of its send, its
-   * resolution with Resolve or Reopen, and how many replies are under its passage (read in its box). Off: no line.
+   * resolution with Resolve or Reopen, and what its box holds (messages, sub-threads, images; read in its box). Off: no line.
    */
   const commentMeta = (record: InboxAnnotationRecord): React.ReactNode => {
     if (!files?.sent_comments) return null;
     const { send, resolve } = sentComments;
     return (
       <SentListLine
-        entry={{ id: record.id, sent_reply_id: record.sent_reply_id, reply: isInboxCommentReply(record) }}
+        entry={{ id: record.id, sent_reply_id: record.sent_reply_id, reply: isInboxCommentReply(record), images: Array.isArray((record.annotation as { images?: unknown }).images) ? ((record.annotation as { images: unknown[] }).images.length) : 0 }}
         tree={sentComments.tree}
         {...(send && isInboxCommentSendable(record) ? { onSend: () => send(record.id) } : {})}
         {...(resolve ? { onResolve: (resolved: boolean) => resolve(record, resolved) } : {})}

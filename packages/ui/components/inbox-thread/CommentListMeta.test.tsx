@@ -45,16 +45,16 @@ test.skipIf(!hasDom)('a draft: "Draft" and Send, pressed once, again only when i
   expect(send.disabled).toBe(true);
 });
 
-test.skipIf(!hasDom)('a sent thread: its round, status, Resolved with Reopen, and the replies under its passage counted', async () => {
+test.skipIf(!hasDom)('a resolved thread: its round, Resolved alone with Reopen, and what its box holds counted', async () => {
   const resolved: boolean[] = [];
-  const host = await draw(<meta.CommentListMeta round={2} status="replied" resolved replies={3} onResolve={(next) => resolved.push(next)} />);
+  const host = await draw(<meta.CommentListMeta round={2} status="replied" resolved counts={{ messages: 4, subThreads: 1, images: 0 }} onResolve={(next) => resolved.push(next)} />);
   expect(host.querySelector('[data-comment-meta-round]')?.textContent).toBe('Round 2');
-  expect(host.querySelector('[data-comment-meta-status="replied"]')?.textContent).toBe('Replied');
+  expect(host.querySelector('[data-comment-meta-status]')).toBeNull();
   expect(host.querySelector('[data-comment-meta-resolved]')?.textContent).toBe('Resolved');
-  expect(host.querySelector('[data-comment-meta-replies]')?.textContent).toBe('↳ 3 replies under the passage');
+  expect(host.querySelector('[data-comment-meta-counts]')?.textContent).toBe('4 messages \u00b7 1 sub-thread');
   await act(async () => host.querySelector<HTMLButtonElement>('[data-comment-meta-resolve="reopen"]')!.click());
   expect(resolved).toEqual([false]);
-  expect(meta.repliesUnderPassage(1)).toBe('↳ 1 reply under the passage');
+  expect(meta.boxCounts(1, 0, 2)).toBe('1 message \u00b7 2 images');
 });
 
 test.skipIf(!hasDom)('an open thread offers Resolve; a reply (no state of its own) none; nothing to say draws nothing', async () => {
