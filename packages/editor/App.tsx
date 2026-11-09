@@ -4796,23 +4796,25 @@ const App: React.FC = () => {
     if (annotateMode) return { kind: 'file', path: sourceFilePath || 'document' };
     return { kind: 'plan', ...(versionInfo?.version ? { version: versionInfo.version } : {}) };
   };
-  type ReviewDraftGroup = { on: ReviewAnchor; annotations: Annotation[]; blocks?: Block[]; globalAttachments: ImageAttachment[]; codeAnnotations?: CodeAnnotation[]; place: string | null };
+  type ReviewDraftGroup = { on: ReviewAnchor; annotations: Annotation[]; blocks?: Block[]; text?: string; globalAttachments: ImageAttachment[]; codeAnnotations?: CodeAnnotation[]; place: string | null };
+  /** The text a group's blocks were read from, when they are the document shown's: its comments' lines then follow it (packages/core/place.ts). */
+  const shownText = (groupBlocks: readonly Block[] | undefined) => (groupBlocks !== undefined && groupBlocks === blocks ? { text: displayedMarkdown } : {});
   /** What a round carries, by what it is on: every document's (every message's on `last`) drafts and reference images, what was sent left out. */
   const reviewDraftGroups = (): ReviewDraftGroup[] => {
     if (messageMultiSelectMode) {
       return buildFeedbackMessageEntries().flatMap((entry) => [
         { on: { kind: 'message' as const, message_id: entry.messageId }, annotations: entry.annotations, globalAttachments: entry.globalAttachments, codeAnnotations: entry.codeAnnotations, place: `message ${entry.messageId}` },
-        ...[...entry.linkedDocs].map(([path, doc]) => ({ on: { kind: 'file' as const, path }, annotations: doc.annotations, blocks: doc.blocks, globalAttachments: doc.globalAttachments, place: path })),
+        ...[...entry.linkedDocs].map(([path, doc]) => ({ on: { kind: 'file' as const, path }, annotations: doc.annotations, blocks: doc.blocks, ...shownText(doc.blocks), globalAttachments: doc.globalAttachments, place: path })),
       ]);
     }
     const sections = getFeedbackSections();
     return [
-      { on: reviewRootAnchor(), annotations: sections.annotations, blocks: sections.blocks, globalAttachments: sections.globalAttachments, place: null },
-      ...[...sections.linkedDocuments].map(([path, doc]) => ({ on: { kind: 'file' as const, path }, annotations: doc.annotations, blocks: doc.blocks, globalAttachments: doc.globalAttachments, place: path })),
+      { on: reviewRootAnchor(), annotations: sections.annotations, blocks: sections.blocks, ...shownText(sections.blocks), globalAttachments: sections.globalAttachments, place: null },
+      ...[...sections.linkedDocuments].map(([path, doc]) => ({ on: { kind: 'file' as const, path }, annotations: doc.annotations, blocks: doc.blocks, ...shownText(doc.blocks), globalAttachments: doc.globalAttachments, place: path })),
     ];
   };
   /** The drafts as a send carries them (a reply draft is walked up to its thread through the page's annotations and the panel's cards). */
-  const reviewCommentsOf = (groups: readonly { on: ReviewAnchor; annotations: readonly Annotation[]; blocks?: readonly Block[] }[]): ReviewLoopCommentInput[] => {
+  const reviewCommentsOf = (groups: readonly { on: ReviewAnchor; annotations: readonly Annotation[]; blocks?: readonly Block[]; text?: string }[]): ReviewLoopCommentInput[] => {
     const byId = new Map<string, Annotation>();
     for (const annotation of allAnnotations) byId.set(annotation.id, annotation);
     for (const group of groups) for (const annotation of group.annotations) byId.set(annotation.id, annotation);
@@ -4899,8 +4901,8 @@ const App: React.FC = () => {
   /** One draft (or a live thread's reply) sent alone, at once: the round stays open. */
   const sendReviewDraftsNow = async (drafts: readonly Annotation[]) => {
     const group = messageMultiSelectMode || !linkedDocHook.isActive || !linkedDocHook.filepath
-      ? { on: reviewRootAnchor(), annotations: [...drafts], blocks }
-      : { on: { kind: 'file' as const, path: linkedDocHook.filepath }, annotations: [...drafts], blocks };
+      ? { on: reviewRootAnchor(), annotations: [...drafts], blocks, text: displayedMarkdown }
+      : { on: { kind: 'file' as const, path: linkedDocHook.filepath }, annotations: [...drafts], blocks, text: displayedMarkdown };
     const comments = reviewCommentsOf([group]);
     if (comments.length === 0) return null;
     const result = await reviewLoop.send({ mode: 'now', comments });
