@@ -245,13 +245,14 @@ export type SentState = 'draft' | InboxCommentSendStatus | 'resolved';
 
 /**
  * The colour a state's chip takes, the one source of it (`data-sent-tone`, styled alike in the Inbox's and the
- * screens' CSS, and the frame of the box where the person is, `data-sent-box-tone`): a draft light blue, sent orange,
- * replied violet, resolved green, as the terminal's (docs/états-des-annotations.md); the others none, grey.
+ * screens' CSS, and the frame of the box where the person is, `data-sent-box-tone`): a draft light blue, sent orange
+ * (read and working too: still waiting for the agent's answer), replied violet, resolved green, as the terminal's
+ * (docs/états-des-annotations.md); queued none, grey.
  */
 export type SentTone = 'draft' | 'sent' | 'replied' | 'resolved';
 export function sentTone(state: SentState | undefined): SentTone | undefined {
   if (state === 'draft') return 'draft';
-  if (state === 'delivered') return 'sent';
+  if (state === 'delivered' || state === 'read' || state === 'working') return 'sent';
   if (state === 'replied') return 'replied';
   if (state === 'resolved') return 'resolved';
   return undefined;

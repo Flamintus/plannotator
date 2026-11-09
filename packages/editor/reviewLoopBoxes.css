@@ -24,8 +24,8 @@
 .ib-sentb-card[data-sent-draft] { border-style: dashed; }
 /* Where the person is (the bench, R25): every box's frame is grey at rest, at any depth, folded or not; only the innermost
    box under the pointer, holding the keyboard's focus or holding the comment selected on the page takes a colour, its
-   state's (R37, ui `sentBoxState`, `data-sent-box-tone`: Draft, Sent, Replied), grey for a state with none (Queued, Read,
-   Working), green once resolved (as the terminal's rail lights its note). A box around it stays grey. */
+   state's (R37, ui `sentBoxState`, `data-sent-box-tone`: Draft, Sent, Read and Working orange, Replied), grey for Queued,
+   green once resolved (as the terminal's rail lights its note). A box around it stays grey. */
 .ib-sentb-card { --ib-sentb-here: var(--muted-foreground); }
 .ib-sentb-card[data-sent-box-tone] { --ib-sentb-here: var(--ib-sent-tone); }
 .ib-sentb-card:is(:hover, :has(:focus-visible), [data-sent-selected]):not(:has(.ib-sentb-card:hover, .ib-sentb-card :focus-visible, .ib-sentb-card[data-sent-selected])) { border-color: var(--ib-sentb-here); }
