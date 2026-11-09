@@ -17,11 +17,11 @@
  * and `ib-sentc-*` rules, which stay in packages/inbox/inbox.css and ship in
  * @plannotator/ui/inbox-thread.css.
  *
- * At a box's head the passage and what the head says of it (`SentChips`: its
- * kind when not a comment, Deletion, Looks good or its label; its comment's
- * round, a draft's Send at any depth; the box's state, the state of the
- * person's last message in it, Draft, what became of its send or Replied, or
- * ✓ Resolved alone, `sentBoxState`; Live, Unanchored), Reply and Resolve; then its messages: the comment, and the
+ * At a box's head, as the terminal's (docs/états-des-annotations.md, Dispositions; words in their colours, a dot
+ * between them): its kind when not a comment (Deletion, Looks good or its label) before the passage, Orphaned and
+ * ⚡ Live after it (`BoxKind`, `BoxLeftMarks`); its comment's round and the box's state on the right, the state last
+ * (`BoxRightMarks`: the state of the person's last message in it, Draft, what became of its send or Replied, or
+ * Resolved alone, `sentBoxState`); then a draft's Send, Reply and Resolve; then its messages: the comment, and the
  * replies under it, each with who wrote it (the person's, the comment
  * included, its state while not final, `SentMessageState`; an agent's New;
  * never the round the head says). A sub-thread is a box in the box, in the message
@@ -300,10 +300,10 @@ export function SentStatusChip({ status }: { status: InboxCommentSendStatus | un
  * agent answers (Queued, Read and Working said Sent), then nothing. An agent's reply (no draft, no status) says none.
  */
 function SentMessageState({ draft, status }: { draft: boolean; status: InboxCommentSendStatus | undefined }) {
-  if (draft) return <span className="ib-sentc-chip" data-sent-tone="draft">{SENT_DRAFT_WORD}</span>;
+  if (draft) return <span className="ib-sentb-ind" data-sent-tone="draft">{SENT_DRAFT_WORD}</span>;
   if (!status || status === 'replied') return null;
   return (
-    <span className="ib-sentc-chip" data-sent-status={status} data-sent-tone="sent">
+    <span className="ib-sentb-ind" data-sent-status={status} data-sent-tone="sent">
       {SENT_STATUS_WORDS.delivered}
     </span>
   );
@@ -340,6 +340,80 @@ function SentKindChip({ kind }: { kind: CommentKind }) {
   return (
     <span className={`ib-sentc-chip${look}`} data-sent-kind={kind.kind} data-sent-deletion-chip={kind.kind === 'deletion' ? '' : undefined}>
       {words}
+    </span>
+  );
+}
+
+/**
+ * What a box in the text says of itself, its head and its folded line alike, as the terminal's
+ * (docs/états-des-annotations.md, Dispositions): words in their colours, a dot between them, no chips.
+ * `BoxKind` before the passage (Deletion in red, Looks good in green, a label grey; nothing for a comment);
+ * `BoxLeftMarks` after it, each after a dot: Orphaned when its passage was not found, ⚡ Live while it is (not once
+ * resolved), then, folded, what it holds (`counts`); `BoxRightMarks` on the right: New first (folded), its comment's
+ * round, then the box's state, last.
+ */
+function BoxKind({ kind }: { kind: CommentKind }) {
+  if (kind.kind === 'comment') return null;
+  const words = kind.kind === 'deletion' ? 'Deletion' : kind.kind === 'looks-good' ? 'Looks good' : kind.words;
+  const look = kind.kind === 'deletion' ? ' ib-sentb-deletion' : kind.kind === 'looks-good' ? ' ib-sentb-good' : '';
+  return (
+    <span className={`ib-sentb-ind${look}`} data-sent-kind={kind.kind} data-sent-deletion-chip={kind.kind === 'deletion' ? '' : undefined}>
+      {words}
+    </span>
+  );
+}
+
+function BoxLeftMarks({ orphaned, live, counts = [] }: { orphaned: boolean; live: boolean; counts?: readonly ReactNode[] }) {
+  if (!orphaned && !live && counts.length === 0) return null;
+  return (
+    <span className="ib-sentb-inds ib-sentb-after">
+      {orphaned && (
+        <span className="ib-sentb-ind" data-sent-unanchored="">
+          Orphaned
+        </span>
+      )}
+      {live && (
+        <span className="ib-sentb-ind ib-sentb-live" data-sent-live="" title="Your replies here go to the agent as you save them">
+          ⚡ Live
+        </span>
+      )}
+      {counts}
+    </span>
+  );
+}
+
+function BoxRightMarks({ fresh = false, round, state }: { fresh?: boolean; round?: number; state?: SentState }) {
+  if (!fresh && round === undefined && state === undefined) return null;
+  return (
+    <span className="ib-sentb-inds ib-sentb-right">
+      {fresh && (
+        <span className="ib-sentb-ind ib-sentb-new" data-sent-new="">
+          New
+        </span>
+      )}
+      {round !== undefined && (
+        <span className="ib-sentb-ind" data-sent-round={round}>
+          Round {round}
+        </span>
+      )}
+      {state !== undefined && <BoxState state={state} />}
+    </span>
+  );
+}
+
+/** A box's state as its head says it, last on the right: Draft, what became of a send, or Resolved, in its colour. */
+function BoxState({ state }: { state: SentState }) {
+  if (state === 'draft') return <span className="ib-sentb-ind" data-sent-tone="draft">{SENT_DRAFT_WORD}</span>;
+  if (state === 'resolved') {
+    return (
+      <span className="ib-sentb-ind" data-sent-resolved-chip="" data-sent-tone="resolved">
+        Resolved
+      </span>
+    );
+  }
+  return (
+    <span className="ib-sentb-ind" data-sent-status={state} data-sent-tone={sentTone(state)}>
+      {SENT_STATUS_WORDS[state]}
     </span>
   );
 }
@@ -598,6 +672,8 @@ function SentThreadBox<R extends SentThreadRecord>({ record, root, lost, tree, v
   /** The person asks for the words to go: a deletion, on the document or on a passage of a message. */
   const deletion = annotation.type === AnnotationType.DELETION;
   const words = annotation.text ?? '';
+  /** The images attached to its comment, which its folded line counts. */
+  const images = Array.isArray(annotation.images) ? annotation.images.length : 0;
   const draft = record.sent_reply_id === null;
   const round = record.sent_reply_id ? rounds.get(record.sent_reply_id) : undefined;
   const isSub = isInboxSubThread(record);
@@ -661,8 +737,11 @@ function SentThreadBox<R extends SentThreadRecord>({ record, root, lost, tree, v
       {isLive ? 'Unlive' : 'Live'}
     </button>
   ) : null;
-  // What the head says, folded or not: ⚡ Live, its kind, its comment's round, the box's state, Unanchored.
-  const chips = <SentChips kind={commentKind(annotation)} round={round} state={state} live={isLive} unanchored={lost || typeof record.unanchored_at === 'string'} />;
+  // What the head says, folded or not, as the terminal's: its kind before the passage; Orphaned and ⚡ Live after it;
+  // its comment's round and the box's state on the right, the state last.
+  const kind = <BoxKind kind={commentKind(annotation)} />;
+  const orphaned = lost || typeof record.unanchored_at === 'string';
+  const liveMark = isLive && state !== 'resolved';
   /** A comment of this box the person can still change (the host's rule) is being edited: the field in place of its words. */
   const editable = (messageId: string) => !!onEdit && canEdit?.(messageId) === true;
   const editing = (messageId: string) => edit?.at === messageId && editable(messageId);
@@ -711,19 +790,20 @@ function SentThreadBox<R extends SentThreadRecord>({ record, root, lost, tree, v
       <div className="ib-sentb-card" {...marks} onClickCapture={look}>
         <button type="button" className="ib-sentb-fold" aria-expanded={false} data-sent-unfold={id} onClick={toggleFold}>
           <Icon name="chevR" size={12} />
+          {kind}
           <span className="ib-sentb-fquote">{general ? 'General comment' : `“${shortLabel(quote)}”`}</span>
-          <span className="ib-sentb-chips">
-            {chips}
-            {held.fresh && (
-              <span className="ib-sentc-chip ib-sentb-new" data-sent-new="">
-                New
-              </span>
-            )}
-          </span>
-          <span className="ib-sentb-count" data-sent-messages={1 + under.length} data-sent-subthreads={held.subs}>
-            {plural(1 + under.length, 'message')}
-            {held.subs > 0 ? `, ${plural(held.subs, 'sub-thread')}` : ''}
-          </span>
+          <BoxLeftMarks
+            orphaned={orphaned}
+            live={liveMark}
+            counts={[
+              <span key="messages" className="ib-sentb-ind" data-sent-messages={1 + under.length} data-sent-subthreads={held.subs}>
+                {plural(1 + under.length, 'message')}
+              </span>,
+              ...(held.subs > 0 ? [<span key="subs" className="ib-sentb-ind">{plural(held.subs, 'sub-thread')}</span>] : []),
+              ...(images > 0 ? [<span key="images" className="ib-sentb-ind" data-sent-images={images}>{plural(images, 'image')}</span>] : []),
+            ]}
+          />
+          <BoxRightMarks fresh={held.fresh} round={round} state={state} />
         </button>
         {send}
       </div>
@@ -782,14 +862,18 @@ function SentThreadBox<R extends SentThreadRecord>({ record, root, lost, tree, v
         <button type="button" className="ib-sentb-chev" aria-expanded={true} aria-label="Fold the comment" data-sent-unfold={id} onClick={toggleFold}>
           <Icon name="chevD" size={12} />
         </button>
-        {!isSub && onOpen ? (
-          <button type="button" className="ib-sentb-quote" onClick={() => onOpen(root)} title="Show the passage">
-            {quoteText}
-          </button>
-        ) : (
-          <span className="ib-sentb-quote">{quoteText}</span>
-        )}
-        <span className="ib-sentb-chips">{chips}</span>
+        <span className="ib-sentb-left">
+          {kind}
+          {!isSub && onOpen ? (
+            <button type="button" className="ib-sentb-quote" onClick={() => onOpen(root)} title="Show the passage">
+              {quoteText}
+            </button>
+          ) : (
+            <span className="ib-sentb-quote">{quoteText}</span>
+          )}
+          <BoxLeftMarks orphaned={orphaned} live={liveMark} />
+        </span>
+        <BoxRightMarks round={round} state={state} />
         {send}
         {!draft && (onReply || onResolve || liveButton) && (
           <span className="ib-sentb-acts">
@@ -836,7 +920,7 @@ function SentThreadBox<R extends SentThreadRecord>({ record, root, lost, tree, v
               <div className="ib-sentb-meta">
                 <span className="ib-sentc-who">{reply.who}</span>
                 <SentMessageState draft={reply.draft} status={statuses?.get(reply.id)} />
-                {fresh?.has(reply.id) && <span className="ib-sentc-chip ib-sentb-new">New</span>}
+                {fresh?.has(reply.id) && <span className="ib-sentb-ind ib-sentb-new">New</span>}
                 {editButton(reply.id, reply.text)}
                 {reply.draft && onSend && <SentSendButton id={reply.id} onSend={onSend} />}
               </div>

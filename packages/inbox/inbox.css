@@ -7835,6 +7835,21 @@ button.ib-sentb-quote:hover, button.ib-sentb-quote:focus-visible { color: var(--
 .ib-sentb-qt { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; }
 .ib-sentb-general { font-style: italic; }
 .ib-sentb-chips { display: inline-flex; flex-wrap: wrap; gap: 4px; }
+/* What a box's head, its folded line and its author lines say, as the terminal's (docs/états-des-annotations.md,
+   Dispositions; ui `BoxKind`, `BoxLeftMarks`, `BoxRightMarks`): words in their colours, a dot between them, no chips.
+   Its kind before the passage; Orphaned, ⚡ Live and, folded, the counts after it, each after a dot; on the right New,
+   the round and the state, the state last; beside an author, its state or New after a dot. */
+.ib-sentb-left { flex: 1 1 14em; display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 6px; min-width: 0; }
+.ib-sentb-left > .ib-sentb-quote { flex: 0 1 auto; }
+.ib-sentb-inds { display: inline-flex; flex-wrap: wrap; align-items: baseline; min-width: 0; }
+.ib-sentb-right { flex: none; margin-left: auto; }
+.ib-sentb-ind { flex: none; font-size: var(--ib-fs-12, 12px); color: var(--muted-foreground); white-space: nowrap; }
+.ib-sentb-ind[data-sent-tone] { background: none; color: var(--ib-sent-tone); font-weight: 600; }
+.ib-sentb-inds > .ib-sentb-ind + .ib-sentb-ind::before, .ib-sentb-after > .ib-sentb-ind:first-child::before, .ib-sentb-meta > .ib-sentb-ind::before { content: "\00b7"; margin: 0 6px; color: var(--muted-foreground); font-weight: 400; }
+.ib-sentb-ind.ib-sentb-live { background: none; color: oklch(0.8 0.16 85); font-weight: 600; }
+.ib-sentb-ind.ib-sentb-new { background: none; color: oklch(0.8 0.1 195); font-weight: 600; }
+.ib-sentb-ind.ib-sentb-deletion { background: none; color: var(--destructive); font-weight: 600; }
+.ib-sentb-ind.ib-sentb-good { background: none; color: oklch(0.8 0.12 150); font-weight: 600; }
 .ib-sentb-acts { display: inline-flex; gap: 2px; margin-left: auto; }
 /* Resolved reads at a glance (the bench, R4): its chip ("Resolved", no symbol, as every state) and its passage's bar (its
    frame too, where the person is) in its green (`data-sent-tone`, below), where an open thread keeps the primary bar; its
@@ -7853,7 +7868,8 @@ button.ib-sentb-quote:hover, button.ib-sentb-quote:focus-visible { color: var(--
 .ib-sentb-chev { flex: none; display: inline-grid; place-items: center; width: 22px; height: 22px; padding: 0; border: 0; border-radius: 5px; background: none; color: var(--muted-foreground); cursor: pointer; }
 .ib-sentb-chev:hover, .ib-sentb-chev:focus-visible { background: var(--muted); color: var(--foreground); }
 .ib-sentb-msg { min-width: 0; padding: 8px 12px; }
-.ib-sentb-replies > .ib-sentb-msg, .ib-sentb-boxrow { border-top: 1px solid var(--border); }
+/* Between messages, the quietest line: dotted grey, never coloured (as the terminal's). */
+.ib-sentb-replies > .ib-sentb-msg, .ib-sentb-boxrow { border-top: 1px dotted color-mix(in oklab, var(--muted-foreground) 45%, transparent); }
 .ib-sentb-meta { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px; margin-bottom: 2px; font-size: var(--ib-fs-12, 12px); color: var(--muted-foreground); }
 .ib-sentc-who { flex: none; font-weight: 600; color: var(--foreground); }
 .ib-sentc-said { margin: 0; min-width: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
@@ -7870,9 +7886,7 @@ button.ib-sentb-quote:hover, button.ib-sentb-quote:focus-visible { color: var(--
 .ib-sentb-card[data-sent-folded] > .ib-sentb-acts { padding-right: 8px; }
 .ib-sentb-fold { display: flex; align-items: center; gap: 8px; width: 100%; min-width: 0; padding: 6px 10px; border: 0; background: none; color: var(--muted-foreground); font: inherit; font-size: var(--ib-fs-12-5, 12.5px); text-align: left; cursor: pointer; }
 .ib-sentb-fold:hover, .ib-sentb-fold:focus-visible { background: var(--muted); color: var(--foreground); }
-.ib-sentb-fquote { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.ib-sentb-count { flex: none; font-size: var(--ib-fs-11-5, 11.5px); }
-@media (max-width: 767px), (max-height: 500px) and (max-width: 1023px) and (pointer: coarse) { .ib-sentb-count { display: none; } }
+.ib-sentb-fquote { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ib-sentc-chip { flex: none; font-size: var(--ib-fs-11, 11px); padding: 0 6px; border-radius: 999px; background: var(--muted); color: var(--muted-foreground); white-space: nowrap; }
 /* Resolve / Reopen and Reply, at a thread's head here and on a sent card's foot in the file's panel. */
 .ib-sentc-act { flex: none; padding: 2px 6px; border-radius: 6px; background: none; border: 0; color: var(--muted-foreground); font: inherit; font-size: var(--ib-fs-12, 12px); cursor: pointer; }
