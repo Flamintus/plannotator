@@ -135,13 +135,20 @@ export function commentKind(annotation: { type?: unknown; text?: unknown; isQuic
   return { kind: 'comment' };
 }
 
-/** A passage a body marks; `deletion`: its comment asks for the words to go, marked as a document marks a deletion. */
+/**
+ * A passage a body marks; `deletion`: its comment asks for the words to go, marked as a document marks a deletion;
+ * `looksGood`: its comment is 👍 Looks good, marked green, as the terminal marks it.
+ */
 export interface PassageMark extends TextPassage {
   deletion?: boolean;
+  looksGood?: boolean;
 }
 
-/** A marked range of a body's words: start, end, and `true` third when every passage in it is a deletion. */
-export type PassageRange = [number, number] | [number, number, true];
+/** How a marked range is drawn when every passage in it is of one kind: a deletion's, or a Looks good's. */
+export type PassageTone = 'deletion' | 'good';
+
+/** A marked range of a body's words: start, end, and its tone third when every passage in it is of that kind. */
+export type PassageRange = [number, number] | [number, number, PassageTone];
 
 /**
  * The parts of `text` that the passages cover, in order and merged, as
@@ -152,7 +159,8 @@ export type PassageRange = [number, number] | [number, number, true];
 export function passageRanges(text: string, passages: readonly PassageMark[]): PassageRange[] {
   const found = passages.flatMap((passage): PassageRange[] => {
     const range = findPassage(text, passage);
-    return range === null ? [] : [passage.deletion ? [range[0], range[1], true] : [range[0], range[1]]];
+    const tone: PassageTone | null = passage.deletion ? 'deletion' : passage.looksGood ? 'good' : null;
+    return range === null ? [] : [tone ? [range[0], range[1], tone] : [range[0], range[1]]];
   });
   found.sort((a, b) => a[0] - b[0]);
   const out: PassageRange[] = [];
@@ -160,22 +168,22 @@ export function passageRanges(text: string, passages: readonly PassageMark[]): P
     const last = out[out.length - 1];
     if (last && range[0] <= last[1]) {
       last[1] = Math.max(last[1], range[1]);
-      if (range.length === 2 && last.length === 3) out[out.length - 1] = [last[0], last[1]];
+      if (last.length === 3 && range[2] !== last[2]) out[out.length - 1] = [last[0], last[1]];
     } else out.push([...range] as PassageRange);
   }
   return out;
 }
 
-/** `text`, which starts at `base` in the body's words, cut into pieces that `ranges` mark (a deletion's, said so) and pieces they do not. */
-export function splitByRanges(text: string, base: number, ranges: readonly PassageRange[]): { text: string; marked: boolean; deletion?: true }[] {
-  const out: { text: string; marked: boolean; deletion?: true }[] = [];
+/** `text`, which starts at `base` in the body's words, cut into pieces that `ranges` mark (a deletion's or a Looks good's, said so) and pieces they do not. */
+export function splitByRanges(text: string, base: number, ranges: readonly PassageRange[]): { text: string; marked: boolean; deletion?: true; good?: true }[] {
+  const out: { text: string; marked: boolean; deletion?: true; good?: true }[] = [];
   let at = 0;
   for (const range of ranges) {
     const from = Math.max(range[0] - base, at);
     const to = Math.min(range[1] - base, text.length);
     if (to <= from) continue;
     if (from > at) out.push({ text: text.slice(at, from), marked: false });
-    out.push({ text: text.slice(from, to), marked: true, ...(range[2] ? { deletion: true as const } : {}) });
+    out.push({ text: text.slice(from, to), marked: true, ...(range[2] === 'deletion' ? { deletion: true as const } : range[2] === 'good' ? { good: true as const } : {}) });
     at = to;
   }
   if (at < text.length) out.push({ text: text.slice(at), marked: false });

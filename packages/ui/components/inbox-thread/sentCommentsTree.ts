@@ -26,7 +26,7 @@ import type { ReviewThreadNode, ReviewThreadView } from '@plannotator/core/revie
 /** The core's rule of what goes on its own as soon as it is saved, for the screens, which reach the core through this package. */
 export { reviewDraftGoesNow } from '@plannotator/core/review-threads';
 import { AnnotationType } from '../../types';
-import type { PassageMark } from '../../utils/passageSelection';
+import { commentKind, type PassageMark } from '../../utils/passageSelection';
 
 /**
  * What the boxes read of a thread's record, whichever client keeps it: the
@@ -228,8 +228,10 @@ export function messageBlocks(text: string): { start: number; end: number }[] {
 }
 
 /** A sub-thread's passage as its message marks it, from the thread view: where it starts, and whether it asks for the words to go. */
-export function subThreadMark<A>(sub: Pick<ReviewThreadNode<A>, 'quote' | 'parent' | 'type'>): PassageMark {
-  return { quote: sub.quote, offset: sub.parent?.quote_offset ?? 0, ...(sub.type === 'deletion' ? { deletion: true } : {}) };
+export function subThreadMark<A>(sub: Pick<ReviewThreadNode<A>, 'quote' | 'parent' | 'type' | 'text'>): PassageMark {
+  const deletion = sub.type === 'deletion';
+  const looksGood = !deletion && commentKind({ text: sub.text }).kind === 'looks-good';
+  return { quote: sub.quote, offset: sub.parent?.quote_offset ?? 0, ...(deletion ? { deletion: true } : {}), ...(looksGood ? { looksGood: true } : {}) };
 }
 
 /** A sub-thread's passage in its parent's words: its quote, from where it starts (`quote_offset`); none without a quote. */

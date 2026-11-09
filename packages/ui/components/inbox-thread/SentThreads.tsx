@@ -115,7 +115,7 @@ function Said({
         ? words
         : splitByRanges(words, from, ranges).map((part, index) =>
             part.marked ? (
-              <mark key={index} className="ib-sentc-mark" data-passage-mark="" data-passage-deletion={part.deletion ? '' : undefined}>
+              <mark key={index} className="ib-sentc-mark" data-passage-mark="" data-passage-deletion={part.deletion ? '' : undefined} data-passage-good={part.good ? '' : undefined}>
                 {part.text}
               </mark>
             ) : (
@@ -246,13 +246,14 @@ export type SentState = 'draft' | InboxCommentSendStatus | 'resolved';
 /**
  * The colour a state's chip takes, the one source of it (`data-sent-tone`, styled alike in the Inbox's and the
  * screens' CSS, and the frame of the box where the person is, `data-sent-box-tone`): a draft light blue, sent orange,
- * replied violet, as the terminal's; the others none, grey (resolved has the success colour of its own).
+ * replied violet, resolved green, as the terminal's (docs/états-des-annotations.md); the others none, grey.
  */
-export type SentTone = 'draft' | 'sent' | 'replied';
+export type SentTone = 'draft' | 'sent' | 'replied' | 'resolved';
 export function sentTone(state: SentState | undefined): SentTone | undefined {
   if (state === 'draft') return 'draft';
   if (state === 'delivered') return 'sent';
   if (state === 'replied') return 'replied';
+  if (state === 'resolved') return 'resolved';
   return undefined;
 }
 
@@ -316,14 +317,13 @@ function SentRoundChip({ round }: { round?: number }) {
   );
 }
 
-/** A state's chip, the one source of it at a head: Draft, what became of a send (`SentStatusChip`), or ✓ Resolved in the success colour. */
+/** A state's chip, the one source of it at a head: Draft, what became of a send (`SentStatusChip`), or Resolved, each in its colour and with no symbol. */
 function SentStateChip({ state }: { state: SentState | undefined }) {
   if (state === undefined) return null;
   if (state === 'draft') return <span className="ib-sentc-chip" data-sent-tone="draft">{SENT_DRAFT_WORD}</span>;
   if (state === 'resolved') {
     return (
-      <span className="ib-sentc-chip ib-sentb-resolved" data-sent-resolved-chip="">
-        <Icon name="check" size={11} />
+      <span className="ib-sentc-chip" data-sent-resolved-chip="" data-sent-tone="resolved">
         Resolved
       </span>
     );

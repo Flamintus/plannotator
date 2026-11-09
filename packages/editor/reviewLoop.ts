@@ -18,12 +18,11 @@
  * deletion, a quick label's).
  */
 import type { ReviewThreadsState } from '@plannotator/core/external-annotation';
-import { passageOffset } from '@plannotator/ui/utils/passageSelection';
 import type { ReviewAnchor, ReviewPlaceFields, ReviewReplyNode, ReviewThreadNode, ReviewThreadView } from '@plannotator/core/review-threads';
 import { blockAtLine, linesText, placeBase, textHash, trackPlace } from '@plannotator/ui/utils/place';
 import { AnnotationType, type Annotation } from '@plannotator/ui/types';
 import { PASSAGE_ANNOTATION_PREFIX } from '@plannotator/ui/utils/annotationOwnsHighlight';
-import type { PassageMark } from '@plannotator/ui/utils/passageSelection';
+import { commentKind, passageOffset, type PassageMark } from '@plannotator/ui/utils/passageSelection';
 import { reviewDraftGoesNow, subThreadMark } from '@plannotator/ui/components/inbox-thread/sentCommentsTree';
 
 /** The loop as the page reads it while it is available. */
@@ -337,7 +336,8 @@ export function reviewLoopPassages(input: {
     const words = input.wordsOf(draft.inReplyTo) ?? '';
     const found = words.indexOf(draft.originalText);
     const offset = known ?? (found >= 0 ? passageOffset(words, found) : 0);
-    add(draft.inReplyTo, { quote: draft.originalText, offset, ...(draft.type === AnnotationType.DELETION ? { deletion: true } : {}) });
+    const looksGood = draft.type !== AnnotationType.DELETION && commentKind(draft).kind === 'looks-good';
+    add(draft.inReplyTo, { quote: draft.originalText, offset, ...(draft.type === AnnotationType.DELETION ? { deletion: true } : {}), ...(looksGood ? { looksGood: true } : {}) });
   }
   return out;
 }

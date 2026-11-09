@@ -4,8 +4,8 @@
  * list stays as it is, one comment per item, with no tree, and each item
  * gains what the rounds give it. Its round ("Round 2", or "Draft" for a
  * draft), what became of its send (Queued, Delivered, Read, Working,
- * Replied), its resolution ("✓ Resolved", in the success colour the boxes
- * use), a quiet "↳ 2 replies under the passage" (the replies themselves are
+ * Replied), its resolution ("Resolved", in the colour the boxes give it,
+ * in place of what became of its send), a quiet "↳ 2 replies under the passage" (the replies themselves are
  * read in the thread's box, in the text), and its controls: Send for a draft
  * (it goes alone, at once) and Resolve or Reopen for a sent thread.
  *
@@ -45,14 +45,6 @@ export interface CommentListMetaProps {
 const CHIP = 'shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium leading-none';
 const ACTION = 'shrink-0 rounded px-1.5 py-0.5 text-[11px] transition-colors hover:bg-muted disabled:cursor-default disabled:opacity-50';
 
-function CheckMark() {
-  return (
-    <svg viewBox="0 0 24 24" width="10" height="10" fill="none" stroke="currentColor" strokeWidth={3} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" focusable="false">
-      <path d="M5 13l4 4L19 7" />
-    </svg>
-  );
-}
-
 /** A draft's Send: disabled while it goes, pressable again when it did not go. */
 function SendButton({ onSend, className }: { onSend: () => Promise<boolean>; className: string }) {
   const [busy, setBusy] = useState(false);
@@ -90,7 +82,7 @@ export interface SentListEntry {
  * comment's round, status, resolution and replies for every list (the Inbox's comments list and its file panel, the
  * screens' column), so a list says what the comment's box says. A draft: "Draft", and Send with `onSend`. A
  * thread (a comment or a sub-thread): its round, its send's status (`withoutStatus`: the host says it did not
- * arrive), "✓ Resolved" with Resolve or Reopen (`onResolve`) and the replies under its passage. A reply: its round
+ * arrive; none once resolved), "Resolved" with Resolve or Reopen (`onResolve`) and the replies under its passage. A reply: its round
  * and status. `children`: the host's own controls (a Retry).
  */
 export function SentListLine({
@@ -147,14 +139,14 @@ export function CommentListMeta({ draft = false, round, status, resolved, replie
           </span>
         )
       )}
-      {!draft && status && (
+      {/* A resolved thread says Resolved alone, as its box's head does (its state, docs/états-des-annotations.md). */}
+      {!draft && status && resolved !== true && (
         <span className={`${CHIP} bg-muted text-muted-foreground`} data-comment-meta-status={status} data-sent-tone={sentTone(status)}>
           {SENT_STATUS_WORDS[status]}
         </span>
       )}
       {!draft && resolved === true && (
-        <span className={`${CHIP} inline-flex items-center gap-0.5 bg-success/15 font-semibold text-success`} data-comment-meta-resolved="">
-          <CheckMark />
+        <span className={`${CHIP} font-semibold`} data-comment-meta-resolved="" data-sent-tone={sentTone('resolved')}>
           Resolved
         </span>
       )}

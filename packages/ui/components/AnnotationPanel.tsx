@@ -1165,7 +1165,10 @@ const AnnotationText: React.FC<{
                 key={`${i}-${j}`}
                 data-passage-mark="true"
                 data-passage-deletion={piece.deletion ? 'true' : undefined}
-                className={piece.deletion ? 'rounded-[2px] bg-destructive/20 text-inherit line-through decoration-destructive' : 'rounded-[2px] bg-annotation-comment/20 text-inherit'}
+                data-passage-good={piece.good ? 'true' : undefined}
+                className={piece.deletion ? 'rounded-[2px] bg-destructive/20 text-inherit line-through decoration-destructive' : piece.good ? 'rounded-[2px] text-inherit' : 'rounded-[2px] bg-annotation-comment/20 text-inherit'}
+                // A 👍 Looks good's passage in the green the boxes mark it with (inbox.css `[data-passage-good]`).
+                style={piece.good ? { background: 'oklch(0.8 0.12 150 / 0.25)' } : undefined}
               >
                 {piece.text}
               </mark>
