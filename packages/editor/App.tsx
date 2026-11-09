@@ -277,7 +277,7 @@ import { useAnnotationJump } from './hooks/useAnnotationJump';
 import { planRevisionBlocker, usePlanRevisions, type PlanRevisionSnapshot } from './hooks/usePlanRevisions';
 import { useReviewLoop } from './hooks/useReviewLoop';
 import { useReviewLoopPanel } from './components/ReviewLoopPanel';
-import { mergeHostMessages, reviewLoopCommentInputs, reviewLoopDraftGoesNow, reviewLoopEndState, withoutSent, type ReviewLoopCommentInput } from './reviewLoop';
+import { mergeHostMessages, reviewLoopCommentInputs, reviewLoopDraftGoesNow, reviewLoopEndState, reviewLoopSentToDraw, withoutSent, type ReviewLoopCommentInput } from './reviewLoop';
 import type { ReviewAnchor, ReviewThreadNode } from '@plannotator/core/review-threads';
 import { AgentNudgeBanner } from './components/AgentNudgeBanner';
 import { useDocumentWebMcp } from './webmcp/useDocumentWebMcp';
@@ -5688,6 +5688,21 @@ const App: React.FC = () => {
     }
     return !annotateMode && !linkedDocHook.isActive;
   }, [selectedMessageId, linkedDocHook.isActive, linkedDocHook.filepath, annotateMode, sourceFilePath]);
+  // A sent comment the page no longer holds (the page was reloaded, or it came from another tab) is drawn again
+  // from the journal: back among the page's annotations, its highlight painted, never sent again
+  // (`reviewLoopDraftGoesNow` leaves what was sent alone).
+  const reviewView = reviewLoop.available ? reviewLoop.state?.view : undefined;
+  useEffect(() => {
+    if (!reviewView || isLoading) return;
+    const current = annotationsRef.current;
+    const held = new Set([...current, ...allAnnotations].map((annotation) => annotation.id));
+    const added = reviewLoopSentToDraw({ view: reviewView, held, here: reviewHere });
+    if (added.length === 0) return;
+    annotationsRef.current = [...current, ...added];
+    setAnnotations(annotationsRef.current);
+    const timer = setTimeout(() => viewerRef.current?.applySharedAnnotations(added.filter(annotationOwnsHighlight)), 100);
+    return () => clearTimeout(timer);
+  }, [reviewView, isLoading, allAnnotations, reviewHere]);
   const reviewPanel = useReviewLoopPanel({
     loop: reviewLoop,
     annotations: allAnnotations,

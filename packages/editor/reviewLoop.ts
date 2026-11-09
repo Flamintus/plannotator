@@ -154,6 +154,8 @@ export function reviewLoopDraftGoesNow(
   context: { index: ReviewLoopIndex; byId: ReadonlyMap<string, Pick<Annotation, 'id' | 'inReplyTo'>>; liveMode: boolean },
 ): boolean {
   const { index, byId, liveMode } = context;
+  // What was sent already goes nowhere again (a page that draws a sent comment back after a reload).
+  if (index.sent.has(annotation.id)) return false;
   if (annotation.inReplyTo && isPassageAnnotation(annotation) && index.sent.has(annotation.inReplyTo)) {
     return reviewDraftGoesNow({ kind: 'sub-thread', threadLive: false, liveMode });
   }
@@ -161,6 +163,28 @@ export function reviewLoopDraftGoesNow(
   if (thread === null) return reviewDraftGoesNow({ kind: 'comment', threadLive: false, liveMode });
   const node = index.elements.get(thread)?.node as ReviewThreadNode | undefined;
   return reviewDraftGoesNow({ kind: 'reply', threadLive: node?.live === true, liveMode });
+}
+
+/**
+ * The sent comments the page no longer holds but can draw again: each top
+ * thread of the view on what the page shows (`here`), sent, with the drawing
+ * data its page wrote it with (`annotation`: its block, offsets and words),
+ * as the page held it before a reload. Never a draft, a reply or a sub-thread
+ * (those are drawn in the boxes), never one the page holds.
+ */
+export function reviewLoopSentToDraw(input: {
+  view: ReviewThreadView | null | undefined;
+  held: ReadonlySet<string>;
+  here: (top: ReviewThreadNode) => boolean;
+}): Annotation[] {
+  const out: Annotation[] = [];
+  for (const node of input.view?.threads ?? []) {
+    if (node.draft || node.parent || input.held.has(node.id) || !input.here(node)) continue;
+    const drawn = node.annotation as Partial<Annotation> | undefined;
+    if (!drawn || typeof drawn.blockId !== 'string' || typeof drawn.originalText !== 'string') continue;
+    out.push({ ...(drawn as Annotation), id: node.id });
+  }
+  return out;
 }
 
 /** The milliseconds a send's or a reply's id was minted at (`snd_<ulid>`), or null. */

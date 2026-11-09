@@ -995,6 +995,12 @@ export interface ReviewThreadNode<A = ReviewAnchor> extends Omit<ReviewThread<A>
   status?: ReviewSendStatus;
   /** Live, by its own Live or by the review's Live mode (`reviewLiveThreads`): the person's replies under it go on their own as they are saved. */
   live: boolean;
+  /**
+   * The client's drawing data the comment was written with (a Plannotator
+   * annotation: its block, offsets and words), when its client kept one: what
+   * lets a page that lost it (reloaded, another tab) draw its highlight again.
+   */
+  annotation?: Record<string, unknown>;
   replies: ReviewReplyNode<A>[];
   /** The sub-threads on its own words. */
   sub_threads: ReviewThreadNode<A>[];
@@ -1013,6 +1019,12 @@ export interface ReviewThreadView<A = ReviewAnchor> {
    * it is saved. Always written; absent (a view from before it) reads as off.
    */
   live_mode?: boolean;
+}
+
+/** A record's drawing data, when it keeps one (`ReviewComment.annotation`): the view hands it on as it is. */
+function drawingOf(record: unknown): { annotation?: Record<string, unknown> } {
+  const annotation = record && typeof record === "object" ? (record as { annotation?: unknown }).annotation : undefined;
+  return annotation && typeof annotation === "object" && !Array.isArray(annotation) ? { annotation: annotation as Record<string, unknown> } : {};
 }
 
 /** An agent's name when the client names none of its own: its stored name, else its host, else "An agent". */
@@ -1078,6 +1090,7 @@ export function reviewThreadView<R extends ReviewCommentFields, A>(
       folded: isReviewThreadFolded(thread.id, resolved, openBelow),
       ...statusOf(thread.reply_id, thread.id),
       live: live.has(thread.id),
+      ...drawingOf(recordsById.get(thread.id)),
       replies: replies.map(({ draft: unsent, ...reply }) => {
         const replyNode: ReviewReplyNode<A> = {
           ...reply,
