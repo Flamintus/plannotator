@@ -89,7 +89,7 @@ import { SentCardChips, SentSendButton, sentThreadSlots, useSentThreadsView, typ
 import type { PassageToolbarOptions } from '@plannotator/ui/components/PassageToolbar';
 import { passageCommentFields } from '@plannotator/ui/utils/passageSelection';
 import { SentListLine } from '@plannotator/ui/components/inbox-thread/CommentListMeta';
-import type { SentCommentsTree } from '@plannotator/ui/components/inbox-thread/sentCommentsTree';
+import { boxPath, type SentCommentsTree } from '@plannotator/ui/components/inbox-thread/sentCommentsTree';
 import { InboxApiError, inboxApi, type AttachmentsModel } from '../api';
 import { annotationOf, isFileComment } from '../attachments';
 import { agentReplyAnnotation, commentOfCard, followCodeLines, sentCommentsParts, sentUnanchoredChanges, withSentWrites } from '../sentComments';
@@ -683,6 +683,21 @@ export function useSentFileComments(input: {
   const roots = useMemo(() => sentHere.filter((record) => !isInboxCommentUnderAnother(record)), [sentHere]);
   const live = !readOnly && !!onResolve;
   const threadsView = useSentThreadsView(live && !!onSubThread && roots.length > 0, foldedIds);
+  /**
+   * A comment chosen in the panel: every box it is in drawn open, outermost first (`boxPath`), as the terminal's rail
+   * opens them (`Flow::unfold_to`); one in a box (a sub-thread, a reply) brought into view.
+   */
+  const reveal = (id: string) => {
+    const path = boxPath(id, sentTree);
+    for (const box of path) {
+      const byDefault = foldedIds.has(box);
+      if (threadsView.isFolded(box, byDefault)) threadsView.toggleFold(box, byDefault);
+    }
+    if (path.length > 1 || path[path.length - 1] !== id) {
+      const target = `[data-sent-comment="${CSS.escape(id)}"], [data-sent-reply="${CSS.escape(id)}"]`;
+      setTimeout(() => document.querySelector(target)?.scrollIntoView({ behavior: 'smooth', block: 'center' }), 120);
+    }
+  };
   /** Reply from the panel's list: the thread's box in the text drawn open with its reply field, brought into view. */
   const replyInBox = (id: string) => {
     const byDefault = foldedIds.has(id);
@@ -780,5 +795,6 @@ export function useSentFileComments(input: {
     cardPassages: sentIds.size > 0 && !flat ? cardPassages : undefined,
     reportRestore,
     slotsFor,
+    reveal,
   };
 }

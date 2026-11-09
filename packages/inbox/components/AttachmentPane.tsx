@@ -2491,6 +2491,8 @@ export const AttachmentPane = forwardRef<AttachmentPaneHandle, AttachmentPanePro
             onSelect={(id) => {
               // A card is a comment on the attached page: back to it first (a new entry, as a link followed).
               if (linkedTop) props.onLinked?.(null);
+              // Its box and every box it is in drawn open, as the terminal's rail does.
+              sentFile.reveal(id);
               setSelectedId(id);
               if (isVideo) videoRef.current?.seekTo(id);
               // A sheet over the file steps aside to show the comment; the drawer sits beside the page and stays.

@@ -43,7 +43,7 @@ import type { ReviewThreadNode, ReviewReplyNode } from '@plannotator/core/review
 import { SentListLine } from '@plannotator/ui/components/inbox-thread/CommentListMeta';
 import { SentCardChips, sentThreadSlots, useSentThreadsView } from '@plannotator/ui/components/inbox-thread/SentThreads';
 import type { PassageToolbarOptions } from '@plannotator/ui/components/PassageToolbar';
-import { sentThreadsFromView, type SentCommentsTree, type SentReplyRow, type SentThreadRecord } from '@plannotator/ui/components/inbox-thread/sentCommentsTree';
+import { boxPath, sentThreadsFromView, type SentCommentsTree, type SentReplyRow, type SentThreadRecord } from '@plannotator/ui/components/inbox-thread/sentCommentsTree';
 import { AnnotationType, type Annotation, type Block } from '@plannotator/ui/types';
 import { annotationOwnsHighlight, PASSAGE_ANNOTATION_PREFIX } from '@plannotator/ui/utils/annotationOwnsHighlight';
 import { buildReplyAnnotation } from '@plannotator/ui/utils/annotationReply';
@@ -200,8 +200,12 @@ export function useReviewLoopPanel(input: ReviewLoopPanelInput): ReviewLoopPanel
     loop.markSeen(node.replies.filter((entry) => entry.author.kind === 'agent').map((entry) => entry.id));
   }, [index, byId, loop]);
 
+  /** Draws open the boxes an element is in and brings it into view (set once the boxes are drawn, below). */
+  const revealRef = useRef<(id: string) => void>(() => {});
   const onSelect = useCallback((id: string) => {
     lookAt(id);
+    // As the terminal's rail: its box and every box it is in drawn open, a sub-thread's or a reply's brought into view.
+    revealRef.current(id);
     // A card drawn from the view has no highlight of its own: its thread's comment, when the page holds it, is its place.
     if (held.has(id)) {
       select(id);
@@ -371,6 +375,20 @@ export function useReviewLoopPanel(input: ReviewLoopPanelInput): ReviewLoopPanel
   }, [places, anchor, readOnly]);
   const foldedIds = useMemo(() => new Set(boxes ? [...boxes.tree.resolved].filter((id) => !boxes.tree.openBelow.has(id)) : []), [boxes]);
   const threadsView = useSentThreadsView(!!boxes && boxes.roots.length > 0 && !readOnly, foldedIds);
+  // An element of the column chosen: every box it is in drawn open, outermost first (`boxPath`), as the terminal's
+  // `Flow::unfold_to`; one in a box (a sub-thread, a reply) brought into view after the passage its thread is on.
+  revealRef.current = (id: string) => {
+    if (!boxes) return;
+    const path = boxPath(id, boxes.tree);
+    for (const box of path) {
+      const byDefault = foldedIds.has(box);
+      if (threadsView.isFolded(box, byDefault)) threadsView.toggleFold(box, byDefault);
+    }
+    if (path.length > 1 || path[path.length - 1] !== id) {
+      const target = `[data-sent-comment="${CSS.escape(id)}"], [data-sent-reply="${CSS.escape(id)}"]`;
+      setTimeout(() => document.querySelector(target)?.scrollIntoView({ behavior: 'smooth', block: 'center' }), 120);
+    }
+  };
   /** Reply from the column: the thread's box drawn open with its reply field, brought into view, as the box's own Reply opens it. */
   const replyInBox = useCallback((id: string) => {
     const byDefault = foldedIds.has(id);

@@ -234,6 +234,26 @@ export function subThreadMark<A>(sub: Pick<ReviewThreadNode<A>, 'quote' | 'paren
   return { quote: sub.quote, offset: sub.parent?.quote_offset ?? 0, ...(deletion ? { deletion: true } : {}), ...(looksGood ? { looksGood: true } : {}) };
 }
 
+/**
+ * The boxes a thread, a reply or a sub-thread is in, outermost first, its own last (a reply is in its thread's box):
+ * what must be drawn open for it to be seen, as the terminal's `Flow::unfold_to` opens them for a rail bubble.
+ */
+export function boxPath(id: string, tree: Pick<SentCommentsTree<SentThreadRecord>, 'replies' | 'subThreads'>): string[] {
+  const threadOfReply = new Map<string, string>();
+  for (const [thread, rows] of tree.replies) for (const row of rows) threadOfReply.set(row.id, thread);
+  const messageOfSub = new Map<string, string>();
+  for (const [message, subs] of tree.subThreads) for (const sub of subs) messageOfSub.set(sub.id, message);
+  const path: string[] = [];
+  const seen = new Set<string>();
+  for (let at: string | undefined = threadOfReply.get(id) ?? id; at !== undefined && !seen.has(at); ) {
+    seen.add(at);
+    path.unshift(at);
+    const message = messageOfSub.get(at);
+    at = message === undefined ? undefined : (threadOfReply.get(message) ?? message);
+  }
+  return path;
+}
+
 /** A sub-thread's passage in its parent's words: its quote, from where it starts (`quote_offset`); none without a quote. */
 export function subThreadPassage(record: SentThreadRecord): TextPassage | undefined {
   const quote = record.annotation.originalText;
