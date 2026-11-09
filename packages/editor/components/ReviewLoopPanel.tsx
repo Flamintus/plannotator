@@ -24,7 +24,8 @@
  *   each with one more line (ui's `SentListLine`, read from the boxes' tree
  *   as the Inbox's lists read theirs): its round or "Draft", what became of its send,
  *   "✓ Resolved" with Resolve or Reopen, Send for a draft, and
- *   "↳ N replies under the passage" (the replies are read in the box).
+ *   what its box holds, "2 messages · 1 sub-thread · 1 image" (the replies are read in the box), and Reply, which
+ *   opens the reply field in its box.
  *
  * A document the viewer does not draw in blocks (an HTML page) has nowhere
  * to put a box: there the panel keeps the threads as cards, as before
