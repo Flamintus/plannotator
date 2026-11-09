@@ -91,6 +91,9 @@ button.ib-sentb-quote:hover, button.ib-sentb-quote:focus-visible { color: var(--
    head says and how much it holds, a press on it opens the box; a draft's Send after it. */
 .ib-sentb-card[data-sent-folded] { display: flex; align-items: center; background: transparent; }
 .ib-sentb-card[data-sent-folded] > .ib-sentb-fold { flex: 1 1 auto; width: auto; }
+/* A folded line lights whole, to its end, its buttons and its state included: the fold button covers its left part only. */
+.ib-sentb-card[data-sent-folded]:is(:hover, :has(> .ib-sentb-fold:focus-visible)) { background: var(--muted); }
+.ib-sentb-card[data-sent-folded] > .ib-sentb-fold:is(:hover, :focus-visible) { background: none; }
 .ib-sentb-fold { display: flex; align-items: center; gap: 8px; width: 100%; min-width: 0; padding: 6px 10px; border: 0; background: none; color: var(--muted-foreground); font: inherit; font-size: var(--ib-fs-12-5, 12.5px); text-align: left; cursor: pointer; }
 .ib-sentb-fold:hover, .ib-sentb-fold:focus-visible { background: var(--muted); color: var(--foreground); }
 .ib-sentb-fquote { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
