@@ -709,8 +709,9 @@ function SentThreadBox<R extends SentThreadRecord>({ record, root, lost, tree, v
    * The switch of a box's Live, among its actions: Live turns it on, Unlive off; the ⚡ Live mark says it is on.
    * Turning it on first sends at once what waits in the box, each by its own Send (`onSend`), in its order, then
    * turns Live on (Live is a sent thread's); one that does not go leaves Live off. Turning it off sends nothing.
+   * A resolved box offers none: its head no longer says Live (docs/états-des-annotations.md), Reopen first (R52).
    */
-  const liveButton = onLive && (waiting.length === 0 || onSend) ? (
+  const liveButton = onLive && !isResolved && (waiting.length === 0 || onSend) ? (
     <button
       type="button"
       className="ib-sentc-act"
