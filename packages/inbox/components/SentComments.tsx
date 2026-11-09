@@ -10,7 +10,8 @@
  * Each thread is a box in the document's flow, as crit's: right under the
  * block its passage starts in (ui Viewer `belowBlock`), in an agent's message
  * and in a Markdown or text file, placed by ui's `sentThreadSlots` as on the
- * screens; at the end, a comment on the whole file, then the ones whose
+ * screens; a comment on the whole file at its top, under its actions and
+ * before its title (ui Viewer `aboveTitle`); at the end, the ones whose
  * passage was not found, Unanchored. At its head the passage and its round, Reply and Resolve;
  * then its messages: the comment, and the replies under it, the agents'
  * (`comment_replies`, written with their message) and the person's (a draft
@@ -699,9 +700,10 @@ export function useSentFileComments(input: {
     [reportUnanchored],
   );
   /**
-   * The threads on the document drawn (its blocks), for its viewer (`below`,
-   * ui Viewer `belowBlock`) and after it (`after`: a comment on the whole
-   * file, then the ones whose passage was not found); `selected`, the
+   * The threads on the document drawn (its blocks), for its viewer (`before`,
+   * a comment on the whole file, ui Viewer `aboveTitle`; `below`, ui Viewer
+   * `belowBlock`) and after it (`after`: the ones whose passage was not
+   * found); `selected`, the
    * comment selected in the pane (its box is where the person is);
    * `onEdit`, the panel's Edit (AttachmentPane's `edit`): a draft whose card
    * the panel edits (not read-only, never a deletion) has Edit in its box too,

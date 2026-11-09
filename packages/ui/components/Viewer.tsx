@@ -461,6 +461,19 @@ export interface ViewerProps {
    */
   belowTitle?: React.ReactNode;
   /**
+   * Host content drawn first in the body (e.g. the comment threads on the
+   * whole document): under the document actions (Global comment, Copy),
+   * cleared past their float, before the frontmatter card and the title.
+   *
+   * Its wrapper (`data-placement` `above-title`) is `belowTitle`'s: the same
+   * `[data-viewer-below-title]` marker, so the highlighter keeps stored
+   * comment positions as if it were not there, `annotation-exclude`,
+   * `data-pinpoint-ignore`, `data-print-hide`, no `data-block-id`. `null`,
+   * `undefined` and booleans count as absent: no wrapper is drawn and the DOM
+   * is exactly as without the prop.
+   */
+  aboveTitle?: React.ReactNode;
+  /**
    * Host content drawn right under one of the document's blocks (e.g. the
    * comment threads on it), asked for each block in body order. A list
    * item's goes right after that item, inside its list; any other block's
@@ -884,6 +897,7 @@ export const Viewer = forwardRef<ViewerHandle, ViewerProps>(({
   onVimHudKeyPanelChange,
   onHostDraft,
   belowTitle,
+  aboveTitle,
   belowBlock,
 }, ref) => {
   // Annotation authoring is off when read-only, and when the host only wants
@@ -1859,6 +1873,17 @@ export const Viewer = forwardRef<ViewerHandle, ViewerProps>(({
               </div>
             )}
           </>
+        )}
+        {aboveTitle != null && typeof aboveTitle !== 'boolean' && (
+          <div
+            data-viewer-below-title={BELOW_TITLE_SLOT_MARKER}
+            data-placement="above-title"
+            data-pinpoint-ignore=""
+            data-print-hide=""
+            className="annotation-exclude clear-right"
+          >
+            {aboveTitle}
+          </div>
         )}
         {frontmatter && <><div className="clear-right md:hidden" /><FrontmatterCard frontmatter={frontmatter} /></>}
         {!frontmatter && blocks.length > 0 && blocks[0].type !== 'heading' && <div className="mt-4" />}

@@ -130,6 +130,8 @@ export interface ReviewLoopPanelProps {
   renderCardFooter: (annotation: Annotation) => React.ReactNode;
   /** The boxes under each block of the document shown (the Viewer's `belowBlock`); absent: the threads are the panel's cards. */
   belowBlock?: (block: Block) => React.ReactNode;
+  /** The boxes of the comments on the whole document, at its top, under its actions and before its title (the Viewer's `aboveTitle`). */
+  aboveTitle?: React.ReactNode;
 }
 
 /** The panel's props under the loop; null while it is not available (the panel is today's). */
@@ -396,14 +398,15 @@ export function useReviewLoopPanel(input: ReviewLoopPanelInput): ReviewLoopPanel
     [readOnly, onSelect, lookAt, resolveThread, setLive, onReply, onCommentPassage, held, sendDrafts, cardParts, edit],
   );
   const lastBlock = blocks.length > 0 ? blocks[blocks.length - 1]!.id : null;
-  const belowBlock = useMemo(() => {
+  const slotted = useMemo(() => {
     if (!boxes || boxes.roots.length === 0) return undefined;
     const kept = new Set([...places].filter(([, place]) => place.blockId !== null).map(([id]) => id));
     // A place whose quote is gone is marked, as the passage is not there to highlight (packages/editor/reviewLoopBoxes.css).
     const marked = new Set([...places].filter(([, place]) => !place.quoteHere && place.blockId !== null).map(([, place]) => place.blockId!));
     const slots = sentThreadSlots(boxes.roots, blocks, { group: 'doc', tree: boxes.tree, view: threadsView, selected, ...boxActions }, { kept });
-    // The screens' viewer has no slot after the document: what goes at its end goes under its last block.
-    return (block: Block): React.ReactNode => {
+    // The comments on the whole document at its top; the screens' viewer has no slot after the document: what goes at its end goes under its last block.
+    const top = slots.before ? <div className="pn-review-boxes" data-review-loop-boxes="top">{slots.before}</div> : undefined;
+    const belowBlock = (block: Block): React.ReactNode => {
       const below = slots.below(block);
       const after = block.id === lastBlock ? slots.after : null;
       if (!below && !after) return null;
@@ -414,7 +417,9 @@ export function useReviewLoopPanel(input: ReviewLoopPanelInput): ReviewLoopPanel
         </div>
       );
     };
+    return { top, belowBlock };
   }, [boxes, blocks, lastBlock, threadsView, selected, boxActions, places]);
+  const belowBlock = slotted?.belowBlock;
 
   // ── In the text: the panel's flat list, one more line per comment ──
   const listLine = useCallback((annotation: Annotation): React.ReactNode => {
@@ -559,5 +564,6 @@ export function useReviewLoopPanel(input: ReviewLoopPanelInput): ReviewLoopPanel
     renderCardHeader,
     renderCardFooter,
     ...(belowBlock ? { belowBlock } : {}),
+    ...(slotted?.top ? { aboveTitle: slotted.top } : {}),
   };
 }

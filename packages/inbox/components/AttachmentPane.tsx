@@ -2373,6 +2373,7 @@ export const AttachmentPane = forwardRef<AttachmentPaneHandle, AttachmentPanePro
                 onRestoreReport={reportRestore}
                 suggestComment={suggestion?.phrase ? (selected) => suggestionFor(view.text, suggestion, selected) : undefined}
                 belowBlock={sentThreads?.below}
+                aboveTitle={sentThreads?.before}
               />
               {sentThreads?.after}
               </ImageResolverContext.Provider>

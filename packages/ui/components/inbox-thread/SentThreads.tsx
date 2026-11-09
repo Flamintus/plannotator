@@ -8,8 +8,9 @@
  * kind of comment: a thread on the document and a sub-thread on a message's
  * words are the same box, the depth and the kind only parameters. A host
  * places its threads with `sentThreadSlots` (under the block each passage
- * starts in, `Viewer`'s `belowBlock`; at the document's end the general
- * comments, then the Unanchored ones) and passes what it shows: the threads
+ * starts in, `Viewer`'s `belowBlock`; the general comments at the document's
+ * top, `Viewer`'s `aboveTitle`; at its end the Unanchored ones) and passes
+ * what it shows: the threads
  * as core's records, their replies, sub-threads and passages
  * (`SentCommentsTree`, sentCommentsTree.ts), and the person's actions, each
  * absent when the person cannot take it. The look is the Inbox's `ib-sentb-*`
@@ -512,34 +513,30 @@ export function SentThreads<R extends SentThreadRecord = InboxAnnotationRecord>(
 }
 
 /**
- * Where a document's threads go, as every host draws them (the Inbox's messages and files, the screens): under the
- * block each one's passage starts in (`below`, for `Viewer`'s `belowBlock`), and at the document's end (`after`) the
- * general comments, then the ones whose passage was not found, Unanchored (`placeThreads`, `isGeneralThread`). `found`:
- * what the viewer found of their words since (`placeThreads`). Each group is `SentThreads` with the host's `props`,
- * its key `<props.group>:<block id | general | end>`.
+ * Where a document's threads go, as every host draws them (the Inbox's messages and files, the screens): the general
+ * comments at the document's top, under its actions and before its title (`before`, for `Viewer`'s `aboveTitle`);
+ * under the block each one's passage starts in (`below`, for `Viewer`'s `belowBlock`); and at the document's end
+ * (`after`) the ones whose passage was not found and that have no place, Unanchored (`placeThreads`,
+ * `isGeneralThread`). `found`: what the viewer found of their words since (`placeThreads`). Each group is
+ * `SentThreads` with the host's `props`, its key `<props.group>:<block id | general | end>`.
  */
 export function sentThreadSlots<R extends SentThreadRecord>(
   records: readonly R[],
   blocks: readonly { id: string }[],
   props: Omit<SentThreadsProps<R>, 'records' | 'lost'>,
   found?: Parameters<typeof placeThreads>[2],
-): { below: (block: { id: string }) => ReactNode; after: ReactNode } {
+): { before: ReactNode; below: (block: { id: string }) => ReactNode; after: ReactNode } {
   const { byBlock, rest } = placeThreads(records, new Set(blocks.map((block) => block.id)), found);
   const general = rest.filter(isGeneralThread);
   const lost = rest.filter((record) => !isGeneralThread(record));
   const groupOf = (key: string, list: readonly R[], unfound?: boolean) => <SentThreads key={key} {...props} group={`${props.group}:${key}`} records={list} lost={unfound} />;
   return {
+    before: general.length > 0 ? groupOf('general', general) : null,
     below: (block) => {
       const on = byBlock.get(block.id);
       return on ? groupOf(block.id, on) : null;
     },
-    after:
-      general.length + lost.length > 0 ? (
-        <>
-          {general.length > 0 && groupOf('general', general)}
-          {lost.length > 0 && groupOf('end', lost, true)}
-        </>
-      ) : null,
+    after: lost.length > 0 ? groupOf('end', lost, true) : null,
   };
 }
 

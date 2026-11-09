@@ -483,11 +483,12 @@ export function MessageBody({
     onOpen: (attachment: InboxAttachmentState, version: 'current' | 'sent') => void;
   };
   /**
-   * Host content under the body's blocks (ui Viewer `belowBlock`) and after
-   * the body (`after`), given the blocks drawn: the comment threads on the
-   * message (SentComments.tsx). Absent: none.
+   * Host content at the body's top (`before`, ui Viewer `aboveTitle`), under
+   * the body's blocks (ui Viewer `belowBlock`) and after the body (`after`),
+   * given the blocks drawn: the comment threads on the message
+   * (SentComments.tsx). Absent: none.
    */
-  belowBlocks?: (blocks: readonly Block[]) => { below: (block: Block) => React.ReactNode; after: React.ReactNode };
+  belowBlocks?: (blocks: readonly Block[]) => { before?: React.ReactNode; below: (block: Block) => React.ReactNode; after: React.ReactNode };
 }) {
   // A person's message ends with the skills block the window pasted when it
   // was sent: folded behind one quiet line (SkillsLine). An agent's message
@@ -935,6 +936,7 @@ export function MessageBody({
         renderQuestionBelowPrompt={renderReplacesLine ? belowPrompt : undefined}
         renderDirectiveBlock={renderActions ? directiveBlock : undefined}
         belowBlock={slots?.below}
+        aboveTitle={slots?.before}
       />
       )}
       {slots?.after}

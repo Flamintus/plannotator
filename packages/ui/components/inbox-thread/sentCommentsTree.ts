@@ -8,7 +8,7 @@
  * (with `inboxCommentLastReplies`) and the messages with an open sub-thread under them from
  * `inboxOpenSubThreadPaths`; `placeThreads` names the block each thread goes
  * under (`Viewer`'s `belowBlock`; `isGeneralThread`, a comment on the whole
- * document, at its end), and `placeOnMessage` the block of a message's words
+ * document, at its top, `Viewer`'s `aboveTitle`), and `placeOnMessage` the block of a message's words
  * each sub-thread goes under: one placement at every depth.
  *
  * A host that keeps no records of its own (the screens' review loop, any
@@ -195,7 +195,8 @@ export function placeThreads<R extends SentThreadRecord>(
 
 /**
  * A comment on the whole document: no passage, and neither a sub-thread (its passage is in a message) nor a comment
- * on part of an image or an element (no words, but a place). It goes at the document's end, never Unanchored.
+ * on part of an image or an element (no words, but a place). It goes at the document's top, under its actions and
+ * before its title, never Unanchored.
  */
 export function isGeneralThread(record: SentThreadRecord): boolean {
   const { originalText, type } = record.annotation;

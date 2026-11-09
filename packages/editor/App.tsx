@@ -8606,6 +8606,7 @@ const App: React.FC = () => {
                     onAskAI={canUseDocumentAskAI ? handleAskAI : undefined}
                     readOnly={documentReadOnly}
                     belowBlock={reviewPanel?.belowBlock}
+                    aboveTitle={reviewPanel?.aboveTitle}
                   />
                 )}
               </div>
