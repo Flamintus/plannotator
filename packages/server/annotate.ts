@@ -74,7 +74,7 @@ import { isNotionAvailable } from "./integrations";
 import { handleOpenInApps, handleOpenIn } from "./open-in";
 import { agentToolHostForServer, createAIRuntime } from "./ai-runtime";
 import { handleHostControl, resolveHostControlToken, type HostControl } from "./host-control";
-import { createServerReviewLoop, handleReviewLoopRequest, type ReviewLoopLaunch } from "./review-loop";
+import { createServerReviewLoop, handleReviewLoopRequest, reviewLoopServed, type ReviewLoopLaunch } from "./review-loop";
 import { annotateReviewTarget, readReviewEnd } from "@plannotator/shared/review-loop";
 import { sessionTailnetAudience, sessionTailnetGate } from "./session-tailnet";
 import { countUnsentDraftComments, hostSessionClosedEvent } from "@plannotator/shared/host-control";
@@ -935,11 +935,12 @@ export async function startAnnotateServer(
     broadcast: externalAnnotations.broadcast,
     hostToken: hostControlToken,
     getServerPort: () => boundPort,
-    tailnetPublished: options.tailnetPublished === true,
     ...(mode === "annotate-last" ? { messages: recentMessages ?? [] } : {}),
     onReopen: takeDecisionsAgain,
     pageOpen: () => externalAnnotations.streams() > 0,
   });
+  // Over the tailnet, served to this machine's tabs and the owner's only (`reviewLoopServed`).
+  const reviewLoopTailnet = options.tailnetPublished === true ? sessionTailnetGate : undefined;
 
   // Live app session state, populated after the annotate port is known (the
   // editor origins carry the port) and before onReady advertises the URL.
@@ -974,7 +975,7 @@ export async function startAnnotateServer(
           });
           if (hostControlResponse) return hostControlResponse;
 
-          const reviewLoopResponse = await handleReviewLoopRequest(req, url, reviewLoop);
+          const reviewLoopResponse = await handleReviewLoopRequest(req, url, reviewLoop, reviewLoopTailnet);
           if (reviewLoopResponse) return reviewLoopResponse;
 
           if (agentTerminal.matches(url.pathname)) {
@@ -1101,7 +1102,7 @@ export async function startAnnotateServer(
               ...(recentMessages ? { recentMessages } : {}),
               // The review loop (review-loop.ts): the host's newer messages, for the page to add to its picker
               // without selecting one; `recentMessages` stays the list the screen opened with.
-              ...(reviewLoop.messages() ? { hostMessages: reviewLoop.messages() } : {}),
+              ...(reviewLoop.messages() && reviewLoopServed(req, reviewLoopTailnet) ? { hostMessages: reviewLoop.messages() } : {}),
               // Resolved copy-wrapper templates (config-aware, placeholders
               // intact) so clipboard Copy matches what Send Feedback produces
               // instead of the plan-deny wrap (#1107). Resolved per request so
@@ -1564,6 +1565,7 @@ export async function startAnnotateServer(
           // API: External annotations (SSE-based, for any external tool)
           const externalResponse = await externalAnnotations.handle(req, url, {
             disableIdleTimeout: () => server.timeout(req, 0),
+            reviewLoop: reviewLoopServed(req, reviewLoopTailnet),
           });
           if (externalResponse) return externalResponse;
 

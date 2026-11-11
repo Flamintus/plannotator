@@ -33,7 +33,11 @@ export interface ExternalAnnotationHandler {
   handle: (
     req: Request,
     url: URL,
-    options?: { disableIdleTimeout?: () => void },
+    options?: {
+      disableIdleTimeout?: () => void;
+      /** false: this stream never gets the review loop's events, `review-threads` and `messages` (a page the loop is not served to, review-loop.ts). */
+      reviewLoop?: boolean;
+    },
   ) => Promise<Response | null>;
   /** Push annotations directly into the store (bypasses HTTP, reuses same validation). */
   addAnnotations: (body: unknown) => { ids: string[] } | { error: string };
@@ -59,12 +63,14 @@ export function createExternalAnnotationHandler(
 ): ExternalAnnotationHandler {
   const store: AnnotationStore<StorableAnnotation> = createAnnotationStore();
   const subscribers = new Set<ReadableStreamDefaultController>();
+  const withoutReviewLoop = new WeakSet<ReadableStreamDefaultController>();
   const encoder = new TextEncoder();
   const transform = mode === "plan" ? transformPlanInput : transformReviewInput;
 
   const broadcast = (event: ExternalAnnotationEvent<StorableAnnotation>) => {
     const data = encoder.encode(serializeSSEEvent(event));
     for (const controller of subscribers) {
+      if ((event.type === "review-threads" || event.type === "messages") && withoutReviewLoop.has(controller)) continue;
       try {
         controller.enqueue(data);
       } catch {
@@ -91,7 +97,7 @@ export function createExternalAnnotationHandler(
     async handle(
       req: Request,
       url: URL,
-      options?: { disableIdleTimeout?: () => void },
+      options?: { disableIdleTimeout?: () => void; reviewLoop?: boolean },
     ): Promise<Response | null> {
       // --- SSE stream ---
       if (url.pathname === STREAM && req.method === "GET") {
@@ -111,6 +117,7 @@ export function createExternalAnnotationHandler(
             };
             controller.enqueue(encoder.encode(serializeSSEEvent(snapshot)));
 
+            if (options?.reviewLoop === false) withoutReviewLoop.add(controller);
             subscribers.add(controller);
 
             // Heartbeat to keep connection alive

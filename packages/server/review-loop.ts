@@ -15,6 +15,7 @@ import { createReviewLoop, isReviewLoopPath, reviewLoopSessionOf, type ReviewLoo
 import { cameThroughTailscale } from "@plannotator/shared/tailnet-audience";
 import type { ExternalAnnotationEvent } from "@plannotator/shared/external-annotation";
 import { loadConfig } from "./config";
+import type { SessionTailnetGate } from "./session-tailnet";
 
 export type { ReviewLoop } from "@plannotator/shared/review-loop";
 
@@ -43,8 +44,6 @@ export function createServerReviewLoop(input: {
   broadcast: (event: ExternalAnnotationEvent<never>) => void;
   hostToken: string | undefined;
   getServerPort: () => number | undefined;
-  /** A session published over the tailnet keeps today's single decision. */
-  tailnetPublished?: boolean;
   messages?: readonly HostMessage[];
   /** The server takes decisions again; used only when the launch says the CLI keeps the server up (`reopen`). */
   onReopen?: () => void;
@@ -54,7 +53,7 @@ export function createServerReviewLoop(input: {
   const to = reviewLoopSessionOf(input.launch?.hostSession);
   return createReviewLoop({
     dataDir: getPlannotatorDataDir(),
-    enabled: input.launch !== undefined && input.tailnetPublished !== true && resolveExperimental(loadConfig(), "persistent-comments"),
+    enabled: input.launch !== undefined && resolveExperimental(loadConfig(), "persistent-comments"),
     target: input.target,
     to,
     ...(input.launch?.reviewId ? { reviewId: input.launch.reviewId } : {}),
@@ -71,8 +70,31 @@ export function createServerReviewLoop(input: {
   });
 }
 
+/** A session without the loop: what a request it is not served to gets (`{ available: false }`, the 409 refusals). */
+const loopOff = createReviewLoop({
+  dataDir: "",
+  enabled: false,
+  target: null,
+  to: null,
+  root: "",
+  carrier: () => null,
+  broadcast: () => {},
+  hostToken: () => undefined,
+  getServerPort: () => undefined,
+});
+
+/**
+ * Whether a request gets the loop. In a session published over the tailnet
+ * (`tailnet`, its gate), only the tabs "Ask this session" answers: this
+ * machine's, and the owner's through `tailscale serve`. The loop reads and
+ * writes the agent session's review, so another device gets a session without it.
+ */
+export function reviewLoopServed(req: Request, tailnet: SessionTailnetGate | undefined): boolean {
+  return !tailnet || tailnet.askAllowed(req, () => true);
+}
+
 /** The response for a review loop path, or null when the request is not one. */
-export async function handleReviewLoopRequest(req: Request, url: URL, loop: ReviewLoop): Promise<Response | null> {
+export async function handleReviewLoopRequest(req: Request, url: URL, loop: ReviewLoop, tailnet?: SessionTailnetGate): Promise<Response | null> {
   if (!isReviewLoopPath(url.pathname)) return null;
   // The host's paths answer this machine only, as host control does.
   if (url.pathname.startsWith("/api/host/") && cameThroughTailscale(req.headers)) {
@@ -80,7 +102,7 @@ export async function handleReviewLoopRequest(req: Request, url: URL, loop: Revi
   }
   let body: unknown;
   if (req.method === "POST") body = await req.json().catch(() => undefined);
-  const answer = await loop.handle({
+  const answer = await (reviewLoopServed(req, tailnet) ? loop : loopOff).handle({
     method: req.method,
     pathname: url.pathname,
     host: req.headers.get("host"),

@@ -1,7 +1,7 @@
 /**
  * Who sent a request to a session published with `--tailscale` (#2166), for
- * "Ask this session", the one surface such a session keeps for this machine
- * and its owner only.
+ * "Ask this session" and the other surfaces such a session keeps for this
+ * machine and its owner only (hover cards, the review loop).
  *
  * A `--tailscale` session stays loopback-bound; `tailscale serve` proxies the
  * tailnet port to it. What serve guarantees (ipn/ipnlocal/serve.go, the
