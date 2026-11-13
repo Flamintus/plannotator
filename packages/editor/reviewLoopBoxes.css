@@ -77,6 +77,9 @@ button.ib-sentb-quote:hover, button.ib-sentb-quote:focus-visible { color: var(--
 .ib-sentb-msg { min-width: 0; padding: 8px 12px; }
 /* Between messages, the quietest line: dotted grey, never coloured (as the terminal's). */
 .ib-sentb-replies > .ib-sentb-msg, .ib-sentb-boxrow { border-top: 1px dotted color-mix(in oklab, var(--muted-foreground) 45%, transparent); }
+/* Who wrote it, at a glance (the owner, 2026-11-13): an agent's message on the agent's ground (theme.css
+   `--thread-agent`, a few percent of the foreground), the person's on the box's own, at any depth; nothing else changes. */
+.ib-sentb-msg[data-sent-agent] { background: var(--thread-agent); }
 .ib-sentb-meta { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px; margin-bottom: 2px; font-size: var(--ib-fs-12, 12px); color: var(--muted-foreground); }
 .ib-sentc-who { flex: none; font-weight: 600; color: var(--foreground); }
 .ib-sentc-said { margin: 0; min-width: 0; white-space: pre-wrap; overflow-wrap: anywhere; }

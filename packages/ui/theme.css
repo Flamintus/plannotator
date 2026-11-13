@@ -668,6 +668,7 @@
   --color-surface-0: var(--surface-0);
   --color-surface-1: var(--surface-1);
   --color-surface-2: var(--surface-2);
+  --color-thread-agent: var(--thread-agent);
   /* Comment-annotation indicator color. Defaults to each theme's --accent
    * (see :root below); a theme whose accent is a low-contrast neutral (e.g.
    * "simple") overrides --annotation-comment directly. */
@@ -744,6 +745,11 @@
     /* Comment-annotation color follows the theme's accent unless the theme
      * overrides it (neutral themes whose accent is an illegible gray). */
     --annotation-comment: var(--accent);
+    /* The ground of an agent's message in a comment thread (ui `SentThreads`'
+     * boxes, the comments panel's cards), the person's staying on the ground
+     * under it: a few percent of the foreground over whatever is there, so the
+     * two alternate barely, at any depth. Less on dark, where a step shows more. */
+    --thread-agent: color-mix(in oklch, var(--foreground) 3%, transparent);
     /* Sensible amber default so a "warning" color utility exists even for
      * themes that don't define --warning. Matches the plannotator theme;
      * per-theme files override these. */
@@ -789,6 +795,7 @@
   }
 
   .light {
+    --thread-agent: color-mix(in oklch, var(--foreground) 4%, transparent);
     --warning: oklch(0.55 0.18 85);
     --warning-foreground: oklch(0.18 0.02 260);
     --terminal-bright-red: color-mix(in oklab, var(--destructive) 84%, black);

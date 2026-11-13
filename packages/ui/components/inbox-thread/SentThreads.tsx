@@ -24,7 +24,9 @@
  * Resolved alone, `sentBoxState`); then a draft's Send, Reply and Resolve; then its messages: the comment, and the
  * replies under it, each with who wrote it (the person's, the comment
  * included, its state while not final, `SentMessageState`; an agent's New;
- * never the round the head says). A sub-thread is a box in the box, in the message
+ * never the round the head says), an agent's on the agent's ground
+ * (`data-sent-agent`, theme.css `--thread-agent`), the person's on the box's
+ * own, at any depth. A sub-thread is a box in the box, in the message
  * whose passage it is on, under the block (paragraph) of its words where the
  * passage starts, as a thread sits under its block in the document, in a
  * group of boxes like the document's (`BoxGroup`, one rule for the room
@@ -924,6 +926,7 @@ function SentThreadBox<R extends SentThreadRecord>({ record, root, lost, tree, v
               className="ib-sentb-msg"
               data-sent-reply={reply.id}
               data-sent-reply-draft={reply.draft ? '' : undefined}
+              data-sent-agent={reply.agent ? '' : undefined}
               data-sent-new={fresh?.has(reply.id) ? '' : undefined}
             >
               <div className="ib-sentb-meta">

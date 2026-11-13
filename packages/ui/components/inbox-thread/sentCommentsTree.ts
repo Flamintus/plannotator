@@ -57,6 +57,8 @@ export interface SentReplyRow {
   at: string;
   /** The person's reply that the next Send carries. */
   draft: boolean;
+  /** An agent's reply (absent: the person's), drawn on the agent's ground (theme.css `--thread-agent`). */
+  agent?: boolean;
 }
 
 /** What the list under a message draws of the thread's comments, beyond its own rows. */
@@ -139,7 +141,7 @@ function walkThreadView<A, R extends SentThreadRecord>(
     if (node.status) out.statuses.set(node.id, node.status);
     if (node.live) out.live.add(node.id);
     const own = drafts.replies?.get(node.id) ?? [];
-    const rows: SentReplyRow[] = node.replies.map((reply) => ({ id: reply.id, who: reply.author_name ?? person, round: reply.draft ? undefined : reply.round, text: reply.text, at: reply.at, draft: reply.draft }));
+    const rows: SentReplyRow[] = node.replies.map((reply) => ({ id: reply.id, who: reply.author_name ?? person, round: reply.draft ? undefined : reply.round, text: reply.text, at: reply.at, draft: reply.draft, ...(reply.author.kind === 'agent' ? { agent: true } : {}) }));
     if (rows.length + own.length > 0) out.replies.set(node.id, [...rows, ...own]);
     let open = own.length > 0;
     const on = (message: string, subs: readonly ReviewThreadNode<A>[]) => {

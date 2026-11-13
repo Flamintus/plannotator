@@ -608,7 +608,8 @@ export function useSentFileComments(input: {
    * A sent card (and an agent's reply): no edit or delete; resolved with
    * nothing open under it, folded to its header. A draft is edited and
    * removed, and no passage of it is commented on; only a reply draft takes
-   * a Reply (it goes under its comment).
+   * a Reply (it goes under its comment). An agent's reply is on the agent's
+   * ground, as in a box (`agent`).
    */
   const withSentParts =
     <T extends object>(parts: (annotation: Annotation) => T) =>
@@ -622,7 +623,7 @@ export function useSentFileComments(input: {
       if (!sentIds.has(id) && !replyIds.has(id)) return parts(annotation);
       // Flat, a sub-thread starts from a box in the text, and nothing folds here.
       if (flat) return { ...parts(annotation), actions: false, passage: false };
-      return foldedIds.has(id) ? { ...parts(annotation), actions: false, quote: false, text: false, images: false } : { ...parts(annotation), actions: false };
+      return foldedIds.has(id) ? { ...parts(annotation), actions: false, quote: false, text: false, images: false } : { ...parts(annotation), actions: false, agent: agentHere.some((reply) => reply.id === id) };
     };
   /** A folded card draws no body of its own either (a drawing's picture). */
   const withSentBody = (body: (annotation: Annotation) => ReactNode) => (annotation: Annotation) => (!flat && foldedIds.has(annotation.id) ? null : body(annotation));

@@ -36,7 +36,8 @@
  * kind, its round or Draft, its send's status, Live, ✓ Resolved; "Not
  * delivered" with Retry, New on the agent's reply), and
  * Resolve or Reopen (folded to its header once resolved, unless something
- * under it is open); the agent's replies are cards under their comment;
+ * under it is open); the agent's replies are cards under their comment, on
+ * the agent's ground as in a box (`cardParts`' `agent`);
  * words selected in a sent card offer a sub-thread on that passage.
  */
 import React, { useCallback, useEffect, useMemo, useRef } from 'react';
@@ -62,7 +63,7 @@ const DOCUMENT_TOOLBAR: PassageToolbarOptions = {};
 const NO_PLACES: ReadonlyMap<string, ReviewLoopPlace> = new Map();
 const NO_TREE: SentCommentsTree<SentThreadRecord> = { rounds: new Map(), resolved: new Set(), replies: new Map(), subThreads: new Map(), openBelow: new Set(), passages: new Map() };
 
-type CardParts = { quote?: boolean; images?: boolean; text?: boolean; actions?: boolean; reply?: boolean; passage?: boolean };
+type CardParts = { quote?: boolean; images?: boolean; text?: boolean; actions?: boolean; reply?: boolean; passage?: boolean; agent?: boolean };
 type Reply = { text: string; mentions?: readonly string[] };
 
 /** A button that waits on its press: disabled while it goes, pressable again when it did not. */
@@ -274,8 +275,8 @@ export function useReviewLoopPanel(input: ReviewLoopPanelInput): ReviewLoopPanel
     const element = index.elements.get(annotation.id);
     if (element && !element.node.draft) {
       if (folded(element)) return { actions: false, quote: false, text: false, images: false, reply: false, passage: false };
-      // In the text, a sub-thread starts from a box: the list's card offers none.
-      return inText ? { actions: false, passage: false } : { actions: false };
+      // In the text, a sub-thread starts from a box: the list's card offers none. An agent's reply card is on the agent's ground.
+      return inText ? { actions: false, passage: false } : { actions: false, agent: element.kind === 'reply' && (element.node as ReviewReplyNode).author.kind === 'agent' };
     }
     // A draft: edited, removed and replied to as today; no sub-thread on its words until it is sent, and no reply
     // under a sub-thread not sent yet (its reply would land under the thread it is on).

@@ -337,9 +337,11 @@ interface PanelProps {
    * false` draws the card without its edit and delete buttons, as `readOnly`
    * does for every card (the Inbox's comments already sent); its Reply
    * (`onReply`) stays, and `reply: false` takes that off (a draft nobody can
-   * answer yet). Absent: all drawn, exactly as before.
+   * answer yet). Absent: all drawn, exactly as before. `agent: true`: an
+   * agent's message in a comment thread, on the agent's ground (theme.css
+   * `--thread-agent`), as ui's `SentThreads` boxes draw it.
    */
-  cardParts?: (annotation: Annotation) => { quote?: boolean; images?: boolean; text?: boolean; actions?: boolean; reply?: boolean; passage?: boolean };
+  cardParts?: (annotation: Annotation) => { quote?: boolean; images?: boolean; text?: boolean; actions?: boolean; reply?: boolean; passage?: boolean; agent?: boolean };
   /**
    * Optional: the host's own body for a plan-annotation card, drawn where the
    * comment text goes, inside the card (a click on it selects the card). The
@@ -1323,7 +1325,7 @@ const AnnotationCard: React.FC<{
   /** The annotation has no live location in the document (host-reported). */
   unanchored?: boolean;
   /** Built-in parts to draw (see `cardParts`). */
-  parts?: { quote?: boolean; images?: boolean; text?: boolean; actions?: boolean; reply?: boolean; passage?: boolean };
+  parts?: { quote?: boolean; images?: boolean; text?: boolean; actions?: boolean; reply?: boolean; passage?: boolean; agent?: boolean };
   /** Host body, drawn where the comment text goes (see `renderCardBody`). */
   body?: React.ReactNode;
   sectionRefs?: Map<string, string>;
@@ -1408,6 +1410,7 @@ const AnnotationCard: React.FC<{
       className={cn(
         'group w-full cursor-pointer rounded-lg px-3 py-2.5 text-left transition-colors duration-150 outline-none focus-visible:ring-2 focus-visible:ring-ring/50',
         isSelected ? 'bg-surface-1 ring-1 ring-border/50' : 'hover:bg-surface-1/50',
+        !isSelected && parts?.agent && 'bg-thread-agent',
       )}
     >
       {/* Header: type word + author · time + actions */}
