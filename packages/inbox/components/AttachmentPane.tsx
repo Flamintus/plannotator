@@ -19,6 +19,7 @@ import { AnnotationToolstrip } from '@plannotator/ui/components/AnnotationToolst
 import { HtmlSurfaceControls } from '@plannotator/ui/components/HtmlSurfaceControls';
 import { HtmlViewer } from '@plannotator/ui/components/html-viewer';
 import { Viewer, type ViewerHandle } from '@plannotator/ui/components/Viewer';
+import { ThreadHeadLane, ThreadHeadScope } from '@plannotator/ui/components/inbox-thread/ThreadHeadBar';
 import { ScrollViewportProvider } from '@plannotator/ui/hooks/useScrollViewport';
 import type { Annotation, EditorMode, InputMethod } from '@plannotator/ui/types';
 import { annotationOwnsHighlight } from '@plannotator/ui/utils/annotationOwnsHighlight';
@@ -2375,7 +2376,13 @@ export const AttachmentPane = forwardRef<AttachmentPaneHandle, AttachmentPanePro
                 belowBlock={sentThreads?.below}
                 aboveTitle={sentThreads?.before}
               />
-              {sentThreads?.after}
+              {/* The boxes after the file (Unanchored) pin their heads in a bar of their own, as the Viewer's do in its. */}
+              {sentThreads?.after && (
+                <ThreadHeadScope>
+                  <ThreadHeadLane />
+                  {sentThreads.after}
+                </ThreadHeadScope>
+              )}
               </ImageResolverContext.Provider>
               </ScrollViewportProvider>
             </div>

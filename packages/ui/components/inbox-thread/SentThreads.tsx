@@ -65,6 +65,7 @@
  * by its own Send, and leaves Live off when one does not go.
  */
 import { Fragment, useCallback, useEffect, useId, useMemo, useRef, useState, type Dispatch, type ReactNode, type SetStateAction } from 'react';
+import { createPortal } from 'react-dom';
 import { isInboxCommentThreadFolded, isInboxSubThread } from '@plannotator/core/inbox-comment-threads';
 import type { TextPassage } from '@plannotator/core/passage';
 import type { InboxAnnotationRecord } from '@plannotator/core/inbox-types';
@@ -76,6 +77,7 @@ import { commentKind, PASSAGE_BODY_ATTRIBUTE, PASSAGE_PIECE_ATTRIBUTE, passageRa
 import { isCommentSubmitKey } from '../../utils/commentSubmitKey';
 import { Icon } from './icons';
 import { shortLabel } from './shortLabel';
+import { useThreadHead } from './ThreadHeadBar';
 import { isGeneralThread, placeOnMessage, placeThreads, subThreadPassage, type SentCommentsTree, type SentReplyRow, type SentThreadRecord } from './sentCommentsTree';
 
 const NO_RECORDS: readonly SentThreadRecord[] = [];
@@ -693,16 +695,28 @@ function SentThreadBox<R extends SentThreadRecord>({ record, root, lost, tree, v
   const held = folded ? heldUnder(id, replies, subThreads, fresh, selected) : null;
   // The comment selected is one of this box's messages (or, folded, anything under it): the person is here.
   const here = selected !== null && (selected === id || under.some((reply) => reply.id === selected) || held?.selected === true);
-  const marks = {
-    'data-sent-comment': id,
-    'data-sent-subthread': isSub ? '' : undefined,
+  // What the box looks like, its copy in the pinned bar's too (`data-sent-pinned` there, never `data-sent-comment`: hosts look boxes up by it).
+  const looks = {
     'data-sent-deletion': deletion ? '' : undefined,
     'data-sent-resolved': isResolved ? '' : undefined,
     'data-sent-draft': draft ? '' : undefined,
-    'data-sent-folded': folded ? '' : undefined,
     'data-sent-selected': here ? '' : undefined,
     'data-sent-box-tone': sentTone(state),
   };
+  const marks = {
+    'data-sent-comment': id,
+    'data-sent-subthread': isSub ? '' : undefined,
+    'data-sent-folded': folded ? '' : undefined,
+    ...looks,
+  };
+  // The document's pinned bar (`ThreadHeadBar`): it follows this box's head while unfolded, and shows it while pinned.
+  const threadHead = useThreadHead();
+  const track = threadHead?.track;
+  const headRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const head = headRef.current;
+    return track && head ? track(head, id) : undefined;
+  }, [track, id, folded]);
   // A press in a box is a look at it (and, the press being in them too, at the boxes around it).
   const look = onLook ? () => onLook(record) : undefined;
   /** What waits in this box to go: its comment while a draft, then the person's draft replies under it, in their order. */
@@ -864,49 +878,56 @@ function SentThreadBox<R extends SentThreadRecord>({ record, root, lost, tree, v
   // A sub-thread's passage is in the message just above it; a thread's first comment's is in the document, a press brings it into view.
   // A comment on the whole document has no passage: its head says so.
   const quoteText = general ? <span className="ib-sentb-qt ib-sentb-general">General comment</span> : <span className="ib-sentb-qt">“{quote}”</span>;
+  // What its head says and its buttons: in its head, and in the document's pinned bar while it is the box read there
+  // (`ThreadHeadBar`: one line, no chevron; its buttons act here).
+  const headParts = (
+    <>
+      <span className="ib-sentb-left">
+        {kind}
+        {!isSub && onOpen ? (
+          <button type="button" className="ib-sentb-quote" onClick={() => onOpen(root)} title="Show the passage">
+            {quoteText}
+          </button>
+        ) : (
+          <span className="ib-sentb-quote">{quoteText}</span>
+        )}
+        <BoxLeftMarks orphaned={orphaned} live={liveMark} />
+      </span>
+      {/* On the right, its buttons first, then the round and the state, last. */}
+      <span className="ib-sentb-end">
+      {send}
+      {!draft && (onReply || onResolve || liveButton) && (
+        <span className="ib-sentb-acts">
+          {liveButton}
+          {onReply && (
+            <button
+              type="button"
+              className="ib-sentc-act"
+              data-sent-reply-to={id}
+              aria-expanded={box?.at === id && !box.passage}
+              onClick={() => setBox((open) => (open?.at === id && !open.passage ? null : { at: id, text: open?.text ?? '', opened: (open?.opened ?? 0) + 1 }))}
+            >
+              Reply
+            </button>
+          )}
+          {onResolve && (
+            <button type="button" className="ib-sentc-act" data-sent-resolve={id} onClick={() => onResolve(record, !isResolved)}>
+              {isResolved ? 'Reopen' : 'Resolve'}
+            </button>
+          )}
+        </span>
+      )}
+      <BoxRightMarks round={round} state={state} />
+      </span>
+    </>
+  );
   return (
     <div className="ib-sentb-card" {...marks} onClickCapture={look}>
-      <div className="ib-sentb-head">
+      <div className="ib-sentb-head" ref={headRef}>
         <button type="button" className="ib-sentb-chev" aria-expanded={true} aria-label="Fold the comment" data-sent-unfold={id} onClick={toggleFold}>
           <Icon name="chevD" size={12} />
         </button>
-        <span className="ib-sentb-left">
-          {kind}
-          {!isSub && onOpen ? (
-            <button type="button" className="ib-sentb-quote" onClick={() => onOpen(root)} title="Show the passage">
-              {quoteText}
-            </button>
-          ) : (
-            <span className="ib-sentb-quote">{quoteText}</span>
-          )}
-          <BoxLeftMarks orphaned={orphaned} live={liveMark} />
-        </span>
-        {/* On the right, its buttons first, then the round and the state, last. */}
-        <span className="ib-sentb-end">
-        {send}
-        {!draft && (onReply || onResolve || liveButton) && (
-          <span className="ib-sentb-acts">
-            {liveButton}
-            {onReply && (
-              <button
-                type="button"
-                className="ib-sentc-act"
-                data-sent-reply-to={id}
-                aria-expanded={box?.at === id && !box.passage}
-                onClick={() => setBox((open) => (open?.at === id && !open.passage ? null : { at: id, text: open?.text ?? '', opened: (open?.opened ?? 0) + 1 }))}
-              >
-                Reply
-              </button>
-            )}
-            {onResolve && (
-              <button type="button" className="ib-sentc-act" data-sent-resolve={id} onClick={() => onResolve(record, !isResolved)}>
-                {isResolved ? 'Reopen' : 'Resolve'}
-              </button>
-            )}
-          </span>
-        )}
-        <BoxRightMarks round={round} state={state} />
-        </span>
+        {headParts}
       </div>
       {/* A deletion with no words says it all at its head (unless its words are being written). */}
       {(!(deletion && words.trim() === '') || editing(id)) && (
@@ -942,6 +963,14 @@ function SentThreadBox<R extends SentThreadRecord>({ record, root, lost, tree, v
           {replyBox && <div className="ib-sentb-boxrow">{replyBox}</div>}
         </div>
       )}
+      {threadHead?.pinned === id &&
+        threadHead.bar &&
+        createPortal(
+          <div className="ib-sentb-card" data-sent-pinned={id} {...looks}>
+            <div className="ib-sentb-head">{headParts}</div>
+          </div>,
+          threadHead.bar,
+        )}
     </div>
   );
 }

@@ -6,7 +6,7 @@
  * The block between the two markers is a copy of packages/inbox/inbox.css's, the boxes' one source;
  * tests/review-loop-boxes-css.test.ts fails while the two differ. After it, what those boxes take from the rest of
  * the Inbox's sheet (its icons and its buttons), under the screens' wrapper only, and the icon of a chip the panel's
- * cards draw too (their state, ui's `SentCardChips`), and how far down a box's head pins on the screens.
+ * cards draw too (their state, ui's `SentCardChips`), and how far down the bar a box's head pins in sits on the screens.
  */
 
 /* ── copied from packages/inbox/inbox.css ── */
@@ -20,8 +20,7 @@
    `.ib-sentb-subs`): one rule gives every box, whatever its depth and its kind, the same room above and below. */
 .ib-sentb, .ib-sentb-subs { display: grid; gap: 8px; margin: 14px 0; }
 .ib-sentb { font-size: var(--ib-fs-14, 14px); line-height: 1.5; color: var(--foreground); }
-/* `clip`, not `hidden`, rounds the corners off without making the box a scroller, which would hold its head's stickiness. */
-.ib-sentb-card { min-width: 0; border: 1px solid var(--border); border-radius: 10px; background: color-mix(in oklch, var(--muted) 28%, var(--card)); overflow: clip; }
+.ib-sentb-card { min-width: 0; border: 1px solid var(--border); border-radius: 10px; background: color-mix(in oklch, var(--muted) 28%, var(--card)); overflow: hidden; }
 .ib-sentb-card[data-sent-draft] { border-style: dashed; }
 /* Where the person is (the bench, R25): every box's frame is grey at rest, at any depth, folded or not; only the innermost
    box under the pointer, holding the keyboard's focus or holding the comment selected on the page takes a colour, its
@@ -30,16 +29,21 @@
 .ib-sentb-card { --ib-sentb-here: var(--muted-foreground); }
 .ib-sentb-card[data-sent-box-tone] { --ib-sentb-here: var(--ib-sent-tone); }
 .ib-sentb-card:is(:hover, :has(:focus-visible), [data-sent-selected]):not(:has(.ib-sentb-card:hover, .ib-sentb-card :focus-visible, .ib-sentb-card[data-sent-selected])) { border-color: var(--ib-sentb-here); }
-/* 13px on the right: a sub-thread's box sits that far inside its thread's (its message's 12px padding and its own 1px
-   frame), so a sub-thread's head pinned over its thread's covers that head's words to their end. */
-.ib-sentb-head { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; padding: 6px 13px 6px 10px; border-bottom: 1px solid var(--border); background: color-mix(in oklch, var(--muted) 60%, var(--card)); }
-/* A long box keeps its head, and its buttons, in reach (the owner, 2026-11-13): an open box's head stays pinned under
-   what its scroller already pins at its top until its box's end goes by, as it is, on its own opaque ground, under
-   those (the screens' actions are at z 30) and over the text. It sticks inside its scroller's padding, so the Inbox's
-   file, whose top padding is its pinned tools' room, needs nothing more; the Inbox's message pane (`.ib-pbody`) and
-   the screens (packages/editor/reviewLoopBoxes.css) set `--ib-pinned-top`. Each head sticks within its own box, so the
-   head pinned is the innermost box's being read: a sub-thread's covers its thread's, at any depth. */
-.ib-sentb-head { position: sticky; top: var(--ib-pinned-top, 0px); z-index: 20; }
+.ib-sentb-head { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; padding: 6px 8px 6px 10px; border-bottom: 1px solid var(--border); background: color-mix(in oklch, var(--muted) 60%, var(--card)); }
+/* A long box keeps its head, and its buttons, in reach (the owner, 2026-11-13; ui `ThreadHeadBar`): one bar per document,
+   pinned under what its scroller already pins at its top (the screens' actions are at z 30), over the text and taking no
+   room, at the boxes' outer width, holds the head of the innermost box being read there, drawn by that box on its frame,
+   on one line (its passage cut short), a little above the text. It sticks inside its scroller's padding, so the Inbox's
+   file, whose top padding is its pinned tools' room, needs nothing more; the Inbox's message pane (`.ib-pbody`) and the
+   screens (packages/editor/reviewLoopBoxes.css) set `--ib-pinned-top`. */
+.ib-sentb-pin { position: sticky; top: var(--ib-pinned-top, 0px); z-index: 20; height: 0; }
+.ib-sentb-pinbar { position: absolute; top: 0; font-size: var(--ib-fs-14, 14px); line-height: 1.5; color: var(--foreground); container-type: inline-size; }
+.ib-sentb-pinbar > .ib-sentb-card { box-shadow: 0 1px 3px 0 rgb(0 0 0 / 0.1), 0 1px 2px -1px rgb(0 0 0 / 0.1); }
+.ib-sentb-pinbar :is(.ib-sentb-head, .ib-sentb-left, .ib-sentb-end, .ib-sentb-inds) { flex-wrap: nowrap; }
+.ib-sentb-pinbar .ib-sentb-inds { flex: none; }
+.ib-sentb-pinbar .ib-sentb-qt { -webkit-line-clamp: 1; }
+/* Narrow (a pane beside a file, a phone), the passage keeps its room before the round and the state, which the box still says. */
+@container (max-width: 30em) { .ib-sentb-pinbar .ib-sentb-right { display: none; } }
 /* A box that is all head (a deletion with no words) ends on the frame, not on a second line. */
 .ib-sentb-head:last-child { border-bottom: 0; }
 .ib-sentb-quote { flex: 1 1 14em; min-width: 0; margin: 0; padding: 1px 0 1px 8px; border: 0; border-left: 3px solid color-mix(in oklab, var(--primary) 55%, transparent); background: none; color: var(--muted-foreground); font: inherit; font-size: var(--ib-fs-13, 13px); text-align: left; }
@@ -152,9 +156,9 @@ button.ib-sentb-quote:hover, button.ib-sentb-quote:focus-visible { color: var(--
 .ib-sentc-acts { display: flex; justify-content: flex-end; gap: 4px; }
 /* ── end of the copy ── */
 
-/* A box's head pins under what the screens pin at the document's top: the actions (ui Viewer's sticky lane) and the
-   toolstrip's lane (ui StickyHeaderLane), each saying on the scroll viewport how far down it reaches. */
-.pn-review-boxes { --ib-pinned-top: max(var(--pn-sticky-actions-bottom, 0px), var(--pn-sticky-header-lane-bottom, 0px)); }
+/* The bar a box's head pins in sits under what the screens pin at the document's top: the actions (ui Viewer's sticky
+   lane) and the toolstrip's lane (ui StickyHeaderLane), each saying on the scroll viewport how far down it reaches. */
+.ib-sentb-pin { --ib-pinned-top: max(var(--pn-sticky-actions-bottom, 0px), var(--pn-sticky-header-lane-bottom, 0px)); }
 
 :is(.pn-review-boxes, .ib-sentc-chip) svg.ib-ic { width: 16px; height: 16px; flex: none; stroke: currentColor; fill: none; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
 .pn-review-boxes .ib-btn { display: inline-flex; align-items: center; gap: 7px; height: 32px; padding: 0 13px; border-radius: 7px; border: 1px solid var(--border); background: var(--card); color: var(--foreground); font-size: 13.5px; font-weight: 500; white-space: nowrap; cursor: pointer; }

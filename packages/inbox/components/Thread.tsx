@@ -147,6 +147,7 @@ import { unfoldOpenThreads } from '../sentComments';
 import { isInboxCommentSendable } from '@plannotator/core/inbox-comment-sends';
 import { isInboxCommentReply } from '@plannotator/core/inbox-comment-threads';
 import { SentListLine, SentListState, type SentListEntry } from '@plannotator/ui/components/inbox-thread/CommentListMeta';
+import { ThreadHeadLane, ThreadHeadScope } from '@plannotator/ui/components/inbox-thread/ThreadHeadBar';
 
 export { routeSendAnnotations, sendTargetsOf, type SendTarget };
 
@@ -939,7 +940,13 @@ export function MessageBody({
         aboveTitle={slots?.before}
       />
       )}
-      {slots?.after}
+      {/* The boxes after the message (Unanchored) pin their heads in a bar of their own, as the Viewer's do in its. */}
+      {slots?.after && (
+        <ThreadHeadScope>
+          <ThreadHeadLane />
+          {slots.after}
+        </ThreadHeadScope>
+      )}
       {replyParts && sentAnswers && sentAnswers.length > 0 && <SentAnswers groups={sentAnswers} onJump={onJumpQuestion} />}
       {actionsSent && <ReplyActions actions={sentActions!} sent onJump={onJumpQuestion} />}
       {replyParts && restShown && <div data-sent-rest="">{readOnlyViewer(restBlocks, restShown)}</div>}

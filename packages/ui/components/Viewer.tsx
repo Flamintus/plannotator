@@ -88,6 +88,7 @@ import type { MentionSource } from '../utils/mentions';
 import { DocBadges, type DocBadgesProps, type LinkedDocBadgeInfo } from './DocBadges';
 import { legacyBadgesMaxWidth } from './docBadgesWidth';
 import { PinpointOverlay } from './PinpointOverlay';
+import { ThreadHeadLane, ThreadHeadScope } from './inbox-thread/ThreadHeadBar';
 import { usePinpoint } from '../hooks/usePinpoint';
 import { rangeInsideExcluded, useAnnotationHighlighter, type AnnotationRestoreReport } from '../hooks/useAnnotationHighlighter';
 import { useVimSelection } from '../hooks/useVimSelection';
@@ -1787,11 +1788,14 @@ export const Viewer = forwardRef<ViewerHandle, ViewerProps>(({
     <CodePathValidationContext.Provider value={codePathValidation}>
     <LocalLinkContext.Provider value={resolveLocalLink ?? null}>
     <DiagramAnchorClaimsContext.Provider value={diagramClaims}>
+    <ThreadHeadScope>
     <div
       className={`relative z-50 w-full${fillHeight ? ' flex flex-col print:block' : ''}`}
       data-viewer-fill-height={fillHeight ? '' : undefined}
       style={maxWidth === null ? undefined : { maxWidth: maxWidth ?? 832 }}
     >
+      {/* The bar a comment box's head pins in (inbox-thread/ThreadHeadBar), before the article: its first child is the document's. */}
+      <ThreadHeadLane />
       {taterMode && <TaterSpriteSitting />}
       <article
         ref={containerRef}
@@ -2340,6 +2344,7 @@ export const Viewer = forwardRef<ViewerHandle, ViewerProps>(({
         document.body
       )}
     </div>
+    </ThreadHeadScope>
     </DiagramAnchorClaimsContext.Provider>
     </LocalLinkContext.Provider>
     </CodePathValidationContext.Provider>
