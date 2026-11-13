@@ -97,6 +97,7 @@ import {
   getScrollViewportTop,
   scrollViewportTo,
   useScrollViewport,
+  useScrollViewportPinnedBottom,
 } from '../hooks/useScrollViewport';
 import { decodeAnchorHash } from '../utils/anchors';
 import { VimModeOverlay } from './VimModeOverlay';
@@ -665,6 +666,8 @@ const StickyActionsLane: React.FC<{ className: string; children: React.ReactNode
       window.removeEventListener('resize', measure);
     };
   }, []);
+  // Pinned, the cluster's border box spans STICKY_ACTIONS_TOP_PX to here (a comment box's head pins under it).
+  useScrollViewportPinnedBottom('--pn-sticky-actions-bottom', box ? STICKY_ACTIONS_TOP_PX + box.height : null);
 
   return (
     <>

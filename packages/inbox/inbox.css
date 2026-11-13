@@ -1153,7 +1153,9 @@ button.ib-band:hover { background: var(--ib-band-hover-s, var(--ib-band)); }
 .ib-main > .ib-view.ib-full { border-radius: 0; box-shadow: none; }
 .ib-phead { height: 46px; flex: none; display: flex; align-items: center; gap: 2px; padding: 0 14px; border-bottom: 1px solid var(--ib-hair); }
 .ib-phead .ib-sp { flex: 1; }
-.ib-pbody { flex: 1; min-height: 0; overflow-y: auto; padding: 18px 30px 18px; container: ib-thread / inline-size; }
+/* `--ib-pbody-top`, its top padding, the one source of it: a sticky element pins inside that padding, so a comment
+   box's head pins that much higher (`--ib-pinned-top`), at the pane's visible top edge. */
+.ib-pbody { flex: 1; min-height: 0; overflow-y: auto; --ib-pbody-top: 18px; padding: var(--ib-pbody-top) 30px 18px; --ib-pinned-top: calc(-1 * var(--ib-pbody-top)); container: ib-thread / inline-size; }
 .ib-subject { font-size: var(--ib-fs-20, 20px); font-weight: 650; letter-spacing: -0.01em; margin: 0 0 14px; line-height: 1.3; }
 .ib-message + .ib-message { margin-top: 22px; padding-top: 18px; border-top: 1px solid var(--ib-hair); }
 /* The body lines up with the head row's name: the 24 px mark and its 10 px gap (inbox-polish, item 5). */
@@ -1826,7 +1828,7 @@ button.ib-acct-row:hover .ib-acct-car { opacity: 1; }
 .ib-att-t .ib-ch { font-size: var(--ib-fs-12, 12px); color: var(--warning); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .ib-pane.ib-withfile { flex: none; width: 440px; border-right: 1px solid var(--ib-pane-line); z-index: 2; }
 .ib-pane.ib-withfile .ib-annpop { width: 400px; }
-.ib-pane.ib-withfile .ib-pbody { padding: 16px 20px 0; }
+.ib-pane.ib-withfile .ib-pbody { --ib-pbody-top: 16px; padding: var(--ib-pbody-top) 20px 0; }
 .ib-pane.ib-withfile .ib-pfoot { padding: 12px 20px 14px; }
 /* The thread in full screen (the header's "Hide the sidebar and the list"): a reading measure, centred. */
 .pn-inbox .ib-pane[data-full] .ib-pbody,
@@ -3109,7 +3111,7 @@ button.ib-vtime:hover { background: color-mix(in oklch, var(--primary) 22%, tran
   .pn-inbox .ib-iconbtn { width: 44px; height: 44px; }
   .pn-inbox .ib-ptool { min-width: 44px; height: 44px; justify-content: center; }
   .ib-ptool-l { display: none; }
-  .ib-pbody { padding: 16px 16px 24px; }
+  .ib-pbody { --ib-pbody-top: 16px; padding: var(--ib-pbody-top) 16px 24px; }
   .ib-subject { font-size: var(--ib-fs-20, 20px); overflow-wrap: anywhere; }
   /* a phone breaks a long token anywhere, and the question card's eyebrow and tags wrap inside it (an iPhone SE's 320 px) */
   .ib-msg, .ib-body { min-width: 0; }
@@ -3170,7 +3172,7 @@ button.ib-vtime:hover { background: color-mix(in oklch, var(--primary) 22%, tran
   /* overflow-anchor: none, since the Draft line's arrival keeps the foot's view itself (Thread.tsx, draftAboveRef). */
   :root[data-ib-keyboard-pin] .ib-pane .ib-pfoot { flex: 0 1 auto; min-height: 0; overflow-y: auto; overflow-anchor: none; overscroll-behavior: contain; padding-bottom: 0; scroll-padding-bottom: 64px; }
   :root[data-ib-keyboard-pin] .ib-pane .ib-pfoot > .ib-acts { position: sticky; bottom: 0; z-index: 2; padding-bottom: 10px; background: var(--card); }
-  :root[data-ib-keyboard-pin="tight"] .ib-pane .ib-pbody { padding-top: 0; padding-bottom: 0; }
+  :root[data-ib-keyboard-pin="tight"] .ib-pane .ib-pbody { --ib-pbody-top: 0px; padding-bottom: 0; }
   :root[data-ib-keyboard-pin="tight"] .ib-pfoot :is(.ib-rtext, .ib-rmirror) { max-height: max(52px, calc(var(--ib-vvh, 100dvh) * 0.3)); }
   /* A field in the thread itself (an action item's note) takes the keyboard: the foot steps aside, so the field
      has the room above the keyboard. The draft stays as it was and comes back with the foot. */
@@ -7817,7 +7819,8 @@ dialog.ib-zx .ib-listcol.ib-zx-list { position: relative; inset: auto; visibilit
    `.ib-sentb-subs`): one rule gives every box, whatever its depth and its kind, the same room above and below. */
 .ib-sentb, .ib-sentb-subs { display: grid; gap: 8px; margin: 14px 0; }
 .ib-sentb { font-size: var(--ib-fs-14, 14px); line-height: 1.5; color: var(--foreground); }
-.ib-sentb-card { min-width: 0; border: 1px solid var(--border); border-radius: 10px; background: color-mix(in oklch, var(--muted) 28%, var(--card)); overflow: hidden; }
+/* `clip`, not `hidden`, rounds the corners off without making the box a scroller, which would hold its head's stickiness. */
+.ib-sentb-card { min-width: 0; border: 1px solid var(--border); border-radius: 10px; background: color-mix(in oklch, var(--muted) 28%, var(--card)); overflow: clip; }
 .ib-sentb-card[data-sent-draft] { border-style: dashed; }
 /* Where the person is (the bench, R25): every box's frame is grey at rest, at any depth, folded or not; only the innermost
    box under the pointer, holding the keyboard's focus or holding the comment selected on the page takes a colour, its
@@ -7826,7 +7829,16 @@ dialog.ib-zx .ib-listcol.ib-zx-list { position: relative; inset: auto; visibilit
 .ib-sentb-card { --ib-sentb-here: var(--muted-foreground); }
 .ib-sentb-card[data-sent-box-tone] { --ib-sentb-here: var(--ib-sent-tone); }
 .ib-sentb-card:is(:hover, :has(:focus-visible), [data-sent-selected]):not(:has(.ib-sentb-card:hover, .ib-sentb-card :focus-visible, .ib-sentb-card[data-sent-selected])) { border-color: var(--ib-sentb-here); }
-.ib-sentb-head { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; padding: 6px 8px 6px 10px; border-bottom: 1px solid var(--border); background: color-mix(in oklch, var(--muted) 60%, var(--card)); }
+/* 13px on the right: a sub-thread's box sits that far inside its thread's (its message's 12px padding and its own 1px
+   frame), so a sub-thread's head pinned over its thread's covers that head's words to their end. */
+.ib-sentb-head { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; padding: 6px 13px 6px 10px; border-bottom: 1px solid var(--border); background: color-mix(in oklch, var(--muted) 60%, var(--card)); }
+/* A long box keeps its head, and its buttons, in reach (the owner, 2026-11-13): an open box's head stays pinned under
+   what its scroller already pins at its top until its box's end goes by, as it is, on its own opaque ground, under
+   those (the screens' actions are at z 30) and over the text. It sticks inside its scroller's padding, so the Inbox's
+   file, whose top padding is its pinned tools' room, needs nothing more; the Inbox's message pane (`.ib-pbody`) and
+   the screens (packages/editor/reviewLoopBoxes.css) set `--ib-pinned-top`. Each head sticks within its own box, so the
+   head pinned is the innermost box's being read: a sub-thread's covers its thread's, at any depth. */
+.ib-sentb-head { position: sticky; top: var(--ib-pinned-top, 0px); z-index: 20; }
 /* A box that is all head (a deletion with no words) ends on the frame, not on a second line. */
 .ib-sentb-head:last-child { border-bottom: 0; }
 .ib-sentb-quote { flex: 1 1 14em; min-width: 0; margin: 0; padding: 1px 0 1px 8px; border: 0; border-left: 3px solid color-mix(in oklab, var(--primary) 55%, transparent); background: none; color: var(--muted-foreground); font: inherit; font-size: var(--ib-fs-13, 13px); text-align: left; }
