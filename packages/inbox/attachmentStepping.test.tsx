@@ -1,22 +1,31 @@
 /**
  * Stepping through a thread's attachments without leaving the viewer (design
  * record "inbox-attachment-stepping", v2, not in this repo): the order across
- * messages, the stops at the ends, when `]` `[` `→` `←` stand down, the
- * question row before a typed comment is lost, the header's name rule, the
- * live region, and the image comment box starting empty on every file. The
+ * messages, the stops at the ends, when `]` `[` `→` `←` stand down, a typed
+ * comment never stopping a step (its words wait for its file), the header's
+ * name rule, the live region, and the image comment box starting empty on
+ * every other file. The
  * real browser proof (the HTML bridge, Back, the list) is
  * tests/e2e/inbox-attachment-stepping.spec.ts.
  *
  * DOM-gated: the rendering tests run under DOM_TESTS=1 (happy-dom), from tests/dom-test-list.txt.
  */
+import { NativeDiagramProvider } from "@plannotator/ui/components/diagram/NativeDiagramProvider";
 import { afterEach, expect, test } from 'bun:test';
 import { act, useState } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import type { InboxAttachmentState, InboxMessageWire } from '@plannotator/core/inbox-types';
-import { attachmentSequence, stepAnnouncement, type AttachmentStep } from './stepping';
+import { stepsOf, attachmentSequence, stepAnnouncement, type AttachmentStep } from './stepping';
+import { clearFileDrafts } from './fileCommentDrafts';
+
+import { latestDiagramFor, threadArtifacts, type Artifact } from './artifacts';
+import { rememberMachine, resetMachineRoutes } from './inboxUrl';
+import { expectFocusOn } from '../../tests/helpers/focus';
 
 const hasDom = typeof document !== 'undefined';
 const { AttachmentPane } = (hasDom ? await import('./components/AttachmentPane') : {}) as typeof import('./components/AttachmentPane');
+// Through the Viewer it loads the highlighter, which needs a window: only under DOM_TESTS.
+const { InlineDiagrams } = (hasDom ? await import('./components/InlineDiagrams') : {}) as typeof import('./components/InlineDiagrams');
 
 let root: Root | null = null;
 let host: HTMLElement | null = null;
@@ -29,6 +38,8 @@ afterEach(() => {
   host = null;
   globalThis.fetch = realFetch;
   if (hasDom) window.getSelection()?.removeAllRanges();
+  // A file closed with words keeps them in this window's memory: each test starts clean.
+  clearFileDrafts();
 });
 
 const M1 = 'msg_01K7M1MMMMMMMMMMMMMMMMMMMM';
@@ -88,13 +99,15 @@ interface Harness {
 }
 
 /** The pane as the thread drives it: a step opens the next file in place. */
-function Pane({ start, full = false, harness, steps = STEPS, phone = false }: { start: InboxAttachmentState; full?: boolean; harness: Harness; steps?: AttachmentStep[]; phone?: boolean }) {
+function Pane({ start, full = false, harness, steps = STEPS, phone = false, editions = [] }: { editions?: Artifact[]; start: InboxAttachmentState; full?: boolean; harness: Harness; steps?: AttachmentStep[]; phone?: boolean }) {
   const [open, setOpen] = useState(start);
   const noop = () => {};
   const all = steps.map((s) => s.attachment);
+  const latest = latestDiagramFor(editions, open);
   return (
     <AttachmentPane
       attachment={open}
+      onOpenLatestDiagram={latest ? () => setOpen(latest) : undefined}
       attachments={all}
       records={[]}
       agent="Claude"
@@ -353,13 +366,13 @@ test.skipIf(!hasDom)('the peek opens a picture list, one row per message; it own
   await key(document.activeElement!, { key: 'Enter' });
   expect(openId()).toBe(zip.id);
   expect(host!.querySelector('[role="grid"]')).toBeNull();
-  expect(document.activeElement).toBe(host!.querySelector('[data-step-label]'));
+  expectFocusOn(host!.querySelector('[data-step-label]'), 'the position pill, after Enter');
   // ↓ on the pill opens it; Escape closes it and hands focus back to the pill.
   await key(host!.querySelector('[data-step-label]')!, { key: 'ArrowDown' });
   expect(host!.querySelector('[role="grid"]')).not.toBeNull();
   await key(document.activeElement!, { key: 'Escape' });
   expect(host!.querySelector('[role="grid"]')).toBeNull();
-  expect(document.activeElement).toBe(host!.querySelector('[data-step-label]'));
+  expectFocusOn(host!.querySelector('[data-step-label]'), 'the position pill, after Escape');
   // Tab closes it too.
   await act(async () => host!.querySelector<HTMLButtonElement>('[data-step-label]')!.click());
   await key(document.activeElement!, { key: 'Tab' });
@@ -385,7 +398,7 @@ test.skipIf(!hasDom)('on a phone (always full screen) the position in the commen
   await settle();
   expect(document.querySelector('[data-image-peek-sheet]')).toBeNull();
   // The backdrop covered everything: focus goes back to the position that opened it.
-  expect(document.activeElement).toBe(pos);
+  expectFocusOn(pos, 'the position that opened the peek');
 });
 
 test('images in a message come before its attached files, in text order; each says where it was', () => {
@@ -411,7 +424,7 @@ test('images in a message come before its attached files, in text order; each sa
   expect(stepAnnouncement(withReply, 0)).toMatch(/^1 of 1, mine\.png, PNG image, in your .*message$/);
 });
 
-test.skipIf(!hasDom)('a typed image comment asks first: keep writing, discard, or save it and go on', async () => {
+test.skipIf(!hasDom)('a typed image comment never stops a step or a close: its words wait for that image and are back when it opens again', async () => {
   const saved: object[] = [];
   globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
     const body = JSON.parse(String(init?.body ?? '{}'));
@@ -432,51 +445,42 @@ test.skipIf(!hasDom)('a typed image comment asks first: keep writing, discard, o
     });
   };
   await type('The Pay button sits under the fold.');
+  // Next goes on the first press: no question, nothing saved.
   await act(async () => host!.querySelector<HTMLButtonElement>('[data-step-next]')!.click());
-  const guard = () => host!.querySelector<HTMLElement>('[data-step-guard]');
-  expect(guard()).not.toBeNull();
-  expect(guard()!.textContent).toContain('Your comment on desktop.png is not saved yet.');
-  expect(guard()!.querySelector('[data-guard-discard]')!.textContent).toBe('Discard and go to refund-policy.pdf');
-  expect(document.activeElement).toBe(guard()!.querySelector('[data-guard-save]'));
-  expect(harness.steps).toEqual([]);
-  // The row owns the keys while it is open.
-  await key(pane(), { key: ']' });
-  expect(harness.steps).toEqual([]);
-  // Esc is Keep writing: the text is focused, the cursor at its end.
-  await key(guard()!.querySelector('[data-guard-save]')!, { key: 'Escape' });
-  expect(guard()).toBeNull();
-  expect(document.activeElement).toBe(box());
-  expect(box().selectionStart).toBe(box().value.length);
-
-  // Discard: the file changes and the next image's box starts empty.
-  await act(async () => host!.querySelector<HTMLButtonElement>('[data-step-next]')!.click());
-  await act(async () => guard()!.querySelector<HTMLButtonElement>('[data-guard-discard]')!.click());
+  expect(host!.querySelector('[data-step-guard]')).toBeNull();
   expect(openId()).toBe(spec.id);
   expect(saved).toEqual([]);
+  // The next image's box starts empty: the words are that image's.
   await key(pane(), { key: ']' });
   expect(openId()).toBe(shotB.id);
   expect(box().value).toBe('');
-
-  // Save it and go on: the comment is saved on the file it was typed on, then the step.
-  await type('Move it above the fold.');
-  await key(pane(), { key: ']' });
-  expect(guard()).not.toBeNull();
-  await act(async () => guard()!.querySelector<HTMLButtonElement>('[data-guard-save]')!.click());
-  await settle();
-  expect(openId()).toBe(zip.id);
-  expect(saved).toHaveLength(1);
-  expect((saved[0] as { attachment_id: string }).attachment_id).toBe(shotB.id);
-  expect((saved[0] as { annotation: { text: string } }).annotation.text).toBe('Move it above the fold.');
-
-  // Close asks too.
+  // Back on desktop.png: its words are in its box again.
   await key(pane(), { key: '[' });
-  expect(openId()).toBe(shotB.id);
+  await key(pane(), { key: '[' });
+  expect(openId()).toBe(shotA.id);
+  expect(box().value).toBe('The Pay button sits under the fold.');
+
+  // Discard is on the comment itself: words cleared, nothing waits.
+  await type('');
+  await key(pane(), { key: ']' });
+  await key(pane(), { key: '[' });
+  expect(openId()).toBe(shotA.id);
+  expect(box().value).toBe('');
+
+  // Saved from its own box, it is a comment, not a draft.
+  await type('Move it above the fold.');
+  await act(async () => host!.querySelector<HTMLButtonElement>('[data-image-comment-save]')!.click());
+  await settle();
+  expect(saved).toHaveLength(1);
+  expect((saved[0] as { annotation: { text: string } }).annotation.text).toBe('Move it above the fold.');
+  expect(box().value).toBe('');
+
+  // Close with words closes on the first press.
   await type('One more thought.');
-  await act(async () => host!.querySelector<HTMLButtonElement>('[aria-label="Close checkout-mobile.png"]')!.click());
-  expect(harness.closed).toBe(0);
-  expect(guard()!.querySelector('[data-guard-discard]')!.textContent).toBe('Discard and close the file');
-  await act(async () => guard()!.querySelector<HTMLButtonElement>('[data-guard-discard]')!.click());
+  await act(async () => host!.querySelector<HTMLButtonElement>('[aria-label="Close desktop.png"]')!.click());
+  expect(host!.querySelector('[data-step-guard]')).toBeNull();
   expect(harness.closed).toBe(1);
+  expect(saved).toHaveLength(1);
 });
 
 test.skipIf(!hasDom)('the header drops the file name when the thread has more than one file; one file keeps it and has no stepper', async () => {
@@ -527,3 +531,59 @@ test.skipIf(!hasDom)('the arrows stand down inside a block that scrolls sideways
   expect(harness.steps.map((s) => s.id)).toEqual([shotB.id]);
 });
 
+
+test.skipIf(!hasDom)('on a linked thread the inline drawing and old pane read the exact sent blob, and Open latest loads the newest sent blob', async () => {
+  const machine = 'ibx_01K7AAAAAAAAAAAAAAAAAAAAAA';
+  const first = file('att_old', 'a.diagram.json', 'plannotator-diagram', M1, { diagram_file_id: 'f'.repeat(64), diagram_id: 'checkout', changed_since_sent: true });
+  const next = file('att_new', 'b.diagram.json', 'plannotator-diagram', M2, { diagram_file_id: 'f'.repeat(64), diagram_id: 'checkout', sent_sha256: 'b'.repeat(64) });
+  const rows = threadArtifacts([message(M1, first.sent_at), message(M2, next.sent_at)], [first, next]);
+  const steps = stepsOf(rows);
+  rememberMachine([M1, M2, first.id, next.id], machine);
+  const reads: string[] = [];
+  const inlineOpens: string[] = [];
+  globalThis.fetch = (async (input) => {
+    const path = String(input);
+    if (path.includes('/view')) {
+      reads.push(path);
+      const attachment = path.includes(first.id) ? first : next;
+      const title = path.endsWith('version=sent') ? (attachment === first ? 'Original checkout' : 'Revised checkout') : 'Unsent working file';
+      const text = JSON.stringify({ id: 'checkout', title, columns: [{ id: 'api', title: 'API' }] });
+      return Response.json({ attachment, version: attachment.sent_sha256, text, html: null, serverSession: 'diagram-test' });
+    }
+    return Response.json({}, { status: 404 });
+  }) as typeof fetch;
+  host = document.createElement('div');
+  document.body.append(host);
+  root = createRoot(host);
+  try {
+    await act(async () => root!.render(<NativeDiagramProvider>
+      <InlineDiagrams files={[first, next]} artifacts={rows} onOpenLatest={(a) => { inlineOpens.push(a.id); }} records={[]} readOnly onSaved={() => {}} />
+      <Pane start={first} harness={{ steps: [], closed: 0, saved: [] }} steps={steps} editions={rows} />
+    </NativeDiagramProvider>));
+    await settle();
+    const sent = (id: string) => `/api/inbox/m/${machine}/attachments/${id}/view?version=sent`;
+    expect(reads).toEqual([sent(first.id), sent(next.id), sent(first.id)]);
+    const oldInline = host.querySelector(`[data-inline-diagram-attachment="${first.id}"]`)!;
+    // The native review block loads lazily inside Suspense.
+    for (let i = 0; i < 30 && !oldInline.querySelector('[data-native-latest]'); i++) await settle();
+    expect(oldInline.textContent).toContain('Open latest');
+    expect(host.querySelector(`[data-inline-diagram-attachment="${next.id}"]`)?.textContent).not.toContain('Open latest');
+    await act(async () => oldInline.querySelector<HTMLButtonElement>('[data-diagram-expand]')!.click());
+    const expanded = document.querySelector('[data-diagram-popout]')!;
+    const openLatest = (element: Element) => [...element.querySelectorAll('button')].find((button) => button.textContent === 'Open latest');
+    await act(async () => openLatest(expanded)!.click());
+    for (let i = 0; i < 30 && !expanded.querySelector('[aria-label="Revised checkout"] [data-native-focus]'); i++) await settle();
+    expect(inlineOpens).toEqual([]);
+    expect(expanded.textContent).toContain('Revised checkout');
+    expect(openLatest(expanded)).toBeUndefined();
+    const latest = openLatest(pane());
+    expect(latest).toBeDefined();
+    await act(async () => latest!.click());
+    await settle();
+    expect(reads.at(-1)).toBe(sent(next.id));
+    expect(pane().textContent).not.toContain('Open latest');
+    expect(pane().textContent).not.toContain('Showing the sent version');
+  } finally {
+    resetMachineRoutes();
+  }
+});

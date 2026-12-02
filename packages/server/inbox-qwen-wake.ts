@@ -273,6 +273,7 @@ export function createInboxQwenWake(options: {
   commandOf: (item: InboxMessage, session: string) => InboxReplyCommand;
   /** An item not to hand at all (a steps-only Tidy wake once steps are off: the server withdraws it). */
   skip?: (item: InboxMessage, session: string) => boolean;
+  hold?: (session: string) => boolean;
   now?: () => number;
   sendTimeoutMs?: number;
   receiptTimeoutMs?: number;
@@ -415,6 +416,7 @@ export function createInboxQwenWake(options: {
   }
   const dropClaim = (key: string) => {
     const claim = claims.get(key);
+    if (claim) store.handover.giveBack(claim.itemId, claim.session);
     if (claim?.msgId) byMsgId.delete(claim.msgId);
     claims.delete(key);
     rmSync(claimPath(key), { recursive: true, force: true });
@@ -687,11 +689,13 @@ export function createInboxQwenWake(options: {
     });
 
   const sendOne = async (item: InboxMessage, session: string, record: InboxQwenSessionRecord, controller: string): Promise<void> => {
-    const key = keyOf(item.id, session);
+    const id = store.deliveryIdOf(item, session);
+    const key = keyOf(id, session);
     const retry = retryAt.get(key);
     if (retry && retry.at > now()) return;
     const from = await bindReceipts();
     if (!from || stopped) return;
+    if (id === item.id && !store.handover.hand(item, session, "qwen")) return;
     try {
       mkdirSync(dir, { recursive: true });
       mkdirSync(claimPath(key));
@@ -700,7 +704,7 @@ export function createInboxQwenWake(options: {
       return;
     }
     const msgId = randomUUID();
-    const claim: Claim = { itemId: item.id, session, msgId, at: now(), state: "sent", pid: record.pid };
+    const claim: Claim = { itemId: id, session, msgId, at: now(), state: "sent", pid: record.pid };
     claims.set(key, claim);
     byMsgId.set(msgId, key);
     persist(claim);
@@ -765,8 +769,12 @@ export function createInboxQwenWake(options: {
     for (const [session, items] of pending) {
       for (const item of items) {
         if (!wakesItem(item, session) || options.skip?.(item, session)) continue;
-        const key = keyOf(item.id, session);
+        const key = keyOf(store.deliveryIdOf(item, session), session);
         pendingKeys.add(key);
+        if (options.hold?.(session)) {
+          retryAt.delete(key);
+          continue;
+        }
         if (claims.has(key) || refused.has(session)) continue;
         const record = ended.has(session) ? null : recordOf(session);
         if (!record) {

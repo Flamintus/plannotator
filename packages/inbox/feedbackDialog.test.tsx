@@ -15,9 +15,11 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { FEEDBACK_HEREDOC_END, FEEDBACK_UNAVAILABLE } from '@plannotator/core/product-feedback';
 import { FEEDBACK_PROMPT_TEXT_LINE, feedbackCopiedToast, feedbackPrompt } from './feedbackPrompt';
+import { FEEDBACK_FAQ, type FeedbackFaqAction } from './feedbackFaq';
+import { expectFocusOn } from '../../tests/helpers/focus';
 
 const hasDom = typeof document !== 'undefined';
-const { FeedbackDialog } = (hasDom ? await import('./components/FeedbackDialog') : {}) as typeof import('./components/FeedbackDialog');
+const { FeedbackDialog, forgetUnsentFeedback } = (hasDom ? await import('./components/FeedbackDialog') : {}) as typeof import('./components/FeedbackDialog');
 const { Sidebar } = (hasDom ? await import('./components/Sidebar') : {}) as typeof import('./components/Sidebar');
 const { SidebarProvider } = (hasDom ? await import('./shell/sidebar') : {}) as typeof import('./shell/sidebar');
 const { inboxApi } = (hasDom ? await import('./api') : {}) as typeof import('./api');
@@ -31,6 +33,7 @@ afterEach(() => {
   if (root) act(() => root?.unmount());
   root = null;
   if (hasDom) document.body.innerHTML = '';
+  forgetUnsentFeedback?.();
   while (restorers.length > 0) restorers.pop()!();
 });
 
@@ -51,7 +54,16 @@ function stubFetch(answer: (call: Call) => Response | Promise<Response>): Call[]
   return calls;
 }
 
-function render(overrides: { onCopyPrompt?: (draft: string) => void; onClose?: () => void } = {}) {
+function render(
+  overrides: {
+    onCopyPrompt?: (draft: string) => void;
+    onAction?: (kind: FeedbackFaqAction) => void;
+    simpleListOn?: boolean;
+    hiddenAnswers?: readonly string[];
+    onClose?: () => void;
+    tab?: 'message' | 'questions';
+  } = {},
+) {
   const host = document.createElement('div');
   host.className = 'pn-inbox';
   document.body.appendChild(host);
@@ -65,7 +77,11 @@ function render(overrides: { onCopyPrompt?: (draft: string) => void; onClose?: (
           await inboxApi.sendFeedback(input);
         }}
         onCopyPrompt={overrides.onCopyPrompt ?? (() => {})}
+        onAction={overrides.onAction ?? (() => {})}
+        simpleListOn={overrides.simpleListOn}
+        hiddenAnswers={overrides.hiddenAnswers}
         onClose={overrides.onClose ?? (() => {})}
+        tab={overrides.tab}
       />,
     ),
   );
@@ -80,6 +96,12 @@ function render(overrides: { onCopyPrompt?: (draft: string) => void; onClose?: (
     sent: () => q<HTMLElement>('[data-feedback-sent]'),
     copy: () => q<HTMLButtonElement>('[data-feedback-copy-prompt]')!,
     what: () => q<HTMLElement>('[data-feedback-what]')!,
+    tab: (id: 'message' | 'questions') => q<HTMLButtonElement>(`[data-feedback-tab="${id}"]`)!,
+    form: () => q<HTMLFormElement>('.ib-fbk-form')!,
+    questions: () => q<HTMLElement>('[data-feedback-questions]')!,
+    item: (id: string) => q<HTMLElement>(`[data-feedback-faq="${id}"]`)!,
+    related: () => q<HTMLElement>('[data-feedback-related]')!,
+    known: () => q<HTMLElement>('[data-feedback-known]'),
   };
 }
 
@@ -89,6 +111,16 @@ function type(el: HTMLTextAreaElement | HTMLInputElement, value: string) {
   act(() => {
     Object.getOwnPropertyDescriptor(proto, 'value')!.set!.call(el, value);
     el.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+}
+
+/** Past the search's pause after typing (FeedbackDialog's SEARCH_PAUSE_MS), and the search's answer. */
+async function searched() {
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 320));
+  });
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 0));
   });
 }
 
@@ -107,12 +139,11 @@ describe.skipIf(!hasDom)('the Feedback dialog', () => {
     const calls = stubFetch(() => Response.json({ ok: true }));
     const dialog = render();
     // The box takes focus on open: the person types at once.
-    expect(document.activeElement).toBe(dialog.box());
-    // The line says what is sent, naming this version (the data it must keep truthful).
+    expectFocusOn(dialog.box(), 'the message box');
+    // The line says what is sent, naming this version (the data it must keep truthful), the OS and the agents.
     expect(dialog.what().textContent).toContain('0.28.33');
-    // It names every field the Inbox adds, the surface (that it came from the Inbox) included.
     expect(dialog.what().textContent).toMatch(/\bOS\b/);
-    expect(dialog.what().textContent).toMatch(/\bInbox\b/);
+    expect(dialog.what().textContent).toMatch(/\bagents\b/);
     expect(calls).toHaveLength(0);
 
     type(dialog.box(), '  Reload loses my place in the list  ');
@@ -188,7 +219,7 @@ describe.skipIf(!hasDom)('the Feedback dialog', () => {
     opener.remove();
     act(() => root?.unmount());
     root = null;
-    expect(document.activeElement).toBe(heading);
+    expectFocusOn(heading, 'the page heading');
     expect(heading.getAttribute('tabindex')).toBe('-1');
   });
 
@@ -197,7 +228,7 @@ describe.skipIf(!hasDom)('the Feedback dialog', () => {
     const dialog = render();
     await press(dialog.send());
     expect(dialog.error()).not.toBeNull();
-    expect(document.activeElement).toBe(dialog.box());
+    expectFocusOn(dialog.box(), 'the message box');
     type(dialog.box(), '   ');
     await press(dialog.send());
     expect(calls).toHaveLength(0);
@@ -216,12 +247,13 @@ describe.skipIf(!hasDom)('the Feedback dialog', () => {
   test('email and category are optional, and say so: with neither, Send sends just the message', async () => {
     const calls = stubFetch(() => Response.json({ ok: true }));
     const dialog = render();
-    // Optional where a person sees it (the placeholder, and the line above the row) and where a screen reader hears it.
-    expect(dialog.contact().getAttribute('placeholder')).toBe('Email (optional)');
+    // Optional where a person sees it (the placeholder) and where a screen reader hears it (the field's and the group's names).
+    expect(dialog.contact().getAttribute('placeholder')).toContain('(optional)');
     expect(dialog.contact().getAttribute('aria-label')).toBe('Email (optional)');
     expect(dialog.contact().required).toBe(false);
     expect(dialog.host.querySelector('[role="group"]')?.getAttribute('aria-label')).toBe('Category (optional)');
-    expect(dialog.host.querySelector('[data-feedback-optional]')?.textContent).toContain('optional');
+    // No line above the row says it again (approval "inbox-feedback-faq").
+    expect(dialog.host.textContent).not.toContain('Category and email are optional');
     type(dialog.box(), 'Just the words');
     await press(dialog.send());
     expect(calls).toHaveLength(1);
@@ -256,6 +288,156 @@ describe.skipIf(!hasDom)('the Feedback dialog', () => {
     });
     expect(enter.defaultPrevented).toBe(true);
     expect(calls).toHaveLength(0);
+  });
+
+  test('the switch opens on Message: a tab list under the "Feedback" title, the form shown and Common questions hidden', () => {
+    const dialog = render();
+    const dlg = dialog.host.querySelector('dialog')!;
+    expect(document.getElementById(dlg.getAttribute('aria-labelledby')!)?.textContent).toBe('Feedback');
+    const tabs = [...dialog.host.querySelectorAll<HTMLElement>('[role="tablist"] [role="tab"]')];
+    expect(tabs.map((tab) => tab.textContent)).toEqual(['Message', 'Common questions']);
+    expect(dialog.tab('message').getAttribute('aria-selected')).toBe('true');
+    expect(dialog.tab('questions').getAttribute('aria-selected')).toBe('false');
+    // One tab stop for the list; each tab names the panel it shows.
+    expect(dialog.tab('message').tabIndex).toBe(0);
+    expect(dialog.tab('questions').tabIndex).toBe(-1);
+    expect(dialog.form().getAttribute('role')).toBe('tabpanel');
+    expect(dialog.form().id).toBe(dialog.tab('message').getAttribute('aria-controls')!);
+    expect(dialog.questions().id).toBe(dialog.tab('questions').getAttribute('aria-controls')!);
+    expect(dialog.form().hidden).toBe(false);
+    expect(dialog.questions().hidden).toBe(true);
+  });
+
+  test('the privacy line has no icon and says it is anonymous unless an email is added', () => {
+    const dialog = render();
+    expect(dialog.what().querySelector('svg')).toBeNull();
+    expect(dialog.what().textContent).toContain('Nothing from your threads or files');
+    expect(dialog.what().textContent).toContain('anonymous unless you add your email');
+    expect(dialog.what().textContent).not.toContain('(');
+  });
+
+  test('Common questions shows the accordion, one answer open at a time; "Tell us about it" goes back to Message with the words kept', async () => {
+    const dialog = render();
+    type(dialog.box(), 'list moves too much');
+    await press(dialog.tab('questions'));
+    expect(dialog.tab('questions').getAttribute('aria-selected')).toBe('true');
+    expect(dialog.form().hidden).toBe(true);
+    expect(dialog.questions().hidden).toBe(false);
+
+    const questions = [...dialog.questions().querySelectorAll<HTMLButtonElement>('[aria-expanded]')];
+    expect(questions).toHaveLength(FEEDBACK_FAQ.length);
+    expect(questions.every((q) => q.getAttribute('aria-expanded') === 'false')).toBe(true);
+    const answerOf = (q: HTMLButtonElement) => document.getElementById(q.getAttribute('aria-controls')!)!;
+    expect(answerOf(questions[0]!).hidden).toBe(true);
+
+    await press(questions[0]!);
+    expect(questions[0]!.getAttribute('aria-expanded')).toBe('true');
+    expect(answerOf(questions[0]!).hidden).toBe(false);
+    // Its link is real release notes, opened in a new tab.
+    const link = answerOf(questions[0]!).querySelector<HTMLAnchorElement>('a')!;
+    expect(link.href).toStartWith('https://github.com/backnotprop/plannotator/releases/tag/v');
+    expect(link.target).toBe('_blank');
+
+    await press(questions[2]!);
+    expect(questions[0]!.getAttribute('aria-expanded')).toBe('false');
+    expect(answerOf(questions[0]!).hidden).toBe(true);
+    expect(questions[2]!.getAttribute('aria-expanded')).toBe('true');
+
+    await press(dialog.host.querySelector<HTMLButtonElement>('[data-feedback-back]')!);
+    expect(dialog.tab('message').getAttribute('aria-selected')).toBe('true');
+    expect(dialog.form().hidden).toBe(false);
+    expect(dialog.questions().hidden).toBe(true);
+    expect(dialog.box().value).toBe('list moves too much');
+    expectFocusOn(dialog.box(), 'the message box');
+  });
+
+  test('an answer\'s action hands its setting to the window, and Simple list says when it is already on', async () => {
+    const actions: FeedbackFaqAction[] = [];
+    const dialog = render({ onAction: (kind) => actions.push(kind) });
+    await press(dialog.tab('questions'));
+    for (const id of ['list-moves', 'rows', 'phone']) {
+      await press(dialog.item(id).querySelector<HTMLButtonElement>('[aria-expanded]')!);
+      await press(dialog.item(id).querySelector<HTMLButtonElement>('[data-feedback-faq-action]')!);
+    }
+    expect(actions).toEqual(['simple-list', 'settings-rows', 'settings-devices']);
+
+    act(() => root?.unmount());
+    root = null;
+    const on = render({ onAction: (kind) => actions.push(kind), simpleListOn: true });
+    await press(on.tab('questions'));
+    await press(on.item('list-moves').querySelector<HTMLButtonElement>('[aria-expanded]')!);
+    const action = on.item('list-moves').querySelector<HTMLButtonElement>('[data-feedback-faq-action]')!;
+    expect(action.disabled).toBe(true);
+    expect(action.textContent).toBe('Simple list is on');
+  });
+
+  test('a known answer is the first line of "These might help": Fixed in its release, its words linked, its action handed to the window', async () => {
+    const calls = stubFetch(() => Response.json({ ok: true }));
+    const actions: FeedbackFaqAction[] = [];
+    const dialog = render({ onAction: (kind) => actions.push(kind) });
+    type(dialog.box(), 'list moves too much');
+    await searched();
+    const line = dialog.known()!;
+    expect(line.dataset.feedbackKnown).toBe('list-moves');
+    expect(dialog.related().querySelector<HTMLElement>('li')).toBe(line);
+    expect(dialog.related().textContent).toContain('These might help');
+    expect(line.textContent).toBe('Fixed in 0.28.52: the list holds still now · Use Simple list');
+    expect(line.querySelector('.ib-fbk-lead')!.textContent).toBe('Fixed');
+    expect(line.querySelector('a')!.getAttribute('href')).toBe('https://github.com/backnotprop/plannotator/releases/tag/v0.28.52');
+    await press(line.querySelector<HTMLButtonElement>('[data-feedback-known-action]')!);
+    expect(actions).toEqual(['simple-list']);
+
+    // A feature and an experimental switch: no "Fixed", an Experimental lead, and the action that opens their Settings.
+    type(dialog.box(), 'can agents start themselves');
+    await searched();
+    expect(dialog.known()!.textContent).toBe('New message can start Claude Code or Pi for you · Open Settings → Agents');
+    type(dialog.box(), 'the agents are way too verbose');
+    await searched();
+    expect(dialog.known()!.textContent).toBe('Experimental: Bro mode has agents write to you in plain words · Open Settings → Capabilities');
+    await press(dialog.known()!.querySelector<HTMLButtonElement>('[data-feedback-known-action]')!);
+    expect(actions).toEqual(['simple-list', 'settings-experimental']);
+
+    // Unrelated words: no known line.
+    type(dialog.box(), 'the agent moves files around in my repo');
+    await searched();
+    expect(dialog.known()).toBeNull();
+    // Nothing typed went anywhere: the matching runs in the window.
+    expect(calls).toHaveLength(0);
+  });
+
+  test('a known answer says when Simple list is already on, and an answer this Inbox hides never shows', async () => {
+    const on = render({ simpleListOn: true, hiddenAnswers: ['start-agents'] });
+    type(on.box(), 'the list keeps jumping');
+    await searched();
+    expect(on.known()!.textContent).toBe('Fixed in 0.28.52: the list holds still now · Simple list is on');
+    expect(on.known()!.querySelector('button')).toBeNull();
+    type(on.box(), 'can agents start themselves');
+    await searched();
+    expect(on.known()).toBeNull();
+  });
+
+  test('the arrow keys move between the tabs, and Tab wraps past the panel that is not shown', async () => {
+    const dialog = render();
+    const list = dialog.host.querySelector<HTMLElement>('[role="tablist"]')!;
+    dialog.tab('message').focus();
+    act(() => {
+      list.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true, cancelable: true }));
+    });
+    expect(dialog.tab('questions').getAttribute('aria-selected')).toBe('true');
+    expectFocusOn(dialog.tab('questions'), 'the Common questions tab');
+    act(() => {
+      list.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true, cancelable: true }));
+    });
+    expect(dialog.tab('message').getAttribute('aria-selected')).toBe('true');
+
+    // On Message, Send is the last stop: Tab from it wraps to the first (the ×), not into the hidden questions.
+    dialog.send().focus();
+    const tab = new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true });
+    act(() => {
+      dialog.send().dispatchEvent(tab);
+    });
+    expect(tab.defaultPrevented).toBe(true);
+    expect(document.activeElement?.getAttribute('aria-label')).toBe('Close');
   });
 
   test('Prompt your agent to send feedback hands over what is typed so far, and sends nothing', async () => {
@@ -312,7 +494,7 @@ describe('the copy prompt', () => {
 });
 
 describe.skipIf(!hasDom)('the sidebar row', () => {
-  function sidebar(onFeedback?: () => void) {
+  function sidebar(onFeedback?: (tab: 'message' | 'questions') => void) {
     const host = document.createElement('div');
     host.className = 'pn-inbox';
     document.body.appendChild(host);
@@ -344,19 +526,63 @@ describe.skipIf(!hasDom)('the sidebar row', () => {
     return host;
   }
 
-  test('Feedback sits in the foot right above the Settings row and opens the dialog', async () => {
-    let opened = 0;
-    const host = sidebar(() => (opened += 1));
-    const row = host.querySelector<HTMLButtonElement>('[data-feedback-nav]')!;
-    expect(row.closest('.ib-side-foot')).not.toBeNull();
-    expect(row.nextElementSibling?.classList.contains('ib-setrow')).toBe(true);
-    expect(row.getAttribute('aria-haspopup')).toBe('dialog');
-    await act(async () => row.click());
-    expect(opened).toBe(1);
+  // Feedback left the foot as a row of its own (2026-11-30): it is in the Help menu on the Settings row, with Common questions.
+  const pickInHelp = async (host: HTMLElement, item: 'feedback' | 'questions') => {
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-help-button]')!.click());
+    await act(async () => document.querySelector<HTMLElement>(`[data-help-menu] [data-help-item="${item}"]`)!.click());
+  };
+  test('Feedback is no row of the foot: the Help menu on the Settings row opens the dialog on Message, Common questions on its tab', async () => {
+    const opened: string[] = [];
+    const host = sidebar((tab) => opened.push(tab));
+    expect(host.querySelector('[data-feedback-nav]')).toBeNull();
+    expect(host.querySelector('.ib-setrow [data-help-button]')).not.toBeNull();
+    await pickInHelp(host, 'feedback');
+    await pickInHelp(host, 'questions');
+    expect(opened).toEqual(['message', 'questions']);
   });
 
-  test('no handler, no row', () => {
+  test('no handler, no Help menu', () => {
     const host = sidebar(undefined);
-    expect(host.querySelector('[data-feedback-nav]')).toBeNull();
+    expect(host.querySelector('[data-help-button]')).toBeNull();
+  });
+});
+
+describe.skipIf(!hasDom)('the dialog opened on Common questions (the Help menu\'s row)', () => {
+  test('the Common questions tab is chosen and its panel shows; Message is a press away', async () => {
+    const d = render({ tab: 'questions' });
+    await act(async () => {});
+    expect(d.tab('questions').getAttribute('aria-selected')).toBe('true');
+    expect(d.questions().hidden).toBe(false);
+    expect(d.form().hidden).toBe(true);
+    // Focus on that tab is proved in a real browser (tests/e2e/inbox-sidebar-help.spec.ts).
+    await act(async () => d.tab('message').click());
+    expect(d.form().hidden).toBe(false);
+  });
+});
+
+describe.skipIf(!hasDom)('the Feedback dialog backdrop (the shared Modal)', () => {
+  const pointer = (el: Element, kind: 'pointerdown' | 'pointerup') => act(() => void el.dispatchEvent(new PointerEvent(kind, { bubbles: true })));
+  const click = (el: Element) => act(() => void el.dispatchEvent(new MouseEvent('click', { bubbles: true })));
+
+  test('a press inside the box released on the backdrop keeps the dialog open and the words in it', () => {
+    let closed = 0;
+    const dialog = render({ onClose: () => closed++ });
+    type(dialog.box(), 'Selecting these words to the edge');
+    const backdrop = dialog.host.querySelector('dialog')!;
+    pointer(dialog.box(), 'pointerdown');
+    pointer(backdrop, 'pointerup');
+    click(backdrop);
+    expect(closed).toBe(0);
+    expect(dialog.box().value).toBe('Selecting these words to the edge');
+  });
+
+  test('a press and release on the backdrop closes it, as before', () => {
+    let closed = 0;
+    const dialog = render({ onClose: () => closed++ });
+    const backdrop = dialog.host.querySelector('dialog')!;
+    pointer(backdrop, 'pointerdown');
+    pointer(backdrop, 'pointerup');
+    click(backdrop);
+    expect(closed).toBe(1);
   });
 });

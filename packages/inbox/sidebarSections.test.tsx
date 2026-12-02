@@ -19,6 +19,7 @@ import { join } from 'node:path';
 import { createRoot, type Root } from 'react-dom/client';
 import type { InboxListRow } from '@plannotator/core/inbox-types';
 import type { SidebarProps } from './components/Sidebar';
+import { expectFocusOn } from '../../tests/helpers/focus';
 
 const hasDom = typeof document !== 'undefined';
 const { Sidebar } = (hasDom ? await import('./components/Sidebar') : {}) as typeof import('./components/Sidebar');
@@ -171,7 +172,7 @@ test.skipIf(!hasDom)('a closed Pinned counts the pins waiting on the person; ope
   // Stopped, Holds and the question count: 3. The news dot and the quiet thread are not on the person.
   // "N waiting on you" is pinned on purpose: it is the header's accessible name for a screen reader.
   expect(header('pinned').querySelector('.ib-n')!.textContent).toBe('3 waiting on you');
-  expect(header('pinned').textContent).toContain('Pinned');
+  expect(header('pinned').textContent).toContain('Starred');
   expect(header('projects').querySelector('.ib-n')).toBeNull();
   draw({ pins: [PINS[3]!, PINS[4]!] });
   expect(header('pinned').querySelector('.ib-n')).toBeNull();
@@ -213,7 +214,7 @@ test.skipIf(!hasDom)('Unpin in a closed section: focus goes to the next row on s
   storage.setItem(SIDEBAR_CLOSED_COOKIE, 'pinned,projects');
   remount({ openThreadId: 't_hold', onPinAction, pins: PINS.slice(1) });
   await unpinFromMenu('t_hold', PINS.slice(2), { onPinAction });
-  expect(document.activeElement).toBe(header('pinned'));
+  expectFocusOn(header('pinned'), 'the Pinned header');
 
   // The last pin: Pinned goes with it, so Inbox.
   remount({ openThreadId: 't_quiet', onPinAction, pins: [PINS[4]!] });
@@ -228,12 +229,12 @@ test.skipIf(!hasDom)('the focused current row going away under a closed header (
   act(() => document.querySelector<HTMLElement>('[data-pinned-row="t_hold"]')!.focus());
   draw({ openThreadId: null, projectId: 'prj_b' });
   expect(pinIds()).toEqual([]);
-  expect(document.activeElement).toBe(header('pinned'));
+  expectFocusOn(header('pinned'), 'the Pinned header');
   // The project the list showed, left by Back: the Projects header.
   act(() => document.querySelector<HTMLElement>('.ib-proj')!.focus());
   draw({ openThreadId: null, projectId: null });
   expect(projectNames()).toEqual([]);
-  expect(document.activeElement).toBe(header('projects'));
+  expectFocusOn(header('projects'), 'the Projects header');
 });
 
 test.skipIf(!hasDom)("the onboarding tour's sidebar ignores the cookie: Projects is open with the tour's project", () => {
