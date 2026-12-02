@@ -263,17 +263,18 @@ export function commentSendReplyTarget(store: InboxStore, id: string | undefined
   return send.with_message ?? send.thread_id;
 }
 
-/**
- * Whether a comment send waiting alone goes to `session` through a
- * server-side wake of `host` (Codex, Qwen, T3): to its recipient when that
- * session's newest message in the thread woke, as a reply to it would; to a
- * session it tags when the tag wakes there.
- */
 /** What a delivery of a wake item to `session` goes by: a reply's delivery id (`deliveryIdOf`), or a comment send's own id. */
 export function wakeItemId(store: InboxStore, item: InboxWakeItem, session: string): string {
   return item.message ? store.deliveryIdOf(item.message, session) : item.id;
 }
 
+/**
+ * Whether a comment send waiting alone goes to `session` through a
+ * server-side wake of `host` (Codex, Qwen; the T3, Antigravity, cloud and
+ * Orca wakes hand no send yet): to its recipient when that session's newest
+ * message in the thread woke, as a reply to it would; to a session it tags
+ * when the tag wakes there.
+ */
 export function commentSendWakes(store: InboxStore, item: InboxWakeItem, session: string, host: string): boolean {
   const send = item.sends[0];
   if (!send) return false;
