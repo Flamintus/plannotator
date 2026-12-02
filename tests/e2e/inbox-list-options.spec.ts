@@ -33,7 +33,7 @@
  * PNGs land in PLANNOTATOR_E2E_PROOF_DIR/list-options, or .local/proof/list-options/.
  */
 
-import { expect, test, type Browser, type BrowserContext, type Page } from '@playwright/test';
+import { expect, test, type Browser, type BrowserContext, type Page } from './inbox-test';
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, rmSync } from 'node:fs';
 import { join, resolve } from 'node:path';
@@ -62,7 +62,7 @@ test.beforeAll(async () => {
   mkdirSync(proofDir, { recursive: true });
   const root = inboxScratch('plannotator-inbox-list-options-e2e-');
   const dataDir = join(root, 'data');
-  const env = { PATH: process.env.PATH ?? '', HOME: root, PLANNOTATOR_DATA_DIR: dataDir, PLANNOTATOR_BROWSER: NO_BROWSER, PLANNOTATOR_INBOX_CONNECT: '0', PLANNOTATOR_UPDATE_CHECK: '0' };
+  const env = { PATH: process.env.PATH ?? '', HOME: root, PLANNOTATOR_RELAY_URL: 'http://127.0.0.1:9', PLANNOTATOR_DATA_DIR: dataDir, PLANNOTATOR_BROWSER: NO_BROWSER, PLANNOTATOR_INBOX_CONNECT: '0', PLANNOTATOR_UPDATE_CHECK: '0' };
   const started = spawnSync(binary, ['inbox', '--background'], { env, encoding: 'utf8', timeout: 60_000 });
   expect(started.status, started.stderr).toBe(0);
   url = started.stdout.trim();
@@ -299,7 +299,23 @@ test('by keyboard: Enter opens ⋮, the arrows reach an option, Space and Enter 
     await page.keyboard.press('Enter');
     await expect(page.locator('[data-tidy-menu-popup]')).toBeVisible();
     const highlighted = () => page.locator('[data-tidy-menu-popup] [data-highlighted]').getAttribute('data-list-look');
-    for (let i = 0; i < 8 && (await highlighted()) !== 'compact'; i++) await page.keyboard.press('ArrowDown');
+    // The arrows walk every item, however many come before the one sought (no count of presses to keep in step).
+    const items = await page.locator('[data-tidy-menu-popup] [role^="menuitem"]').count();
+    const arrowTo = async (target: string) => {
+      const reached = page.locator(`[data-tidy-menu-popup] [data-highlighted]${target}`);
+      for (let i = 0; i <= items && (await reached.count()) === 0; i++) await page.keyboard.press('ArrowDown');
+      await expect(reached).toHaveCount(1);
+    };
+    // "Show agent status", its own item after the view: reached by the arrows, Space turns it on, Enter off again.
+    const agentStatus = page.locator('[data-tidy-menu-popup] [data-agent-status-option]');
+    await arrowTo('[data-agent-status-option]');
+    await expect(agentStatus).toHaveAttribute('aria-checked', 'false');
+    await page.keyboard.press(' ');
+    await expect(agentStatus).toHaveAttribute('aria-checked', 'true');
+    await page.keyboard.press('Enter');
+    await expect(agentStatus).toHaveAttribute('aria-checked', 'false');
+    await expect(page.locator('[data-tidy-menu-popup]')).toBeVisible();
+    await arrowTo('[data-list-look="compact"]');
     expect(await highlighted()).toBe('compact');
     await page.keyboard.press(' ');
     await expect(option(page, 'compact')).toHaveAttribute('aria-checked', 'true');
@@ -324,6 +340,8 @@ test('by keyboard: Enter opens ⋮, the arrows reach an option, Space and Enter 
     await expect(trigger).toBeFocused();
   } finally {
     await context.close();
+    // The agent status switch is this Inbox's setting: off again for the next test, whatever this one reached.
+    await post('/api/inbox/settings', { agent_status: { on: false } });
   }
 });
 
@@ -578,7 +596,7 @@ test('the ⋮ menu: plain checkboxes on one edge with "Customize rows…", which
       await page.locator('[data-customize-rows]').click();
       await expect(page).toHaveURL(/#settings\/rows$/);
       await expect(page.getByRole('heading', { name: 'Rows', level: 1 })).toBeVisible();
-      await expect(page.locator('[data-rows-control="density"] input[value="compact"]')).toBeChecked();
+      await expect(page.locator('[data-rows-control="spacing"] input[value="compact"]')).toBeChecked();
     } finally {
       await context.close();
     }
@@ -597,17 +615,19 @@ test('Settings → Rows: a choice shows in another window at once, is saved for 
     await expect(list.locator(`.ib-row[data-thread-id="${threads.ledger}"]`)).toBeVisible();
     expect(await lookClasses(list)).toEqual([]);
 
-    await settings.locator('[data-rows-control="density"] label', { hasText: 'Roomy' }).click();
+    await settings.locator('[data-rows-control="spacing"] label', { hasText: 'Roomy' }).click();
     await settings.locator('.ib-rws-presets button', { hasText: 'Detailed' }).click();
     // Another browser (another cookie jar), no reload: the Detailed look.
-    await expect.poll(() => lookClasses(list)).toEqual(['ib-lk-pill', 'ib-lk-roomy', 'ib-lk-pv2']);
+    // Detailed has no subject pill since approval "inbox-rows-dialog" (round 7b).
+    await expect.poll(() => lookClasses(list)).toEqual(['ib-lk-roomy', 'ib-lk-pv2']);
     const saved = (await (await fetch(new URL('/api/inbox/settings', url))).json()) as { rows: string[] };
-    expect(saved.rows).toEqual(['highlight', 'roomy', 'previewTwo']);
+    // Detailed also turns letter marks on, with the repo's logo (approval "inbox-rows-dialog").
+    expect(saved.rows).toEqual(['roomy', 'previewTwo', 'marksThreads', 'marksProjects', 'repoLogo']);
     // A wide row with Roomy is 60 px tall.
     expect(Math.round((await list.locator(`.ib-row[data-thread-id="${threads.ledger}"]`).boundingBox())!.height)).toBe(60);
     await list.reload();
     await expect(list.locator(`.ib-row[data-thread-id="${threads.ledger}"]`)).toBeVisible();
-    expect(await lookClasses(list)).toEqual(['ib-lk-pill', 'ib-lk-roomy', 'ib-lk-pv2']);
+    expect(await lookClasses(list)).toEqual(['ib-lk-roomy', 'ib-lk-pv2']);
     await settings.screenshot({ path: join(proofDir, 'rows-settings-detailed.png') });
   } finally {
     await a.close();

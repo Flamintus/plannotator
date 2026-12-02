@@ -16,7 +16,6 @@ import {
   inboxLiveCommentThreads,
   inboxOpenCommentsToName,
   isInboxCommentSendable,
-  inboxWordsMessage,
   isInboxCommentSendRecord,
   type InboxCommentSend,
   type InboxCommentSendMessage,
@@ -464,15 +463,9 @@ describe('where a press goes', () => {
     handoff: { undone_at: undone ? at(9) : null },
   });
 
-  test("the words answer the newest agent message, or after a hand-off the new owner's (the hand-off itself until it writes); never the former owner", () => {
-    const opening: InboxCommentSendMessage = { id: 'm1', author: by('ses_a') };
-    const later: InboxCommentSendMessage = { id: 'm2', author: by('ses_a') };
-    expect(inboxWordsMessage([opening, later])?.id).toBe('m2');
-    expect(inboxWordsMessage([opening, handoff('h1', 'ses_b'), { id: 'm3', author: by('ses_a') }])?.id).toBe('h1');
-    expect(inboxWordsMessage([opening, handoff('h1', 'ses_b'), { id: 'm4', author: by('ses_b', 'pi') }, { id: 'm5', author: by('ses_a') }])?.id).toBe('m4');
-    expect(inboxWordsMessage([opening, handoff('h1', 'ses_b', true), { id: 'm6', author: by('ses_a') }])?.id).toBe('m6');
+  // Which message the words answer is upstream's rule (core inbox-words-target.ts `inboxWordsMessage`, tested there).
+  test("a message's address: the person's, the session it is addressed to; an agent's with no session, none", () => {
     const started: InboxCommentSendMessage = { id: 'p1', author: { kind: 'person' }, to: { host: 'pi', session: 'ses_c' } };
-    expect(inboxWordsMessage([started])?.id).toBe('p1');
     expect([inboxCommentSendAddress(started), inboxCommentSendAddress({ id: 'm7', author: { kind: 'agent', session: null } })]).toEqual([{ host: 'pi', session: 'ses_c' }, null]);
   });
 

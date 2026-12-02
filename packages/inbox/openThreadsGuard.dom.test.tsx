@@ -230,7 +230,8 @@ test.skipIf(!hasDom)("on: while a sent comment is open, Archive says so and lead
   expect(item.hasAttribute('data-thread-archive-held')).toBe(false);
   expect(item.textContent).toContain('Archive thread');
   await act(async () => item.click());
-  await until(() => archivedFoot(el), 'the archived foot');
+  // Archived, the thread closes (upstream's archiveLeave.ts).
+  await until(() => !window.location.hash.includes('thread='), 'the thread closed');
   expect(await storedArchived(sent)).toBe(true);
 }, 30_000);
 
@@ -318,6 +319,7 @@ test.skipIf(!hasDom)('off: Archive archives the thread, open comments or not', a
   expect(item.hasAttribute('data-thread-archive-held')).toBe(false);
   expect(item.textContent).toContain('Archive thread');
   await act(async () => item.click());
-  await until(() => archivedFoot(el), 'the archived foot');
+  // Archived, the thread closes (upstream's archiveLeave.ts).
+  await until(() => !window.location.hash.includes('thread='), 'the thread closed');
   expect(await storedArchived(sent)).toBe(true);
 }, 30_000);
