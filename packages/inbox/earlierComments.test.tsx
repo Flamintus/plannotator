@@ -86,7 +86,7 @@ function Pane({ harness = {}, records: start = [], earlier = [EARLIER], sent, fu
       attachments={only ? [only] : [notes, other]}
       records={records}
       earlierRecords={earlier}
-      sent={sent ? { records: sent, rounds: new Map(), agentReplies: [], replyRounds: new Map(), resolved: new Set(), onUnanchoredReport: noop } : undefined}
+      sent={sent ? { records: sent, rounds: new Map(), agentReplies: [], replyRounds: new Map(), resolved: new Set(), openBelow: new Set(), onUnanchoredReport: noop } : undefined}
       agent="Claude Code"
       projectName="shop"
       projectRoot="/work/shop"
