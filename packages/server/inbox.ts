@@ -5489,14 +5489,15 @@ export async function startInboxServer(options: InboxServerOptions = {}): Promis
   const codexWake = createInboxCodexWake({
     store: farHosts.store,
     environment: agentEnvironment,
-    commandOf: (item, session) => (item.message && item.sends.length === 0 ? wakeCommandOf(item.message, session) : wakeCommand(item, false, session)),
+    commandOf: wakeCommandOf,
+    commentCommandOf: (item, session) => wakeCommand(item, false, session),
     // A Codex thread the Inbox launched: its host puts the item in as a turn over the app-server it runs (the launch
     // engine is made below; the wake's first look runs after this function's synchronous part, when it exists).
     // Until it exists, a launched thread's item waits (never `codex queue`), and any other goes the queue's way.
     deliver: (session, text) => (launchReady ? launch.deliver(INBOX_CODEX_HOST, session, text) : Promise.resolve(launchedCodex(session) ? ("hold" as const) : ("queue" as const))),
     launched: (session) => launchedCodex(session),
     // A steps-only Tidy wake with steps off is withdrawn, never handed (a switch turned off in config.json by hand).
-    skip: (item) => !!item.message && withdrawnTidy(item.message),
+    skip: (item) => withdrawnTidy(item),
     commentSends: persistentCommentsOn,
     hold: offHold,
     // A Codex thread T3 Code runs: its items go into the T3 thread with T3's own `t3` command (inbox-t3-local.ts).
@@ -5513,9 +5514,10 @@ export async function startInboxServer(options: InboxServerOptions = {}): Promis
     store: farHosts.store,
     environment: agentEnvironment,
     dataDir,
-    commandOf: (item, session) => (item.message && item.sends.length === 0 ? wakeCommandOf(item.message, session) : wakeCommand(item, false, session)),
+    commandOf: wakeCommandOf,
+    commentCommandOf: (item, session) => wakeCommand(item, false, session),
     // A steps-only Tidy wake with steps off is withdrawn, never handed (a switch turned off in config.json by hand).
-    skip: (item) => !!item.message && withdrawnTidy(item.message),
+    skip: (item) => withdrawnTidy(item),
     commentSends: persistentCommentsOn,
     hold: offHold,
     ...options.qwenWake,

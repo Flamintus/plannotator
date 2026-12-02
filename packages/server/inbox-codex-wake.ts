@@ -371,13 +371,15 @@ export function createInboxCodexWake(options: {
   store: InboxStore;
   environment: AgentEnvironment;
   /** The wake command for an item and the session it goes to (the bridge's `replyCommand`). */
-  commandOf: (item: InboxWakeItem, session: string) => InboxReplyCommand;
+  commandOf: (item: InboxMessage, session: string) => InboxReplyCommand;
+  /** A wake item that carries the person's comment sends (inbox-comment-send-delivery.ts): its command. Absent: messages only. */
+  commentCommandOf?: (item: InboxWakeItem, session: string) => InboxReplyCommand;
   /** A launched session's host, asked before `codex queue` (the launch engine's `deliver`): `queue` lets the CLI carry it. */
   deliver?: (session: string, text: string) => Promise<LaunchDelivery>;
   /** Whether a launch of this Inbox owns the session (its host can take an item with no Codex CLI that queues). */
   launched?: (session: string) => boolean;
   /** An item not to hand at all (a steps-only Tidy wake once steps are off: the server withdraws it). */
-  skip?: (item: InboxWakeItem, session: string) => boolean;
+  skip?: (item: InboxMessage, session: string) => boolean;
   /** The person's sent comments are on: their comment sends wait here too, one per item (inbox-comment-send-delivery.ts). */
   commentSends?: () => boolean;
   hold?: (session: string) => boolean;
@@ -526,6 +528,9 @@ export function createInboxCodexWake(options: {
   };
 
   /** Whether the item goes to `session` through a wake: its owner's message woke, it is addressed to it, or a waking tag. */
+  /** A plain reply's command as the caller words it; one that carries comment sends by the comment sends' words. */
+  const commandFor = (item: InboxWakeItem, session: string): InboxReplyCommand =>
+    item.message && (item.sends.length === 0 || !options.commentCommandOf) ? options.commandOf(item.message, session) : options.commentCommandOf!(item, session);
   const wakesItem = (wakeItem: InboxWakeItem, session: string): boolean => {
     // The person's comment sends waiting alone (inbox-comment-send-delivery.ts).
     if (!wakeItem.message) return commentSendWakes(store, wakeItem, session, INBOX_CODEX_HOST);
@@ -568,7 +573,7 @@ export function createInboxCodexWake(options: {
       return;
     }
     claimed.add(key);
-    const text = codexQueueMessage(options.commandOf(item, session));
+    const text = codexQueueMessage(commandFor(item, session));
     const at = now();
     // An idle thread starts its turn while `codex queue` still runs; that turn's tool call is kept until the call exits 0.
     const flight = { at, session, itemId: id, taken: false };
@@ -740,7 +745,7 @@ export function createInboxCodexWake(options: {
       return false;
     }
     if (!held && item.message && id === item.message.id && !store.handover.hand(item.message, session, "t3")) return false;
-    const command = options.commandOf(item, session);
+    const command = commandFor(item, session);
     const tried = await tryThroughT3({ local: t3, claims: t3Claims, itemId: id, session, t3Thread: thread, marker: command.id, text: codexQueueMessage(command), now, signal: stopping.signal, log });
     if (tried === "delivered") {
       t3Claims.drop(id, session);
@@ -804,7 +809,7 @@ export function createInboxCodexWake(options: {
       // Only a Codex thread id is ever handed on: never a launch's placeholder (`launch:<id>`) before its thread exists.
       if (!isCodexThreadId(session)) continue;
       for (const item of items) {
-        if (!wakesItem(item, session) || options.skip?.(item, session)) continue;
+        if (!wakesItem(item, session) || (item.message && options.skip?.(item.message, session))) continue;
         const key = `${wakeItemId(store, item, session)}.${session}`;
         pendingKeys.add(key);
         if (options.hold?.(session)) {
