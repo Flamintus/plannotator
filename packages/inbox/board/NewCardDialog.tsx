@@ -1,10 +1,13 @@
 import { useEffect, useId, useMemo, useRef, useState } from 'react';
+import { StatusMark } from './StatusMark';
 import { Menu } from '@base-ui/react/menu';
-import { INBOX_CARD_NOTES_MAX, INBOX_CARD_TITLE_MAX, type InboxInitiative } from '@plannotator/core/inbox-types';
+import { INBOX_CARD_TITLE_MAX, type InboxInitiative } from '@plannotator/core/inbox-types';
 import type { ComposeSessionsModel, ProjectFolder } from '../api';
 import { tildePath } from '../format';
 import { HostMark, Icon } from '../icons';
 import { Modal } from '../components/Updates';
+import { HashtagFieldMenu } from '../components/HashtagFieldMenu';
+import { useHashtagPicker, useInitiativeTags } from '../hashtags';
 import { SessionDetail, ToPicker } from '../compose/ToPicker';
 import { composeGroups, findTarget, hostLabel, type ComposeTarget } from '../compose/model';
 
@@ -87,8 +90,16 @@ export function NewCardDialog({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const titleRef = useRef<HTMLInputElement>(null);
+  const notesRef = useRef<HTMLTextAreaElement>(null);
   const toRef = useRef<HTMLButtonElement>(null);
   const uid = useId().replace(/[^A-Za-z0-9_-]/g, '');
+  // `#` in the title or notes picks the card's initiative (approval "board-hashtags"): the token below says it, and
+  // the tag leaves the text (cards show no mark, so a title carries none). A card sent as it is (`fixed`) has none.
+  const known = useInitiativeTags();
+  const tags = useMemo(() => ({ ...known, initiatives: fixed ? [] : initiatives }), [fixed, initiatives, known]);
+  const pickInitiative = (picked: InboxInitiative) => setInitiative(picked.id);
+  const titleHash = useHashtagPicker({ text: title, setText: setTitle, fieldRef: titleRef, tags, onPick: pickInitiative, bareEscapeDismisses: true });
+  const notesHash = useHashtagPicker({ text: notes, setText: setNotes, fieldRef: notesRef, tags, onPick: pickInitiative, bareEscapeDismisses: true });
   useEffect(() => titleRef.current?.focus(), []);
   const projectRow = projects.find((p) => p.id === project) ?? null;
   const groups = useMemo(() => composeGroups(sessions?.projects ?? [], projectRow ? { id: projectRow.id, root: projectRow.root } : null), [sessions, projectRow]);
@@ -134,7 +145,7 @@ export function NewCardDialog({
           if (value === 'send' && !chosen && anyLive) setPicker(true);
         }}
       />
-      {value === 'backlog' ? <span className="ib-lane-dot" data-col="backlog" aria-hidden="true" /> : <Icon name={icon} size={15} />}
+      {value === 'backlog' ? <StatusMark column="backlog" size={15} /> : <Icon name={icon} size={15} />}
       <span aria-hidden="true">{phone ? short : label}</span>
     </label>
   );
@@ -169,31 +180,59 @@ export function NewCardDialog({
           <label className="ib-sr" htmlFor={`ib-ncd-title-${uid}`}>
             Title
           </label>
-          <input
-            id={`ib-ncd-title-${uid}`}
-            ref={titleRef}
-            className="ib-ncd-title"
-            type="text"
-            placeholder="Title"
-            value={title}
-            maxLength={INBOX_CARD_TITLE_MAX}
-            onChange={(event) => setTitle(event.target.value)}
-            readOnly={fixed !== null}
-            data-new-card-title=""
-          />
+          <div className="ib-hashwrap">
+            {titleHash.menu && <HashtagFieldMenu id={`ib-ncd-hash-t-${uid}`} field={titleRef.current} menu={titleHash.menu} onSelect={titleHash.select} />}
+            <input
+              id={`ib-ncd-title-${uid}`}
+              ref={titleRef}
+              className="ib-ncd-title"
+              type="text"
+              placeholder="Title"
+              value={title}
+              maxLength={INBOX_CARD_TITLE_MAX}
+              onChange={(event) => {
+                setTitle(event.target.value);
+                titleHash.onSelect();
+              }}
+              onSelect={titleHash.onSelect}
+              onKeyDown={(event) => {
+                if (titleHash.onKeyDown(event)) event.stopPropagation();
+              }}
+              readOnly={fixed !== null}
+              role={titleHash.menu ? 'combobox' : undefined}
+              aria-expanded={titleHash.menu ? true : undefined}
+              aria-controls={titleHash.menu ? `ib-ncd-hash-t-${uid}` : undefined}
+              aria-activedescendant={titleHash.menu?.activeIndex != null ? `ib-ncd-hash-t-${uid}-option-${titleHash.menu.activeIndex}` : undefined}
+              data-new-card-title=""
+            />
+          </div>
           <label className="ib-sr" htmlFor={`ib-ncd-notes-${uid}`}>
             Notes
           </label>
-          <textarea
-            id={`ib-ncd-notes-${uid}`}
-            className="ib-ncd-notes"
-            placeholder={mode === 'send' ? 'Notes: what the agent should do. They are the message it gets.' : 'Notes (optional)'}
-            value={notes}
-            maxLength={INBOX_CARD_NOTES_MAX}
-            onChange={(event) => setNotes(event.target.value)}
-            readOnly={fixed !== null}
-            data-new-card-notes=""
-          />
+          <div className="ib-hashwrap ib-hashwrap-notes">
+            {notesHash.menu && <HashtagFieldMenu id={`ib-ncd-hash-n-${uid}`} field={notesRef.current} menu={notesHash.menu} onSelect={notesHash.select} />}
+            <textarea
+              id={`ib-ncd-notes-${uid}`}
+              ref={notesRef}
+              className="ib-ncd-notes"
+              placeholder={mode === 'send' ? 'Notes: what the agent should do. They are the message it gets.' : 'Notes (optional)'}
+              value={notes}
+              onChange={(event) => {
+                setNotes(event.target.value);
+                notesHash.onSelect();
+              }}
+              onSelect={notesHash.onSelect}
+              onKeyDown={(event) => {
+                if (notesHash.onKeyDown(event)) event.stopPropagation();
+              }}
+              readOnly={fixed !== null}
+              role={notesHash.menu ? 'combobox' : undefined}
+              aria-expanded={notesHash.menu ? true : undefined}
+              aria-controls={notesHash.menu ? `ib-ncd-hash-n-${uid}` : undefined}
+              aria-activedescendant={notesHash.menu?.activeIndex != null ? `ib-ncd-hash-n-${uid}-option-${notesHash.menu.activeIndex}` : undefined}
+              data-new-card-notes=""
+            />
+          </div>
           {fixed === null && (
           <label className="ib-ncd-links">
             <Icon name="link" size={15} />
@@ -231,7 +270,7 @@ export function NewCardDialog({
                 >
                   {target ? (
                     <>
-                      <HostMark host={target.host} />
+                      <HostMark host={target.host} agent={target.session} />
                       <b>{hostLabel(target.host)}</b>
                       <SessionDetail name={target.project.name} root={target.project.root} label={target.label} />
                     </>

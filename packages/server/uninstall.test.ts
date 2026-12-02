@@ -18,7 +18,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, parse } from "node:path";
-import { t3HookCommand } from "@plannotator/shared/t3-hook-command";
+import { quoteHookWord, t3HookCommand } from "@plannotator/shared/t3-hook-command";
 import {
   formatPurgeWarning,
   runPlannotatorUninstall,
@@ -314,6 +314,16 @@ describe("a leftover usage-counts/ folder (the removed usage counts)", () => {
     expect(JSON.parse(readFileSync(join(fixture.dataDir, "config.json"), "utf-8")).usageCounts).toBe(false);
   });
 
+  test("the numbers Decision data keeps from deleted threads go with a purge, and stay through a plain uninstall", async () => {
+    const fixture = createFixture();
+    const lines = join(fixture.dataDir, "inbox", "decision-lines.jsonl");
+    writeText(lines);
+    await runPlannotatorUninstall({ purge: false, dryRun: false }, fixture.environment);
+    expect(existsSync(lines)).toBe(true);
+    await runPlannotatorUninstall({ purge: true, dryRun: false }, fixture.environment);
+    expect(existsSync(lines)).toBe(false);
+  });
+
   test("purge removes it, listed once in a dry run", async () => {
     const fixture = createFixture();
     const dir = seed(fixture.dataDir);
@@ -348,6 +358,30 @@ describe("the optional T3 Code connection", () => {
   });
 });
 
+describe("routines' start at login", () => {
+  test("a plain uninstall removes the macOS login item (the file only) and the Linux unit (disabling it)", async () => {
+    for (const platform of ["darwin", "linux"] as const) {
+      const fixture = createFixture({ platform });
+      const path = platform === "darwin" ? join(fixture.homeDir, "Library", "LaunchAgents", "ai.plannotator.inbox.plist") : join(fixture.homeDir, ".config", "systemd", "user", "plannotator-inbox.service");
+      writeText(path);
+      const planned = await runPlannotatorUninstall({ purge: false, dryRun: true }, fixture.environment);
+      expect(planned.planned).toContain(`Remove the Inbox's start at login (${path})`);
+      expect(existsSync(path)).toBe(true);
+      const result = await runPlannotatorUninstall({ purge: false, dryRun: false }, fixture.environment);
+      expect(result.removed).toContain(`Removed the Inbox's start at login (${path})`);
+      expect(existsSync(path)).toBe(false);
+      expect(fixture.commandCalls.some((call) => call.command === "launchctl")).toBe(false);
+      if (platform === "linux") expect(fixture.commandCalls.find((call) => call.command === "systemctl")?.args.at(-1)).toBe("plannotator-inbox.service");
+    }
+  });
+
+  test("with none, uninstall says nothing of it", async () => {
+    const fixture = createFixture({ platform: "darwin" });
+    const result = await runPlannotatorUninstall({ purge: false, dryRun: false }, fixture.environment);
+    expect([...result.removed, ...result.planned].some((line) => line.includes("start at login"))).toBe(false);
+  });
+});
+
 describe("default uninstall", () => {
   test("removes the optional T3 hook only for the installed binary, preserving other Bash hooks", async () => {
     const fixture = createFixture();
@@ -362,6 +396,8 @@ describe("default uninstall", () => {
       theme: "dark",
       hooks: { PreToolUse: [{ matcher: "Bash", hooks: [
         { type: "command", command: t3HookCommand(binary, fixture.dataDir), timeout: 10 },
+        // A hook from an earlier build, with the old SDK-only gate (before `t3-code`): removed too.
+        { type: "command", command: `case "$CLAUDE_CODE_ENTRYPOINT" in sdk*) PLANNOTATOR_DATA_DIR=${quoteHookWord(fixture.dataDir)} ${quoteHookWord(binary)} t3-hook;; esac`, timeout: 10 },
         ...customHooks,
       ] }] },
     });
@@ -878,6 +914,50 @@ describe("default uninstall", () => {
     expect(snapshotTree(fixture.root)).toEqual(before);
   });
 
+  test.each([
+    ["removed with the main plugin", 0],
+    ["a failure there is a warning, never an uninstall error", 1],
+  ] as const)("the plannotator-run companion Plannotator added by itself: %s", async (_name, companionExit) => {
+    const fixture = createFixture();
+    const settings = join(fixture.homeDir, ".claude", "settings.json");
+    writeJson(settings, { enabledPlugins: { "plannotator@plannotator": true, "plannotator-run@plannotator": true } });
+    const calls: string[] = [];
+
+    const result = await runPlannotatorUninstall(
+      { purge: false, dryRun: false },
+      {
+        ...fixture.environment,
+        which: (command) => (command === "claude" ? "/fake/claude" : null),
+        runCommand: async (command, args) => {
+          calls.push([command, ...args].join(" "));
+          const id = args[2]!;
+          if (id === "plannotator-run@plannotator" && companionExit !== 0) return { exitCode: companionExit, timedOut: false, stdout: "" };
+          const current = JSON.parse(readFileSync(settings, "utf8"));
+          delete current.enabledPlugins[id];
+          writeJson(settings, current);
+          return { exitCode: 0, timedOut: false, stdout: "" };
+        },
+      },
+    );
+
+    expect(calls).toContain("/fake/claude plugin uninstall plannotator-run@plannotator --scope user --keep-data --yes");
+    expect(result.removed).toContain("Claude Code plugin plannotator@plannotator");
+    expect(result.errors.filter((line) => line.includes("plannotator-run"))).toEqual([]);
+    if (companionExit === 0) expect(result.removed).toContain("Claude Code plugin plannotator-run@plannotator");
+    else expect(result.warnings.some((line) => line.startsWith("Claude Code plugin plannotator-run@plannotator was not removed (exit 1)"))).toBe(true);
+  });
+
+  test("an install that never had the companion runs no command for it", async () => {
+    const fixture = createFixture();
+    writeJson(join(fixture.homeDir, ".claude", "settings.json"), { enabledPlugins: { "plannotator@plannotator": true } });
+    const calls: string[] = [];
+    await runPlannotatorUninstall(
+      { purge: false, dryRun: false },
+      { ...fixture.environment, which: (command) => (command === "claude" ? "/fake/claude" : null), runCommand: async (command, args) => (calls.push([command, ...args].join(" ")), { exitCode: 0, timedOut: false, stdout: "" }) },
+    );
+    expect(calls.some((call) => call.includes("plannotator-run"))).toBe(false);
+  });
+
   test("strips the managed Vibe block, reports it, and keeps CRLF line endings", async () => {
     const fixture = createFixture();
     const vibeHooks = join(fixture.homeDir, ".vibe", "hooks.toml");
@@ -1333,6 +1413,7 @@ describe("purge uninstall", () => {
     // and it must not be reported as an unrecognized custom entry.
     writeText(join(fixture.dataDir, "feedback", "repo", "index.jsonl"));
     writeJson(join(fixture.dataDir, "config.json"), { theme: "dark" });
+    writeJson(join(fixture.dataDir, "state.json"), { inboxTour: { version: 2 } });
     writeText(join(fixture.dataDir, "vendor", "sem", "v0.8.0", "sem"));
     const customVendorPath = join(
       fixture.dataDir,
@@ -1354,6 +1435,7 @@ describe("purge uninstall", () => {
     expect(existsSync(join(fixture.dataDir, "history"))).toBe(false);
     expect(existsSync(join(fixture.dataDir, "feedback"))).toBe(false);
     expect(existsSync(join(fixture.dataDir, "config.json"))).toBe(false);
+    expect(existsSync(join(fixture.dataDir, "state.json"))).toBe(false);
     expect(result.preserved).not.toContain(
       `${join(fixture.dataDir, "feedback")} (unrecognized custom entry)`,
     );
@@ -1977,6 +2059,71 @@ describe("host and platform integrations", () => {
     ]);
   });
 
+  test("removes the Oh My Pi extension with omp plugin uninstall; a failure or no omp is a warning with the command, never an error", async () => {
+    const manifest = (home: string) => join(home, ".omp", "plugins", "package.json");
+    const listed = (home: string) => {
+      writeJson(manifest(home), { name: "omp-plugins", private: true, dependencies: { "@plannotator/pi-extension": "^0.29.1" } });
+      writeJson(join(home, ".omp", "plugins", "node_modules", "@plannotator", "pi-extension", "package.json"), { name: "@plannotator/pi-extension", version: "0.29.1" });
+    };
+    // omp plugin uninstall takes it out of OMP's manifest, as OMP does.
+    const removed = createFixture();
+    listed(removed.homeDir);
+    const done = await runPlannotatorUninstall(
+      { purge: false, dryRun: false },
+      {
+        ...removed.environment,
+        which: (command) => (command === "omp" ? "/fake/omp" : null),
+        runCommand: async (command, args, _env, cwd) => {
+          removed.commandCalls.push({ command, args });
+          if (command === "/fake/omp") expect(cwd).toBe(removed.homeDir);
+          if (command === "/fake/omp") writeJson(manifest(removed.homeDir), { name: "omp-plugins", private: true, dependencies: {} });
+          return { exitCode: 0, timedOut: false, stdout: "" };
+        },
+      },
+    );
+    expect(removed.commandCalls.filter((call) => call.command === "/fake/omp").map((call) => call.args)).toEqual([["plugin", "uninstall", "@plannotator/pi-extension"]]);
+    expect(done.removed).toContain("Oh My Pi extension @plannotator/pi-extension");
+    expect(done.errors.filter((line) => line.includes("Oh My Pi"))).toEqual([]);
+
+    const failing = createFixture();
+    listed(failing.homeDir);
+    const failed = await runPlannotatorUninstall(
+      { purge: false, dryRun: false },
+      { ...failing.environment, which: (command) => (command === "omp" ? "/fake/omp" : null), runCommand: async () => ({ exitCode: 1, timedOut: false, stdout: "" }) },
+    );
+    expect(failed.warnings).toContain("Oh My Pi extension @plannotator/pi-extension was not removed (exit 1). To remove it, run `omp plugin uninstall @plannotator/pi-extension`.");
+    expect(failed.errors.filter((line) => line.includes("Oh My Pi"))).toEqual([]);
+
+    const noOmp = createFixture();
+    listed(noOmp.homeDir);
+    const skipped = await runPlannotatorUninstall({ purge: false, dryRun: false }, noOmp.environment);
+    expect(skipped.warnings).toContain("Skipped: Oh My Pi extension @plannotator/pi-extension (omp is not on PATH). To remove it, run `omp plugin uninstall @plannotator/pi-extension`.");
+    expect(skipped.errors.filter((line) => line.includes("Oh My Pi"))).toEqual([]);
+
+    // A local build (link:, file:, git) is the person's own: left, said, omp never run.
+    for (const spec of ["link:../plannotator/apps/pi-extension", "file:/work/pi-extension", "git+https://github.com/backnotprop/plannotator.git"]) {
+      const local = createFixture();
+      listed(local.homeDir);
+      writeJson(manifest(local.homeDir), { name: "omp-plugins", private: true, dependencies: { "@plannotator/pi-extension": spec } });
+      const kept = await runPlannotatorUninstall({ purge: false, dryRun: false }, { ...local.environment, which: (command) => (command === "omp" ? "/fake/omp" : null) });
+      expect(local.commandCalls.filter((call) => call.command === "/fake/omp")).toEqual([]);
+      expect(kept.warnings).toContain(`Left as is: Oh My Pi extension @plannotator/pi-extension is a local build (${spec}). To remove it, run \`omp plugin uninstall @plannotator/pi-extension\`.`);
+      expect(kept.errors.filter((line) => line.includes("Oh My Pi"))).toEqual([]);
+    }
+    // So is one `omp plugin link` made: a symlink and a lock entry, nothing in the manifest (oh-my-pi plugins/manager.ts `link`).
+    const linked = createFixture();
+    const checkout = join(linked.homeDir, "work", "plannotator", "apps", "pi-extension");
+    writeJson(join(checkout, "package.json"), { name: "@plannotator/pi-extension", version: "0.29.1" });
+    writeJson(manifest(linked.homeDir), { name: "omp-plugins", private: true, dependencies: {} });
+    writeJson(join(linked.homeDir, ".omp", "plugins", "omp-plugins.lock.json"), { plugins: { "@plannotator/pi-extension": { version: "0.29.1", enabledFeatures: null, enabled: true } }, settings: {} });
+    mkdirSync(join(linked.homeDir, ".omp", "plugins", "node_modules", "@plannotator"), { recursive: true });
+    symlinkSync(checkout, join(linked.homeDir, ".omp", "plugins", "node_modules", "@plannotator", "pi-extension"), "dir");
+    const leftLinked = await runPlannotatorUninstall({ purge: false, dryRun: false }, { ...linked.environment, which: (command) => (command === "omp" ? "/fake/omp" : null) });
+    expect(linked.commandCalls.filter((call) => call.command === "/fake/omp")).toEqual([]);
+    expect(leftLinked.warnings).toContain(`Left as is: Oh My Pi extension @plannotator/pi-extension is a local build (${checkout}). To remove it, run \`omp plugin uninstall @plannotator/pi-extension\`.`);
+    expect(existsSync(join(checkout, "package.json"))).toBe(true);
+  });
+
   test("allows Claude to remove its plugin data during purge", async () => {
     const fixture = createFixture();
     writeJson(join(fixture.homeDir, ".claude", "settings.json"), {
@@ -2435,6 +2582,19 @@ describe("the Inbox's agent connections (inbox-agents.ts)", () => {
     const result = await runPlannotatorUninstall({ purge: true, dryRun: false }, environment);
     expect(result.removed).toContain(describe);
     expect(fixture.commandCalls.filter((call) => call.command === "/fake/qwen").map((call) => call.args)).toEqual([["sessions", "controllers", "remove", "c_0a1b2c3d"]]);
+  });
+
+  test("a connected Hermes Agent plugin is left to Hermes and uninstall names the one command that removes it and its switch, without running hermes", async () => {
+    const fixture = createFixture();
+    const hermesConfig = join(fixture.homeDir, ".hermes", "config.yaml");
+    writeText(hermesConfig, "plugins:\n  entries:\n    plannotator:\n      allow_gateway_injection: true\n");
+    writeText(join(fixture.homeDir, ".hermes", "plugins", "plannotator", "plugin.yaml"), "name: plannotator\nhomepage: https://github.com/backnotprop/plannotator/tree/main/apps/hermes-plugin\n");
+    const environment = { ...fixture.environment, which: (command: string) => (command === "hermes" ? "/fake/hermes" : null) };
+
+    const result = await runPlannotatorUninstall({ purge: false, dryRun: false }, environment);
+    expect(result.warnings.filter((line) => line.includes("`hermes plugins remove plannotator`"))).toHaveLength(1);
+    expect(fixture.commandCalls.filter((call) => call.command === "/fake/hermes")).toEqual([]);
+    expect(readFileSync(hermesConfig, "utf8")).toContain("allow_gateway_injection: true");
   });
 
   test.skipIf(process.getuid?.() === 0)("a grant Qwen will not revoke while the data folder can't be written: the uninstall still removes the binary, and says so", async () => {

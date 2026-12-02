@@ -10,8 +10,8 @@
  *  - a reload draws the badge again from the draft, and the same comment from
  *    the full-screen popout lands on the same message;
  *  - Send carries them, and the agent's read_thread reads which part;
- *  - an archived message, a sent reply and the person's own message open
- *    nothing, as they take no comment on their words;
+ *  - the person's own message takes a comment on a part (approval
+ *    "inbox-annotate-own-and-questions"); an archived message opens nothing;
  *  - on a phone: a tap opens the composer inside the window, a swipe scrolls
  *    the thread, a sideways drag pans, and neither opens anything;
  *  - on a phone, full screen: two fingers pinch-zoom about themselves, one or
@@ -22,7 +22,7 @@
  * PNGs land in <PLANNOTATOR_E2E_PROOF_DIR or .local/proof>/thread-diagram-comments/.
  */
 
-import { expect, test, type Browser, type BrowserContext, type Locator, type Page } from '@playwright/test';
+import { expect, test, type Browser, type BrowserContext, type Locator, type Page } from './inbox-test';
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, rmSync } from 'node:fs';
 import { join, resolve } from 'node:path';
@@ -81,8 +81,8 @@ let world: World;
 const message = (page: Page, id: string) => page.locator(`[data-message-id="${id}"]`);
 const composer = (page: Page) => page.locator('[data-diagram-composer]');
 const badges = (scope: Page | Locator) => scope.locator('[data-diagram-badge]');
-/** A rendered part by its words: Mermaid's `g.node`, Graphviz's `g.node`. */
-const part = (scope: Locator, words: string) => scope.locator('[data-diagram-canvas] g.node', { hasText: words }).first();
+/** A rendered part by its words: Pele's `g.pele-node` (Mermaid's `g.node` for a fence that falls back), Graphviz's `g.node`. */
+const part = (scope: Locator, words: string) => scope.locator('[data-diagram-canvas] :is(g.node, g.pele-node)', { hasText: words }).first();
 
 async function shot(page: Page, name: string): Promise<void> {
   await page.screenshot({ path: join(proofDir, `${name}.png`) });
@@ -127,7 +127,7 @@ async function nothingOpened(page: Page): Promise<void> {
   await expect(composer(page)).toHaveCount(0);
 }
 
-const openReply = (page: Page) => page.locator('section.ib-pane .ib-pfoot').getByRole('button', { name: /^(Reply|Edit draft)$/ }).first().click();
+const openReply = (page: Page) => page.locator('section.ib-pane .ib-pfoot').getByRole('button', { name: /^Reply$|Edit draft$/ }).first().click();
 
 test.describe.configure({ mode: 'serial' });
 
@@ -137,7 +137,7 @@ test.beforeAll(async ({ browser }: { browser: Browser }) => {
   mkdirSync(proofDir, { recursive: true });
   const root = inboxScratch('plannotator-inbox-thread-diagram-e2e-');
   const dataDir = join(root, 'data');
-  const env = { PATH: process.env.PATH ?? '', HOME: root, PLANNOTATOR_DATA_DIR: dataDir, PLANNOTATOR_BROWSER: NO_BROWSER, PLANNOTATOR_INBOX_CONNECT: '0' };
+  const env = { PATH: process.env.PATH ?? '', HOME: root, PLANNOTATOR_RELAY_URL: 'http://127.0.0.1:9', PLANNOTATOR_DATA_DIR: dataDir, PLANNOTATOR_BROWSER: NO_BROWSER, PLANNOTATOR_INBOX_CONNECT: '0' };
   const started = spawnSync(binary, ['inbox', '--background'], { env, encoding: 'utf8', timeout: 60_000 });
   expect(started.status, started.stderr).toBe(0);
   const url = started.stdout.trim();
@@ -244,8 +244,12 @@ test('a part in the thread and in the popout takes a comment; the draft survives
   await shot(page, '03-desktop-reply-list');
   await row.locator('button').first().click();
   await expect(mermaid).toHaveClass(/ib-q-target/);
-  await expect(mermaid.locator('[data-diagram-mark] .animate-pulse')).toHaveCount(1);
-  await expect(mermaid.locator('[data-diagram-mark] .animate-pulse')).toHaveCount(0);
+  // The part is pointed at: its ring pulses (motion is not reduced here), then stops.
+  // Read from the computed animation, not a class name: the pulse is Tailwind's motion-safe variant.
+  const pulsingRings = () =>
+    mermaid.locator('[data-diagram-mark] > div').evaluateAll((rings) => rings.filter((ring) => getComputedStyle(ring).animationName !== 'none').length);
+  await expect.poll(pulsingRings).toBe(1);
+  await expect.poll(pulsingRings).toBe(0);
 
   // Send: the agent reads which part each comment is on.
   if (await page.locator('.ib-annpop').count()) await page.locator('.ib-annpop').getByRole('button', { name: 'Close the list' }).click();
@@ -272,7 +276,7 @@ test('a part in the thread and in the popout takes a comment; the draft survives
   expect(world.errors).toEqual([]);
 });
 
-test("the person's own message, a sent reply and an archived message open no composer, as their words open no toolbar", async () => {
+test("the person's own message takes a comment on a diagram part (approval inbox-annotate-own-and-questions); an archived message opens no composer", async () => {
   const { page, claude, project } = world;
   const sent = await claude.send({ project_path: project, subject: 'Locked diagrams', thread: 'locked-diagrams', body: BODY });
   const id = sent.message_id as string;
@@ -280,7 +284,7 @@ test("the person's own message, a sent reply and an archived message open no com
   const mermaid = message(page, id).locator('[data-diagram-block="mermaid"]');
   await expect(mermaid.locator('[data-diagram-svg] svg')).toBeVisible();
 
-  // The person's own reply shows a diagram: nothing to comment on.
+  // The person's own reply shows a diagram: its parts take comments, as an agent's do.
   await openReply(page);
   await page.locator('.ib-rbox textarea').fill(['Mine:', '', '```mermaid', 'flowchart TD', '  X[My part] --> Y[Other part]', '```'].join('\n'));
   await page.locator('section.ib-pane').getByRole('button', { name: 'Send', exact: true }).click();
@@ -288,14 +292,19 @@ test("the person's own message, a sent reply and an archived message open no com
   const mine = page.locator('article[data-author="person"] [data-diagram-block="mermaid"]').last();
   await expect(mine.locator('[data-diagram-svg] svg')).toBeVisible();
   await clickPart(page, part(mine, 'My part'));
+  await expect(composer(page)).toBeVisible();
+  await page.keyboard.press('Escape');
   await expect(composer(page)).toHaveCount(0);
 
   // Archived: the agent's message before the archive takes none either.
-  // Archive is in the header's ⋯ menu (no header button); the foot then names the archive.
+  // Archive is in the header's ⋯ menu (no header button); archiving closes the thread (the owner, 2026-11-29),
+  // so it is opened again by its link, where the foot names the archive.
   await page.locator('section.ib-pane [data-thread-more]').click();
   await page.getByRole('menuitem', { name: 'Archive thread' }).click();
-  await expect(page.locator('.ib-pfoot')).toContainText('Archived. The next message from');
+  await expect(page.locator('section.ib-pane [data-thread-more]')).toHaveCount(0);
+  await page.goto(`${world.url}#thread=${sent.thread_id}`);
   await page.reload();
+  await expect(page.locator('.ib-pfoot')).toContainText('Archived. The next message from');
   await page.locator(`[data-message-article="${id}"] [data-fold-head]`).first().click();
   await expect(message(page, id).locator('[data-diagram-svg] svg').first()).toBeVisible();
   await expect(message(page, id)).not.toHaveAttribute('data-text-comments', '');
@@ -361,10 +370,12 @@ test('on a phone: a tap opens the composer in the window, a swipe scrolls, a sid
     await page.touchscreen.tap(low.x, low.y);
     await expect(composer(page)).toContainText('Fix the build');
     await insideTheCanvas();
-    await composer(page).getByRole('button', { name: 'Cancel' }).tap();
+    await composer(page).getByRole('button', { name: 'Close (your words are kept)' }).tap();
     await expect(composer(page)).toHaveCount(0);
 
-    // A tap on a part names it, and the comment goes out with the reply.
+    // A tap on a part names it, and the comment goes out with the reply. Round 3's card (#2846) is taller: the thread
+    // scrolled to keep it on screen, low in the diagram, so the part is brought back into view first, as a person would.
+    await target.scrollIntoViewIfNeeded();
     const tap = await centreOf(target);
     await page.touchscreen.tap(tap.x, tap.y);
     await expect(composer(page)).toContainText('Tests pass?');
@@ -463,7 +474,8 @@ test('on a phone, full screen: a pinch zooms about the fingers, one or two finge
       await page.waitForTimeout(80);
       await page.touchscreen.tap(at.x, at.y);
     };
-    /** The spot of the canvas nearest `near` with no part of the diagram and no control under it (double tap zooms from empty space; a part opens its composer). */
+    /** The spot of the canvas nearest `near` with no part of the diagram and no control under it (double tap zooms from empty space; a part opens its composer).
+     * A gap inside the drawing counts: zoomed in, Pele's wide layout of this diagram covers the whole canvas. */
     const emptyNear = async (near: Point): Promise<Point> => {
       const found = await page.evaluate(
         ({ near, box }) => {
@@ -474,7 +486,7 @@ test('on a phone, full screen: a pinch zooms about the fingers, one or two finge
           for (let x = box.x + 30; x < box.x + box.width - 30; x += 10) {
             for (let y = box.y + 30; y < box.y + box.height - 80; y += 10) {
               const stack = document.elementsFromPoint(x, y);
-              if (stack.some((el) => (layer.contains(el) && el !== root) || el.closest('button, [data-diagram-control]'))) continue;
+              if (stack.some((el) => (layer.contains(el) && el !== root && el !== layer) || el.closest('button, [data-diagram-control]'))) continue;
               const distance = Math.hypot(x - near.x, y - near.y);
               if (distance < bestDistance) {
                 bestDistance = distance;
@@ -545,7 +557,7 @@ test('on a phone, full screen: a pinch zooms about the fingers, one or two finge
     const codex = await centreOf(part(popout, 'Codex'));
     await page.touchscreen.tap(codex.x, codex.y);
     await expect(composer(page)).toContainText('Codex');
-    await composer(page).getByRole('button', { name: 'Cancel' }).tap();
+    await composer(page).getByRole('button', { name: 'Close (your words are kept)' }).tap();
     await expect(composer(page)).toHaveCount(0);
     expect(errors).toEqual([]);
   } finally {

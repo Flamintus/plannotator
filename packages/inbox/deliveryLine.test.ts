@@ -5,8 +5,10 @@
  * or the agent had to poll for it.
  */
 import { describe, expect, test } from 'bun:test';
-import { INBOX_SEND_NOW_SINCE } from '@plannotator/core/inbox-types';
-import { deliveryLine, restartNote, sentRowLine, type DeliveryLineInput } from './deliveryLine';
+import { INBOX_ANTIGRAVITY_LINK_COMMAND, INBOX_SEND_NOW_SINCE } from '@plannotator/core/inbox-types';
+import { deliveryLine, deliveryLinePlainText, deliveryText, restartNote, sentRowLine, type DeliveryLineInput } from './deliveryLine';
+import { tagDeliveryLine } from './tags';
+import { ackPillLine } from './thread/ackLine';
 
 const base: DeliveryLineInput = {
   name: 'Claude Code',
@@ -25,6 +27,13 @@ describe('the line under a sent reply', () => {
       sendNow: true,
     });
     expect(deliveryLine({ ...base, connection: { busy: true, idle_since: null, send_now: false } }).sendNow).toBe(false);
+  });
+
+  test('waiting on T3 (a T3 that quit took its Claude, whose last poll still reads idle): queued, never Sending; delivered: unchanged', () => {
+    const idle = { busy: false, idle_since: '2026-10-16T17:00:00.000Z', send_now: false };
+    expect(deliveryLine({ ...base, name: 'T3 Code', connection: idle, waitsOnT3: true }).state).toBe('queued');
+    expect(deliveryLine({ ...base, name: 'T3 Code', connection: idle, waitsOnT3: true, handed: true }).text).toBe('Handed to T3 Code; it takes this at its next step.');
+    expect(deliveryLine({ ...base, name: 'T3 Code', connection: idle, waitsOnT3: true, deliveredAt: '2026-10-16T17:12:00.000Z' }).state).toBe('delivered');
   });
 
   test('idle: sending; after Send now: sending now; delivered: unchanged', () => {
@@ -48,6 +57,32 @@ describe('the line under a sent reply', () => {
     expect(deliveryLine(base).text).toBe('Queued for Claude Code; it gets this as its next turn.');
     expect(deliveryLine({ ...base, connection: { busy: null, idle_since: null, send_now: false } }).text).toBe('Queued for Claude Code; it gets this as its next turn.');
     expect(deliveryLine({ ...base, connection: null }).text).toBe('Queued for Claude Code; it gets this when its session is back.');
+  });
+
+  // Approval "inbox-stopped-reply": Claude Code refused the reply after the person stopped that session (#2780), and
+  // takes nothing until they type there. "Sending" or "Queued" would promise a turn that is not coming.
+  test('a session Claude Code holds until the person types: Stopped, whatever the turn state or Send now', () => {
+    const stopped = { state: 'queued' as const, text: 'Stopped: goes in when you type in that session' };
+    const idle = { busy: false, idle_since: '2026-10-16T17:00:00.000Z', send_now: true };
+    expect(deliveryLine({ ...base, connection: { ...idle, held: true } })).toEqual(stopped);
+    expect(deliveryLine({ ...base, sendingNow: true, connection: { ...idle, held: true } })).toEqual(stopped);
+    expect(deliveryLine({ ...base, connection: { busy: null, idle_since: null, send_now: false, held: true } })).toEqual(stopped);
+    // They typed and it went in: Delivered, not Stopped, even before the connection's next word clears the hold.
+    expect(deliveryLine({ ...base, deliveredAt: '2026-10-16T17:12:00.000Z', connection: { ...idle, held: true } })).toEqual({
+      state: 'delivered',
+      text: 'Delivered to Claude Code, 5:12 PM',
+    });
+    // Not held: the ordinary words.
+    expect(deliveryLine({ ...base, connection: { ...idle, held: false } }).text).toBe('Sending to Claude Code…');
+    expect(deliveryLine({ ...base, connection: { busy: true, idle_since: null, send_now: false } }).text).toBe('Queued · Claude Code is working; it gets this when its turn ends.');
+    expect(deliveryLine({ ...base, connection: null }).text).toBe('Queued for Claude Code; it gets this when its session is back.');
+  });
+
+  test('a cloud agent with no wake address (its connection polls): saved, then delivered, never queued for a turn', () => {
+    const polls = { busy: null, idle_since: null, send_now: false, polls: true };
+    expect(deliveryLine({ ...base, name: 'Muse by Meta', connection: polls })).toEqual({ state: 'saved', text: 'Saved for Muse by Meta. It sees it when it next reads this thread.' });
+    expect(deliveryLine({ ...base, name: 'Muse by Meta', sendingNow: true, connection: polls }).state).toBe('saved');
+    expect(deliveryLine({ ...base, name: 'Muse by Meta', deliveredAt: '2026-10-16T17:12:00.000Z', connection: polls }).text).toBe('Delivered to Muse by Meta, 5:12 PM');
   });
 
   test('an agent that only reads the thread keeps the truthful wording and never offers Send now', () => {
@@ -105,5 +140,50 @@ describe('restartNote', () => {
     expect(restartNote({ ...busy, outdated: { loaded: '0.28.20', installed: '0.28.25', fix: 'update_extension' } })).toBeNull();
     expect(restartNote({ busy: true, idle_since: null, send_now: false })).toBeNull();
     expect(restartNote(null)).toBeNull();
+  });
+});
+
+describe('a reply another agent read', () => {
+  test('names the reader, with the time, in place of Delivered', () => {
+    expect(deliveryLine({ ...base, deliveredAt: '2026-10-16T17:12:00.000Z', wakes: false, readBy: 'Claude Code' })).toMatchObject({
+      state: 'delivered',
+      text: 'Read by Claude Code, 5:12 PM',
+    });
+  });
+
+  test('no record: today\'s wording, for a thread from before it was recorded', () => {
+    expect(deliveryLine({ ...base, deliveredAt: '2026-10-16T17:12:00.000Z', wakes: false }).text).toBe('Delivered to Claude Code, 5:12 PM');
+    expect(deliveryLine({ ...base, deliveredAt: '2026-10-16T17:12:00.000Z', wakes: false, readBy: null }).text).toBe('Delivered to Claude Code, 5:12 PM');
+  });
+
+  test('not delivered yet: the name changes nothing', () => {
+    expect(deliveryLine({ ...base, wakes: false, name: 'Cursor', readBy: 'Claude Code' }).text).toStartWith('Saved for Cursor.');
+  });
+});
+
+describe('an agy conversation not linked yet (`link`): every line carries its command', () => {
+  const link = { busy: null, idle_since: null, send_now: false, link_command: INBOX_ANTIGRAVITY_LINK_COMMAND };
+  const plain = `Saved for Antigravity. To wake it, ask the agent to run: ${INBOX_ANTIGRAVITY_LINK_COMMAND}`;
+
+  // As the window has them: an unlinked agy session does not wake (`wakes` false); its connection carries the command.
+  test('a 👍\'s one-line summary: saved, with the command inline', () => {
+    const ack = { at: '2026-11-29T17:12:00.000Z', settled_seq: 4, note_id: 'msg_note' } as unknown as Parameters<typeof ackPillLine>[0];
+    expect(ackPillLine(ack, 'Antigravity', false, () => '5:12 PM', link)).toEqual({ state: 'saved', text: `You, 5:12 PM · ${plain}` });
+    // Linked: the ordinary line, no command.
+    expect(ackPillLine(ack, 'Antigravity', true, () => '5:12 PM', { busy: false, idle_since: null, send_now: false }).text).not.toContain(INBOX_ANTIGRAVITY_LINK_COMMAND);
+  });
+
+  test('a tagged session\'s line carries the command to draw', () => {
+    const line = tagDeliveryLine({ host: 'antigravity', session: 'ses_agy', wakes: false }, 'Antigravity', link, () => '5:12 PM', 'msg_reply');
+    expect(line).toMatchObject({ state: 'saved', command: INBOX_ANTIGRAVITY_LINK_COMMAND });
+    expect(deliveryLinePlainText(line)).toBe(plain);
+    // Once it read the thread, it was seen: the read line, not the command.
+    expect(tagDeliveryLine({ host: 'antigravity', session: 'ses_agy', wakes: false, read_at: '2026-11-29T17:13:00.000Z' }, 'Antigravity', link, () => '5:13 PM', 'msg_reply').command).toBeUndefined();
+  });
+
+  test('the plain form is the row tooltip\'s words, word for word', () => {
+    const line = deliveryLine({ ...base, name: 'Antigravity', wakes: false, connection: link });
+    expect(deliveryLinePlainText(line)).toBe(deliveryText('link', { name: 'Antigravity', at: null, time: () => '5:12 PM', undeliveredHost: 'Antigravity', endedName: 'Antigravity' }));
+    expect(deliveryLinePlainText(line)).toBe(plain);
   });
 });

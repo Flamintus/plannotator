@@ -25,7 +25,7 @@
  *   draw.
  *
  * The rules are the review loop's, shared with every other client
- * (review-threads.ts); the Inbox keeps its names and reads its records
+ * (review-loop-threads.ts); the Inbox keeps its names and reads its records
  * through `INBOX_COMMENT_READING`.
  *
  * Browser-safe and zero-dep.
@@ -62,7 +62,7 @@ import {
   type ReviewSendStatus,
   type ReviewThreadNode,
   type ReviewThreadView,
-} from "./review-threads";
+} from "./review-loop-threads";
 
 /** `now`: one draft at once, the round stays open; `round`: the person's Finish, every draft left, and the round ends. */
 export type InboxCommentSendMode = InboxCommentRoundSend["mode"];
@@ -196,25 +196,6 @@ export function inboxCommentSendAddress(message: InboxCommentSendMessage): Inbox
 }
 
 /**
- * The message the person's words answer: the latest agent message, except in
- * a thread handed to another session (approval "inbox-tag-handoff"): then the
- * new owner's latest message after the hand-off, else the hand-off reply
- * itself (a reply to it is addressed as it is, to the new owner). So the
- * former owner writing again never takes the person's words back. With no
- * agent message, the thread's first. The window's Send and a comment send
- * read it alike.
- */
-export function inboxWordsMessage<M extends InboxCommentSendMessage>(messages: readonly M[]): M | undefined {
-  for (let index = messages.length - 1; index >= 0; index--) {
-    const handoff = messages[index]!;
-    if (handoff.author.kind !== "person" || !handoff.handoff || handoff.handoff.undone_at || !handoff.to) continue;
-    const owner = handoff.to.session;
-    return messages.slice(index + 1).filter((m) => m.author.kind === "agent" && m.author.session === owner).at(-1) ?? handoff;
-  }
-  return messages.filter((m) => m.author.kind === "agent").at(-1) ?? messages[0];
-}
-
-/**
  * Where the drafts of one press go, one group per agent session, as the
  * window's Send routes the comments it carries (packages/inbox/sendTargets.ts
  * `routeSendAnnotations`): a comment on an agent's message, and a reply or
@@ -319,7 +300,7 @@ export const INBOX_COMMENT_THREAD_VIEW_VERSION = REVIEW_THREAD_VIEW_VERSION;
 
 /**
  * One reply under a thread in the view, with the sub-threads on its words
- * (review-threads.ts `ReviewReplyNode`): `author_name` names an agent as
+ * (review-loop-threads.ts `ReviewReplyNode`): `author_name` names an agent as
  * people read it, null for the person's; `replies` is for a source whose
  * replies nest (the document editor's `inReplyTo` chains), which the Inbox
  * never fills.

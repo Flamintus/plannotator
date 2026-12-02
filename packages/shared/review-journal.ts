@@ -3,7 +3,7 @@
  * disk, by target, as crit keeps a review in its `review.json`: the person's
  * comments, replies and sub-threads, their resolutions, the sends that carry
  * them to the agent session, and the agent's replies under them by id. The
- * rules that read it are packages/core/review-threads.ts.
+ * rules that read it are packages/core/review-loop-threads.ts.
  *
  * - One folder per review under the data directory,
  *   `reviews/<key>/journal.jsonl`. The key comes from the target alone
@@ -53,7 +53,7 @@ import {
   type ReviewSend,
   type ReviewSendMode,
   type ReviewThreadView,
-} from "@plannotator/core/review-threads";
+} from "@plannotator/core/review-loop-threads";
 import { passageOffset } from "@plannotator/core/passage";
 
 /** What a review is on, which names its journal. */
@@ -84,7 +84,7 @@ const QUOTE_MAX = 20_000;
 
 /** A refusal: `code` for a program, `message` for a person or an agent. */
 export class ReviewJournalError extends Error {
-  readonly code: "not_found" | "invalid" | "conflict" | "locked";
+  readonly code: "not_found" | "invalid" | "conflict" | "locked" | "empty";
   constructor(code: ReviewJournalError["code"], message: string) {
     super(message);
     this.name = "ReviewJournalError";
@@ -672,6 +672,8 @@ export interface ReviewSendInput {
   words?: string;
   /** A retry with the same key writes nothing and gives the first send back. */
   idempotency_key?: string;
+  /** A Finish with nothing to carry (no draft, no thread still open to name, no words) is refused (`empty`) rather than written as a round. */
+  refuse_empty?: boolean;
 }
 
 /**
@@ -719,6 +721,9 @@ export function sendReviewComments(options: ReviewJournalOptions, ref: ReviewJou
             .filter((thread) => thread.state === "open" && !carriedIds.has(thread.id) && sentTo.get(thread.reply_id) === to.session)
             .map((thread) => thread.id)
         : [];
+    if (input.refuse_empty && input.mode === "round" && carried.length === 0 && named.length === 0 && words === null) {
+      throw new ReviewJournalError("empty", "Nothing to send: no draft, no open thread to name, no words. No round was written.");
+    }
     const send: ReviewSend = {
       id,
       batch: id,

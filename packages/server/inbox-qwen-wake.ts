@@ -67,7 +67,7 @@ import type { InboxReplyCommand } from "@plannotator/shared/inbox/connection";
 import type { InboxStore } from "@plannotator/shared/inbox/store";
 import type { InboxWakeItem } from "@plannotator/core/inbox-comment-sends";
 import { stripJsonComments } from "./agent-files";
-import { commentSendWakes, recordWakeDelivery } from "./inbox-comment-send-delivery";
+import { commentSendWakes, recordWakeDelivery, wakeItemId } from "./inbox-comment-send-delivery";
 import { codexQueueMessage } from "./inbox-codex-wake";
 import type { AgentEnvironment } from "./inbox-agents";
 import { checkQwenTrust, qwenTrustHome, qwenWakeToken } from "./inbox-qwen-trust";
@@ -272,9 +272,12 @@ export function createInboxQwenWake(options: {
   /** The Plannotator data dir (the trusted-sender token is under it). */
   dataDir: string;
   /** The wake command for an item and the session it goes to (the bridge's `replyCommand`). */
-  commandOf: (item: InboxWakeItem, session: string) => InboxReplyCommand;
+  commandOf: (item: InboxMessage, session: string) => InboxReplyCommand;
+  /** A wake item that carries the person's comment sends (inbox-comment-send-delivery.ts): its command. Absent: messages only. */
+  commentCommandOf?: (item: InboxWakeItem, session: string) => InboxReplyCommand;
   /** An item not to hand at all (a steps-only Tidy wake once steps are off: the server withdraws it). */
-  skip?: (item: InboxWakeItem, session: string) => boolean;
+  skip?: (item: InboxMessage, session: string) => boolean;
+  hold?: (session: string) => boolean;
   /** The person's sent comments are on: their comment sends wait here too, one per item (inbox-comment-send-delivery.ts). */
   commentSends?: () => boolean;
   now?: () => number;
@@ -419,6 +422,7 @@ export function createInboxQwenWake(options: {
   }
   const dropClaim = (key: string) => {
     const claim = claims.get(key);
+    if (claim) store.handover.giveBack(claim.itemId, claim.session);
     if (claim?.msgId) byMsgId.delete(claim.msgId);
     claims.delete(key);
     rmSync(claimPath(key), { recursive: true, force: true });
@@ -436,6 +440,9 @@ export function createInboxQwenWake(options: {
   const isUncertain = (claim: Claim) => claim.state !== "delivered" && claim.state !== "sent";
 
   /** Whether the item goes to `session` through a wake: its owner's message woke, it is addressed to it, or a waking tag. */
+  /** A plain reply's command as the caller words it; one that carries comment sends by the comment sends' words. */
+  const commandFor = (item: InboxWakeItem, session: string): InboxReplyCommand =>
+    item.message && (item.sends.length === 0 || !options.commentCommandOf) ? options.commandOf(item.message, session) : options.commentCommandOf!(item, session);
   const wakesItem = (wakeItem: InboxWakeItem, session: string): boolean => {
     // The person's comment sends waiting alone (inbox-comment-send-delivery.ts).
     if (!wakeItem.message) return commentSendWakes(store, wakeItem, session, INBOX_QWEN_HOST);
@@ -694,11 +701,13 @@ export function createInboxQwenWake(options: {
     });
 
   const sendOne = async (item: InboxWakeItem, session: string, record: InboxQwenSessionRecord, controller: string): Promise<void> => {
-    const key = keyOf(item.id, session);
+    const id = wakeItemId(store, item, session);
+    const key = keyOf(id, session);
     const retry = retryAt.get(key);
     if (retry && retry.at > now()) return;
     const from = await bindReceipts();
     if (!from || stopped) return;
+    if (item.message && id === item.message.id && !store.handover.hand(item.message, session, "qwen")) return;
     try {
       mkdirSync(dir, { recursive: true });
       mkdirSync(claimPath(key));
@@ -707,11 +716,11 @@ export function createInboxQwenWake(options: {
       return;
     }
     const msgId = randomUUID();
-    const claim: Claim = { itemId: item.id, session, msgId, at: now(), state: "sent", pid: record.pid };
+    const claim: Claim = { itemId: id, session, msgId, at: now(), state: "sent", pid: record.pid };
     claims.set(key, claim);
     byMsgId.set(msgId, key);
     persist(claim);
-    const content = codexQueueMessage(options.commandOf(item, session));
+    const content = codexQueueMessage(commandFor(item, session));
     const frame = {
       msgV: 1,
       msgId,
@@ -771,9 +780,13 @@ export function createInboxQwenWake(options: {
     let waitsForComeback = false;
     for (const [session, items] of pending) {
       for (const item of items) {
-        if (!wakesItem(item, session) || options.skip?.(item, session)) continue;
-        const key = keyOf(item.id, session);
+        if (!wakesItem(item, session) || (item.message && options.skip?.(item.message, session))) continue;
+        const key = keyOf(wakeItemId(store, item, session), session);
         pendingKeys.add(key);
+        if (options.hold?.(session)) {
+          retryAt.delete(key);
+          continue;
+        }
         if (claims.has(key) || refused.has(session)) continue;
         const record = ended.has(session) ? null : recordOf(session);
         if (!record) {
