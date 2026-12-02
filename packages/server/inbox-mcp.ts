@@ -1411,7 +1411,7 @@ export function createInboxMcpServer(context: InboxMcpContext): McpServer {
           checkStepsInput(withSteps, stepsAgent(input));
         }
         // Replies under comments are checked before anything is sent too, so a message never lands without them.
-        const replies = planCommentReplies(store, (input as { comment_replies?: { comment_id: string; text: string }[] }).comment_replies, input.reply_to);
+        const replies = planCommentReplies(store, (input as { comment_replies?: { comment_id: string; text: string }[] }).comment_replies, ownMessageId(store, input.reply_to));
         // PRs that do not read are refused before anything is sent, so a message never lands without them.
         let pullRefs = input.pulls ? checkPullRefs(input.pulls, "pulls") : [];
         const branchInput = (input as { branch?: unknown }).branch;
