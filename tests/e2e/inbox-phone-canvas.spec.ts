@@ -17,7 +17,7 @@
  * the pictures, CANVAS_SHOT_PREFIX their prefix (default `after`).
  */
 
-import { chromium, devices, expect, test, webkit, type Browser, type Page } from '@playwright/test';
+import { chromium, devices, expect, test, webkit, type Browser, type Page } from './inbox-test';
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync } from 'node:fs';
 import { join, resolve } from 'node:path';
@@ -55,6 +55,7 @@ test.beforeAll(async () => {
   const env = {
     PATH: process.env.PATH ?? '',
     HOME: root,
+    PLANNOTATOR_RELAY_URL: 'http://127.0.0.1:9',
     PLANNOTATOR_DATA_DIR: dataDir,
     PLANNOTATOR_BROWSER: NO_BROWSER,
     PLANNOTATOR_INBOX_CONNECT: '0',
@@ -145,7 +146,7 @@ for (const engine of ENGINES) {
       await page.goto(`${world.url}#thread=${world.threadId}`);
       const pane = page.locator('section.ib-pane');
       const box = pane.locator('.ib-pfoot textarea');
-      const open = pane.locator('.ib-pfoot').getByRole('button', { name: /^(Reply|Edit draft)$/ });
+      const open = pane.locator('.ib-pfoot').getByRole('button', { name: /^Reply$|Edit draft$/ });
       // The other engine's words come back as a draft, and the box may open by itself: a click only while it is shut.
       await expect(box.or(open).first()).toBeVisible();
       if (!(await box.isVisible())) await open.click({ timeout: 5_000 }).catch(() => {});
@@ -154,6 +155,9 @@ for (const engine of ENGINES) {
       for (const scheme of ['dark', 'light', 'dark'] as const) {
         // The Inbox follows the system scheme by default: this is a live theme switch.
         await page.emulateMedia({ colorScheme: scheme });
+        // The page takes the scheme a moment after the system does (the root's `light` class): the canvas already
+        // equals the foot before that, in the old colours, so the colour is read only once the switch has landed.
+        await expect(page.locator('html')).toHaveClass(scheme === 'light' ? /(^|\s)light(\s|$)/ : /^(?!.*(^|\s)light(\s|$))/);
         await expectCanvasIs(page, 'section.ib-pane .ib-pfoot', scheme);
         seen.add((await paints(page, 'section.ib-pane .ib-pfoot')).surface);
       }

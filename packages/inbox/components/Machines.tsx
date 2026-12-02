@@ -2,9 +2,13 @@ import { useEffect, useRef, useState, type KeyboardEvent } from 'react';
 import { InboxApiError, inboxApi, type MachineOffer, type MachineView, type OutboxView } from '../api';
 import { shortTime } from '../format';
 import { Icon } from '../icons';
-import { machineStatus } from '../machines';
+import { machineNotice, machineStatus } from '../machines';
+import { MachineUpdateButton } from './MachineUpdate';
 import { CodeBox, CopyButton } from './ConnectPicker';
 import { UnlinkLink } from './Devices';
+import { LinkThroughRows } from './LinkThrough';
+import { errorText } from '../toastError';
+import { forgetPullMachines } from '../pulls/pullMachines';
 
 /**
  * What a refused link means, in the window's words. The server's messages
@@ -12,14 +16,14 @@ import { UnlinkLink } from './Devices';
  * are said here; anything else shows the server's own sentence.
  */
 export function linkErrorText(error: unknown): string {
-  if (!(error instanceof InboxApiError)) return error instanceof Error ? error.message : 'The link did not go through.';
+  // A fetch that never reached the Inbox (a phone on a dropped link) says so in plain words, never the browser's own.
+  if (!(error instanceof InboxApiError)) return errorText(error, 'The link did not go through.');
   if (error.code === 'validation_error') {
     if (error.message.startsWith('address:')) return "Type the other machine's address on your tailnet, like mini.tail1234.ts.net:8443.";
     if (error.message.startsWith('link:')) return 'That is not a link code. A link code starts with plannotator://link.';
     return "Paste the other machine's link code, or type its address and six digits.";
   }
   if (error.code === 'no_way_back') return 'The other machine needs a way back to this one, and Tailscale could not publish this machine. Check Tailscale here, then link again.';
-  if (error.code === 'local_only') return "Linking works only on this computer's own screen.";
   return error.message;
 }
 
@@ -28,29 +32,31 @@ function waitingText(waiting: number): string {
   return `${waiting} waiting to send`;
 }
 
-/** The line under a linked machine: its state, then the answers waiting for it. */
-function machineLine(machine: MachineView): string {
+/** The line under a linked machine: its state, what its update says when this page offers updates, then the answers waiting for it. */
+function machineLine(machine: MachineView, offersUpdates: boolean): string {
   const status = machineStatus(machine);
-  return machine.waiting > 0 ? `${status} · ${waitingText(machine.waiting)}` : status;
+  const notice = offersUpdates ? machineNotice(machine) : null;
+  const withNotice = notice ? `${status} · ${notice.line}` : status;
+  return machine.waiting > 0 ? `${withNotice} · ${waitingText(machine.waiting)}` : withNotice;
 }
 
 export interface MachinesSectionProps {
   /** Every machine the merged view knows, this one included. */
   machines: MachineView[];
-  via: 'local' | 'tailnet';
   /** After a link or an Unlink: read the machines again. */
   onChanged: () => void;
+  /** Open a machine's update dialog. Absent on a page that offers no updates. */
+  onMachineUpdate?: (machineId: string) => void;
 }
 
 /**
  * Settings → Machines: the other computers whose threads this Inbox shows.
  * Each one keeps its own Inbox; a link works both ways, over the tailnet.
  * Built like Devices → Phones: one card, a row per machine with Unlink
- * (asked twice), then the row that starts a link. Linking is local only,
- * like Pair a phone, so a code never shows on another device.
+ * (asked twice), then the row that starts a link. The owner links from this
+ * computer or from any of their own devices over the tailnet.
  */
-export function MachinesSection({ machines, via, onChanged }: MachinesSectionProps) {
-  const remote = via !== 'local';
+export function MachinesSection({ machines, onChanged, onMachineUpdate }: MachinesSectionProps) {
   const linked = machines.filter((machine) => !machine.self);
   // Why this Inbox's own door is not on the tailnet (its port held by another mapping): linked machines cannot reach it until that is fixed.
   const doorError = machines.find((machine) => machine.self)?.reason ?? null;
@@ -85,12 +91,6 @@ export function MachinesSection({ machines, via, onChanged }: MachinesSectionPro
     <section className="ib-sgroup" data-settings-machines="" aria-labelledby="ib-g-machines">
       <h2 id="ib-g-machines">Linked machines</h2>
       <p>A link works both ways, over your tailnet. Unlink removes it on both machines.</p>
-      {remote && (
-        <div className="ib-callout" data-machines-remote="">
-          <Icon name="lock" />
-          <span>You opened this page over your tailnet. Linking and Unlink work only on this computer&apos;s own screen, so a code is never shown to another device.</span>
-        </div>
-      )}
       {doorError && (
         <div className="ib-callout ib-warn" role="alert" data-machines-door-error="">
           <Icon name="warn" />
@@ -105,30 +105,33 @@ export function MachinesSection({ machines, via, onChanged }: MachinesSectionPro
             </span>
             <span className="ib-txt">
               <span className="ib-l">{machine.name}</span>
-              <span className="ib-desc">{machineLine(machine)}</span>
+              <span className="ib-desc">{machineLine(machine, !!onMachineUpdate)}</span>
             </span>
             <span className="ib-ctl">
-              {!remote && (
-                <UnlinkLink
-                  name={machine.name}
-                  warning={machine.waiting > 0 ? `${waitingText(machine.waiting)} will be lost.` : undefined}
-                  onRemove={async () => {
-                    setError(null);
-                    setUnlinkedNote(null);
-                    try {
-                      const answer = await inboxApi.unlinkMachine(machine.id);
-                      if (!answer.told) setUnlinkedNote(`Unlinked here. ${machine.name} could not be reached, so it drops the link the next time it is in touch. This computer stays reachable on your tailnet for it for up to 7 days, until it hears.`);
-                    } catch (cause) {
-                      setError(linkErrorText(cause));
-                    }
-                    onChanged();
-                  }}
-                />
-              )}
+              {onMachineUpdate && <MachineUpdateButton machine={machine} onPress={() => onMachineUpdate(machine.id)} />}
+              <UnlinkLink
+                name={machine.name}
+                // A reply draft held for it (never "waiting" in its line) is lost with the link too.
+                warning={machine.waiting + (machine.drafts_held ?? 0) > 0 ? `${waitingText(machine.waiting + (machine.drafts_held ?? 0))} will be lost.` : undefined}
+                onRemove={async () => {
+                  setError(null);
+                  setUnlinkedNote(null);
+                  try {
+                    const answer = await inboxApi.unlinkMachine(machine.id);
+                    // Its PRs this window remembered (a page open on one, a reload) are read here from now on.
+                    forgetPullMachines(machine.id);
+                    if (!answer.told) setUnlinkedNote(`Unlinked here. ${machine.name} could not be reached, so it drops the link the next time it is in touch. This computer stays reachable on your tailnet for it for up to 7 days, until it hears.`);
+                  } catch (cause) {
+                    setError(linkErrorText(cause));
+                  }
+                  onChanged();
+                }}
+              />
             </span>
           </div>
         ))}
-        {linking && !remote ? (
+        <LinkThroughRows view={machines.find((machine) => machine.self)?.link_through} onChanged={onChanged} />
+        {linking ? (
           <LinkForm
             onCancel={() => {
               setLinking(false);
@@ -161,7 +164,6 @@ export function MachinesSection({ machines, via, onChanged }: MachinesSectionPro
                 ref={linkButton}
                 type="button"
                 className={`ib-btn${linked.length === 0 ? ' ib-pri' : ''}`}
-                disabled={remote}
                 onClick={() => {
                   setJustLinked(null);
                   setUnlinkedNote(null);
@@ -185,12 +187,12 @@ export function MachinesSection({ machines, via, onChanged }: MachinesSectionPro
             </span>
           </span>
           <span className="ib-ctl">
-            <button type="button" className="ib-btn" disabled={remote || offering} onClick={() => void showOffer()} data-machine-offer-start="">
+            <button type="button" className="ib-btn" disabled={offering} onClick={() => void showOffer()} data-machine-offer-start="">
               {offer ? 'New code' : 'Show link code'}
             </button>
           </span>
         </div>
-        {offer && !remote && (
+        {offer && (
           <div className="ib-mcode" data-machine-offer="">
             {offer.tailnet_error && (
               <div className="ib-callout ib-warn" data-machine-offer-tailnet="">
@@ -255,7 +257,7 @@ function UnsentWrites({ linked }: { linked: readonly MachineView[] }) {
               </span>
               {entry.words ? (
                 <span className="ib-desc ib-held-words" dir="auto">
-                  {entry.words}
+                  {entry.words.length > UNSENT_WORDS_SHOWN ? `${entry.words.slice(0, UNSENT_WORDS_SHOWN)}…` : entry.words}
                 </span>
               ) : (
                 <span className="ib-desc">{unsentWhat(entry.route)}</span>
@@ -283,6 +285,9 @@ function UnsentWrites({ linked }: { linked: readonly MachineView[] }) {
 }
 
 /** A held write with no words, said by what it did. */
+/** At most this much of a "Not sent" line's words shows (Copy copies them all: a lost reply draft's words come whole). */
+const UNSENT_WORDS_SHOWN = 2_000;
+
 function unsentWhat(route: string): string {
   if (/\/picks$/.test(route)) return 'A pick';
   if (/\/(read|seen)$/.test(route)) return 'Mark read';

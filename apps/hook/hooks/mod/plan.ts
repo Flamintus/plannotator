@@ -3,6 +3,8 @@
  * ExitPlanMode and the `classic.PermissionRequest` answer. Pure.
  */
 
+import { isAbsolutePath } from './paths'
+
 /** Claude Code's plan-mode tool. */
 export const PLAN_TOOL = 'ExitPlanMode'
 
@@ -16,7 +18,7 @@ export const MAX_PLAN_FILE_BYTES = 2 * 1024 * 1024
  * The caller also requires a regular file within MAX_PLAN_FILE_BYTES.
  */
 export function isTrustablePlanPath(path: unknown): path is string {
-  return typeof path === 'string' && path.startsWith('/') && /\.md$/i.test(path)
+  return typeof path === 'string' && isAbsolutePath(path) && /\.md$/i.test(path)
 }
 
 /** Hash input: trailing whitespace is not a different plan. */
@@ -107,8 +109,9 @@ export function approvedPermissionDecision(toolInput: unknown, approval: Pending
 // --- Copy (what Claude reads in the denied ExitPlanMode result) -----------
 
 export function waitingDenyText(version: number, url?: string): string {
-  const where = url ? ` (${url})` : ''
-  return `Plan v${version} is open in Plannotator for the user's review${where}. It is NOT approved. Stay in plan mode and do not implement. End your turn. The user's decision will arrive as a message from the plannotator plugin. Until then you may answer questions, and you may revise the plan by calling ExitPlanMode again.`
+  // The link ends its line: a terminal links up to the next space, so a `).` after it would be part of the link.
+  const where = url ? `: ${url}\n` : '. '
+  return `Plan v${version} is open in Plannotator for the user's review${where}It is NOT approved. Stay in plan mode and do not implement. End your turn. The user's decision will arrive as a message from the plannotator plugin. Until then you may answer questions, and you may revise the plan by calling ExitPlanMode again.`
 }
 
 export function revisedDenyText(version: number): string {
@@ -139,7 +142,7 @@ export function cliLacksModPlan(stderr: string): boolean {
 
 /** Logged once per session when the CLI has no non-blocking plan review. */
 export const CLASSIC_PLAN_REVIEW_TEXT =
-  'Your plannotator CLI is older than the Plannotator plugin and has no non-blocking plan review, so plans open in the classic review, which holds this session until you decide. Update the CLI (curl -fsSL https://plannotator.ai/install.sh | bash) and start or resume a session to get non-blocking plan review.'
+  'Your plannotator CLI is older than the Plannotator plugin and has no non-blocking plan review, so plans open in the classic review, which holds this session until you decide. Update the CLI (curl -fsSL https://plannotator.ai/install.sh | bash, or on Windows irm https://plannotator.ai/install.ps1 | iex) and start or resume a session to get non-blocking plan review.'
 
 /**
  * Sent to Claude when the old CLI refused only after the ExitPlanMode call had

@@ -19,6 +19,8 @@ import {
   inboxPullStacks,
   inboxPullUrlsIn,
   type InboxPull,
+  inboxPullRefOfKey,
+  inboxPullRefOfUrl,
 } from "./inbox-pulls";
 
 let n = 0;
@@ -153,6 +155,14 @@ describe("inboxPullStacks", () => {
     expect(inboxPullStacks([feature, intoMain, above]).find((s) => s.layers.some((l) => l.number === 32))!.layers.map((l) => l.number)).toEqual([31, 32]);
   });
 
+  test("a stale main branch does not win over the forge's configured default", () => {
+    const main = pr({ number: 120, head: "rounding", base: "main", default_branch: "next" });
+    const next = pr({ number: 121, head: "rounding", base: "next", default_branch: "next" });
+    const child = pr({ number: 122, head: "rounding-tests", base: "rounding", default_branch: "next" });
+    const stack = inboxPullStacks([main, next, child]).find((s) => s.layers.includes(child))!;
+    expect(inboxPullParent(stack, child.key)?.key).toBe(next.key);
+  });
+
   test("two layers on one branch stay in one stack, by depth then number", () => {
     const low = pr({ number: 10, head: "base-work", base: "main" });
     const b = pr({ number: 12, head: "b", base: "base-work" });
@@ -183,6 +193,17 @@ describe("inboxPullStacks", () => {
   });
 });
 
+test("a stack reconnects to its open parent through five merged layers", () => {
+  const parent = pr({ number: 1, head: "chain-1" });
+  const merged = Array.from({ length: 5 }, (_, i) =>
+    pr({ number: i + 2, state: "merged", head: `chain-${i + 2}`, base: `chain-${i + 1}` }),
+  );
+  const child = pr({ number: 7, head: "chain-7", base: "chain-6" });
+  const stacks = inboxPullStacks([child, ...merged.reverse(), parent]);
+  expect(stacks.map((stack) => keys(stack.layers))).toEqual([[1, 2, 3, 4, 5, 6, 7]]);
+  expect(keys(inboxPullAncestors(stacks[0]!, child.key))).toEqual([6, 5, 4, 3, 2, 1]);
+});
+
 describe("whose move", () => {
   test("each PR's move and why", () => {
     expect(inboxPullMove(pr({ number: 1, head: "a", mine: false, requested: true, author: "tomas" }), false)).toEqual({ move: "on_you", reason: "requested" });
@@ -195,6 +216,14 @@ describe("whose move", () => {
     expect(inboxPullMove(pr({ number: 8, head: "h", checks: "failure" }), false)).toEqual({ move: "on_you", reason: "failing" });
     expect(inboxPullMove(pr({ number: 9, head: "i", reviewers: ["jun"] }), false)).toEqual({ move: "waiting", reason: "review" });
     expect(inboxPullMove(pr({ number: 10, head: "j", mine: false, author: "mara" }), false)).toEqual({ move: "waiting", reason: "others" });
+  });
+
+  test("a teammate's PR assigned to the person is on them; the person's own assigned PR goes by its own rules", () => {
+    expect(inboxPullMove(pr({ number: 11, head: "k", mine: false, assigned: true, author: "jun" }), false)).toEqual({ move: "on_you", reason: "assigned" });
+    // Asked for a review too: the request says why.
+    expect(inboxPullMove(pr({ number: 12, head: "l", mine: false, requested: true, assigned: true, author: "jun" }), false)).toEqual({ move: "on_you", reason: "requested" });
+    expect(inboxPullMove(pr({ number: 13, head: "m", assigned: true, reviewers: ["jun"] }), false)).toEqual({ move: "waiting", reason: "review" });
+    expect(inboxPullMove(pr({ number: 14, head: "n", mine: false, assigned: true, state: "draft" }), false)).toEqual({ move: "waiting", reason: "draft" });
   });
 
   test("an approved PR that conflicts with its base is not ready to land: it is on the person", () => {
@@ -238,3 +267,18 @@ test("inboxPullUrlsIn finds pull and merge request links, each once", () => {
   const text = "Ready: https://github.com/northwind/billing-svc/pull/412 and https://gitlab.com/northwind/ledger/-/merge_requests/57. Again https://github.com/northwind/billing-svc/pull/412 — not https://github.com/northwind/billing-svc/issues/3";
   expect(inboxPullUrlsIn(text)).toEqual(["https://github.com/northwind/billing-svc/pull/412", "https://gitlab.com/northwind/ledger/-/merge_requests/57"]);
 });
+
+describe("a PR's address", () => {
+  test("a forge's own addresses read back to the list's key", () => {
+    expect(inboxPullRefOfUrl("https://github.com/northwind/web-app/pull/869")?.key).toBe("github.com/northwind/web-app#869");
+    expect(inboxPullRefOfUrl("https://gitlab.com/infra/terraform/modules/-/merge_requests/61/diffs")).toMatchObject({ key: "gitlab.com/infra/terraform/modules#61:pull", platform: "gitlab" });
+  });
+
+  test("an agent-written address cannot walk out of repos/… or smuggle a query into the API call", () => {
+    for (const url of ["https://github.com/../../user/emails?x=/pull/1", "https://github.com/a/../../pull/1", "https://github.com/a/b?x=/pull/1", "https://github.com/a/./pull/1", "https://github.com/a%2f..%2f/b/pull/1"]) {
+      expect(inboxPullRefOfUrl(url)).toBeNull();
+    }
+    expect(inboxPullRefOfKey("github.com/../../user/emails#1")).toBeNull();
+  });
+});
+

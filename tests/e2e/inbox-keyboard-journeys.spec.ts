@@ -14,7 +14,7 @@
  * F is full screen for now (never saved as the view files open in); S2 also
  * takes the Full screen button, by Tab, which is a choice that is saved.
  */
-import { devices, expect, test, webkit, type Browser, type BrowserContext, type Locator, type Page } from '@playwright/test';
+import { devices, expect, test, webkit, type Browser, type BrowserContext, type Locator, type Page } from './inbox-test';
 import { mkdirSync, renameSync } from 'node:fs';
 import { join } from 'node:path';
 import { createKeyboardWorld, type KeyboardWorld } from './inbox-keyboard-world';
@@ -283,8 +283,8 @@ test('S1: deep work in one thread, a detour, and back', async () => {
   await arrowTo(rollout);
   await press('Enter');
   await at('Rollout open', { focus: row(rollout), address: addr(rollout), view: 'thread' });
-  // The six read messages are folded: the first and the last as lines, the middle ones behind "N earlier messages".
-  await expect(earlier()).toHaveText(/^\d+ earlier messages$/);
+  // The six read messages are folded: the first and the last as lines, the middle ones behind "Show N earlier".
+  await expect(earlier()).toHaveText(/^Show \d+ earlier$/);
   expect(await foldedCount()).toBeGreaterThanOrEqual(2);
 
   // N carries from the list into the thread: the first new message (7).
@@ -363,7 +363,7 @@ test('S1: deep work in one thread, a detour, and back', async () => {
   await press(']', ']', '[');
   await expect.poll(fileName).toContain(world.files.planPage);
   await focusHeld();
-  // On an HTML page the first Escape leaves Annotate for Interact (the viewer's own layer); then full screen goes.
+  // An HTML page in Annotate takes one Escape to Interact first (the viewer's own layer); then full screen goes.
   for (let i = 0; i < 3 && (await page.locator('[data-attachment-pane][data-full-view]').count()) > 0; i++) await press('Escape');
   await viewIs('side');
   await press('Escape');
@@ -699,8 +699,8 @@ test('J1: triage the list and open the newest thread', async () => {
   await viewIs('list');
   await press('End', 'Home');
   await at('End Home', { focus: row(stopped), address: addr(null), view: 'list' });
-  // No thread open: J and K move along the rows as ↓ ↑ do (the next thread there), and open nothing.
-  const second = page.locator('.ib-main .ib-lbody').locator('[data-thread-id], button.ib-band').filter({ visible: true }).nth(1);
+  // No thread open: J and K move along the threads (the next one there, past the groups' headers), and open nothing.
+  const second = page.locator('.ib-main .ib-lbody').locator('[data-thread-id]').filter({ visible: true }).nth(1);
   await press('j');
   await at('J on the list', { focus: second, address: addr(null), view: 'list' });
   await press('k', 'k');
@@ -876,7 +876,9 @@ test('J3: answer a question and send a reply; letters typed are words', async ()
   await load(`#thread=${stopped}`);
   await expect(page.locator('section.ib-pane')).toBeVisible();
   await press('n');
-  await tabTo(questionChoice(0));
+  // N does nothing in a one-message thread, so the Tab walk starts at the top of the page: Skip to the
+  // list (approval "inbox-keyboard-keys-2026-11-07", item 6), the sidebar, the list, then the thread.
+  await tabTo(questionChoice(0), { max: 60 });
   await press('ArrowDown');
   await press('Space');
   await expect(questionChoice(1)).toBeChecked();
@@ -933,6 +935,9 @@ test('J5: jump with G, and come back', async () => {
 test('J6: Decide mode stays its own', async () => {
   await load();
   const decidedIn = await openDecide(world.threads.stopped);
+  // The card is the thread's own question card, and focus opens on its prompt.
+  const card = decide().locator('[data-decision-card]');
+  await expect(decide().locator('[data-decision-question] [data-question-part="prompt"]')).toBeFocused();
   const entries = await page.evaluate(() => history.length);
   const before = hash();
   const unread = () => row(decidedIn).evaluate((el) => el.classList.contains('ib-u'));
@@ -944,20 +949,25 @@ test('J6: Decide mode stays its own', async () => {
   await expect(map()).toHaveCount(0);
   await expect(page.locator('dialog[data-search-palette]')).toBeHidden();
   expect(hash()).toBe(before);
-  await tabTo(decide().getByRole('radio').first());
+  const shown = await card.getAttribute('data-decision-card');
+  const key = await card.locator('fieldset[data-question-key]').getAttribute('data-question-key');
+  const choice = decide().getByRole('radio').first();
+  await tabTo(choice);
   await press('Space');
-  // The answer stamps the card, then Decide moves to the next one and puts focus on its question: let it land
-  // before Escape, so the move does not take focus from where Escape puts it.
-  await expect(decide().locator('[data-decision-prompt]')).toBeFocused();
+  // A pick by the keyboard answers the card and stays on it (only a click or a tap moves on): focus stays on the
+  // choice, past the time a stamp would take to leave.
+  await expect(choice).toBeChecked();
+  await page.waitForTimeout(600);
+  await expect(card).toHaveAttribute('data-decision-card', shown!);
+  await expect(choice).toBeFocused();
+  // Escape closes at once: nothing is asked, nothing is sent.
   await press('Escape');
-  await expect(decide().locator('[data-decision-confirm]')).toBeVisible();
-  await press('Escape');
-  await expect(decide().locator('[data-decision-close]')).toBeFocused();
-  await press('Escape');
-  await tabTo(decide().locator('[data-decision-keep-draft]'));
-  await press('Enter');
   await expect(decide()).toBeHidden();
   await at('Decide closed', { focus: questionsButton(), address: addr(decidedIn), view: 'thread' });
+  // The answer waits as a draft on the thread's own card.
+  const threadCard = page.locator(`section.ib-pane fieldset[data-question-key="${key}"]`);
+  await expect(threadCard.locator('input[data-question-control]').first()).toBeChecked();
+  await expect(threadCard.locator('[data-question-tag]', { hasText: 'Draft' })).toBeVisible();
   expect(await page.evaluate(() => history.length), 'Decide adds no history: Back never reopens it').toBe(entries);
 });
 
@@ -998,10 +1008,14 @@ test('J7: the shortcut map, from anywhere', async () => {
   await expect(map()).toHaveCount(0);
   await press('Escape');
 
-  // The keyboard button beside light and dark, and Show keys on buttons in the map's foot.
-  const button = page.locator('[data-shortcut-map-button]');
+  // Keyboard shortcuts in the "?" (Help) menu beside light and dark, and Show keys on buttons in the map's foot.
+  const button = page.locator('[data-help-button]');
   const beforeButton = await page.evaluate(() => history.length);
   await tabTo(button);
+  await press('Enter');
+  const item = page.locator('[data-help-menu] [data-help-item="shortcuts"]');
+  for (let i = 0; i < 4 && !(await item.evaluate((el) => el === document.activeElement)); i++) await press('ArrowDown');
+  await expect(item).toBeFocused();
   await press('Enter');
   await expect(map()).toBeVisible();
   await tabTo(map().locator('[data-map-hints]'));
@@ -1010,7 +1024,7 @@ test('J7: the shortcut map, from anywhere', async () => {
   await press('Escape');
   await at('map closed', { focus: button, address: addr(checkout), view: 'thread' });
   await expect(keycaps()).toHaveCount(0);
-  expect(await page.evaluate(() => history.length), 'the map from its button adds no history').toBe(beforeButton);
+  expect(await page.evaluate(() => history.length), 'the map from the Help menu adds no history').toBe(beforeButton);
 });
 
 test('J8: Settings, both shortcut settings, and the keys honour them', async () => {
@@ -1103,7 +1117,6 @@ async function singleKeysDoNothing(p: Page): Promise<void> {
     await expect(p.locator('dialog[data-search-palette][open]'), `${where}: no search`).toHaveCount(0);
     await expect(p.locator('[data-toast-undo]'), `${where}: no toast (E, Z)`).toHaveCount(0);
     await expect(p.locator('kbd[data-shortcut-hint]').filter({ visible: true }), `${where}: no keycaps`).toHaveCount(0);
-    await expect(p.locator('[data-shortcut-map-button]').filter({ visible: true }), `${where}: no keyboard button`).toHaveCount(0);
   };
   await p.goto(world.url);
   await expect(p.locator('[data-thread-id]').filter({ visible: true }).first()).toBeVisible();
@@ -1144,11 +1157,27 @@ async function singleKeysDoNothing(p: Page): Promise<void> {
   await expect(map).toHaveCount(0);
 }
 
-test('a touch phone (WebKit, iPhone 15): no keycaps, no keyboard button, and no single key acts but ?, in the list or a thread', async () => {
+/** The phone layout's sidebar sheet: its Help sheet has no Keyboard shortcuts row (the keyboard button it never drew). */
+async function phoneHelpHasNoShortcuts(p: Page, where: string): Promise<void> {
+  await p.goto(world.url);
+  await expect(p.locator('.ib-main .ib-lbody [data-thread-id]').filter({ visible: true }).first()).toBeVisible();
+  await p.locator('.ib-lhead .ib-sb-trigger').click();
+  const sheet = p.locator('.ib-sb-sheet');
+  await sheet.locator('[data-help-button]').click();
+  const help = p.locator('[data-help-menu]');
+  await expect(help.locator('[data-help-item="feedback"]'), `${where}: the Help sheet is open`).toBeVisible();
+  await expect(help.locator('[data-help-item="shortcuts"]'), `${where}: no Keyboard shortcuts in the Help sheet`).toHaveCount(0);
+  await p.keyboard.press('Escape');
+  await expect(help).toHaveCount(0);
+}
+
+test('a touch phone (WebKit, iPhone 15): no keycaps, no Keyboard shortcuts in the Help sheet, and no single key acts but ?, in the list or a thread', async () => {
   const own: Browser = await webkit.launch({ args: [] });
   try {
     const phoneContext = await own.newContext({ ...devices['iPhone 15'] });
-    await singleKeysDoNothing(await phoneContext.newPage());
+    const phonePage = await phoneContext.newPage();
+    await singleKeysDoNothing(phonePage);
+    await phoneHelpHasNoShortcuts(phonePage, 'a touch phone');
     await phoneContext.close();
   } finally {
     await own.close();
@@ -1175,9 +1204,8 @@ test('a desktop window narrower than 768 px keeps every single key (the phone la
     await p.goto(`${world.url}#thread=${checkout}`);
     await expect(p.locator('section.ib-pane')).toBeVisible();
     await p.locator('section.ib-pane h2.ib-subject').focus();
-    // No keycaps and no keyboard button: the phone layout draws none.
+    // No keycaps: the phone layout draws none (its Help sheet has no Keyboard shortcuts: checked at the end).
     await expect(p.locator('kbd[data-shortcut-hint]').filter({ visible: true })).toHaveCount(0);
-    await expect(p.locator('[data-shortcut-map-button]').filter({ visible: true })).toHaveCount(0);
     // O opens a file, ] steps to the next.
     await p.keyboard.press('o');
     const file = p.locator('[data-attachment-pane]').filter({ visible: true });
@@ -1213,6 +1241,8 @@ test('a desktop window narrower than 768 px keeps every single key (the phone la
     await p.keyboard.press('Escape');
     await expect.poll(() => new URL(p.url()).hash).toBe('');
     await expect(p.locator('.ib-main .ib-lbody [data-thread-id]').filter({ visible: true }).first()).toBeVisible();
+    // The phone layout: no Keyboard shortcuts row in the Help sheet (the keys still work: `?` above).
+    await phoneHelpHasNoShortcuts(p, 'a narrow window');
   } finally {
     await narrow.close();
   }
