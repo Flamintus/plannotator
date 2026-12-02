@@ -42,6 +42,8 @@ export function withSavedQuestions(model: HeldThread, messageId: string, questio
 export function recordMovesFiles(model: HeldThread, event: InboxEvent): boolean {
   const thread = model.thread;
   if (event.kind === 'annotation') return event.annotation.thread_id === thread.thread_id;
+  // An agent's reply under a sent comment (experimental "persistent-comments"): the thread's files list it.
+  if (event.kind === 'comment_reply') return event.thread_id === thread.thread_id;
   if (event.kind !== 'message' || event.message.thread_id !== thread.thread_id) return false;
   const record = event.message;
   if (event.first) return (record.attachments?.length ?? 0) === 0 && (record.inline_images?.length ?? 0) === 0;
