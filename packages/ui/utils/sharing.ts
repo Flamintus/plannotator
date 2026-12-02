@@ -16,10 +16,10 @@ import { encrypt, decrypt } from '@plannotator/core/crypto';
 // Image in shareable format: plain string (old) or [path, name] tuple (new)
 type ShareableImage = string | [string, string];
 
-// Minimal shareable annotation format: [type, originalText, text?, author?, images?, quickLabel?]
+// Minimal shareable annotation format: [type, originalText, text?, author?, images?, quickLabel?, quickLabelTip?]
 export type ShareableAnnotation =
   | ['D', string, string | null, ShareableImage[]?]                    // Deletion: type, original, author, images
-  | ['C', string, string, string | null, ShareableImage[]?, (1)?]      // Comment: type, original, comment, author, images, isQuickLabel
+  | ['C', string, string, string | null, ShareableImage[]?, (1)?, string?] // Comment: type, original, comment, author, images, isQuickLabel, quickLabelTip (a label's tip; older links end before it)
   | ['G', string, string | null, ShareableImage[]?];                   // Global Comment: type, comment, author, images
 
 export interface SharePayload {
@@ -51,7 +51,7 @@ export function shareableDocumentMarkdown(
   renderAs: DocumentRenderAs | undefined,
 ): string {
   if (!isDiagramRenderKind(renderAs) || markdown === '') return markdown;
-  const language = renderAs === 'graphviz' ? 'dot' : 'mermaid';
+  const language = renderAs === 'graphviz' ? 'dot' : renderAs;
   // A diagram source can itself contain a ``` run only in a comment/label;
   // a four-backtick fence keeps such a body intact.
   const fence = markdown.includes('```') ? '````' : '```';
@@ -103,6 +103,11 @@ export function toShareable(annotations: Annotation[]): ShareableAnnotation[] {
 
     // COMMENT
     if (ann.isQuickLabel) {
+      // The tip rides an optional 7th slot: readers that predate it stop at
+      // the flag, and a label without a tip encodes exactly as before.
+      if (ann.quickLabelTip) {
+        return ['C', ann.originalText, ann.text || '', author, images ?? undefined, 1, ann.quickLabelTip] as ShareableAnnotation;
+      }
       return ['C', ann.originalText, ann.text || '', author, images ?? undefined, 1] as ShareableAnnotation;
     }
     return ['C', ann.originalText, ann.text || '', author, images] as ShareableAnnotation;
@@ -153,6 +158,8 @@ export function fromShareable(data: ShareableAnnotation[], diffContexts?: (strin
     const rawImages = type === 'D' ? item[3] as ShareableImage[] | undefined : item[4] as ShareableImage[] | undefined;
     // Comment annotations may have isQuickLabel flag at index 5
     const isQuickLabel = type === 'C' && item.length > 5 && item[5] === 1 ? true : undefined;
+    // ...and its tip at index 6 (links made before the tip was shared end at 5)
+    const quickLabelTip = isQuickLabel && typeof item[6] === 'string' && item[6] ? item[6] : undefined;
 
     return {
       id: `shared-${index}-${Date.now()}`,
@@ -166,6 +173,7 @@ export function fromShareable(data: ShareableAnnotation[], diffContexts?: (strin
       author: author || undefined,
       images: parseShareableImages(rawImages),
       ...(isQuickLabel ? { isQuickLabel } : {}),
+      ...(quickLabelTip ? { quickLabelTip } : {}),
       ...(diffContexts?.[index] ? { diffContext: diffContexts[index] as Annotation['diffContext'] } : {}),
       ...(sources?.[index] ? { source: sources[index] } : {}),
       // startMeta/endMeta will be set by web-highlighter
@@ -212,12 +220,20 @@ export async function generateShareUrl(
 }
 
 /**
+ * A share link's payload, key or paste origin (base64url, no padding) without the punctuation a sentence put
+ * after the link (`…#key=abc).`, a terminal that linkified up to the next space). base64url never ends with one.
+ */
+export function shareFragmentValue(value: string): string {
+  return /^[A-Za-z0-9_-]+[).,;:\]>"']+$/.test(value) ? value.replace(/[).,;:\]>"']+$/, '') : value;
+}
+
+/**
  * Parse a share URL hash and return the payload
  * Returns null if no valid hash or parsing fails
  */
 export async function parseShareHash(): Promise<SharePayload | null> {
   const raw = window.location.hash.slice(1); // Remove leading #
-  const hash = raw.split('?')[0]; // Strip callback params (?cb=...&ct=...)
+  const hash = shareFragmentValue(raw.split('?')[0]); // Strip callback params (?cb=...&ct=...)
 
   if (!hash) {
     return null;

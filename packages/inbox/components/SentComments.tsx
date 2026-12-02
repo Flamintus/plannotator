@@ -70,9 +70,10 @@ export function useSentFileComments(input: {
   isCode: boolean;
   /** The file's text as shown, and a key that changes with each read of it. */
   view: { text: string; key: string } | null;
-  setUnanchored: (ids: ReadonlySet<string>) => void;
+  /** The pane's Unanchored set takes what one reporter tried and could not place (unanchoredSet.ts). */
+  report: (found: UnanchoredReport) => void;
 }) {
-  const { sent, drafts, path, version, isCode, view, setUnanchored } = input;
+  const { sent, drafts, path, version, isCode, view, report } = input;
   const sentRecords = sent?.records;
   const fileRecords = useMemo(
     () => [...drafts, ...(sentRecords ?? NO_RECORDS)].filter((r) => r.path === path && r.version === version),
@@ -127,7 +128,7 @@ export function useSentFileComments(input: {
   const reportUnanchored = useCallback(
     (attempted: readonly string[], ids: Iterable<string>) => {
       const lost = new Set(ids);
-      setUnanchored(lost);
+      report({ attempted, unanchored: [...lost] });
       const { sent: now, sentIds: ofSent, viewKey } = latest.current;
       if (!now) return;
       if (reported.current.key !== viewKey) reported.current = { key: viewKey, ids: new Set() };
@@ -136,7 +137,7 @@ export function useSentFileComments(input: {
       for (const id of fresh) reported.current.ids.add(id);
       now.onUnanchoredReport({ attempted: fresh, unanchored: fresh.filter((id) => lost.has(id)) });
     },
-    [setUnanchored],
+    [report],
   );
 
   return { sentHere, sentIds, annotations, ownAnnotations, withSentRound, withSentParts, reportUnanchored };

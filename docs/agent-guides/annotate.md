@@ -10,9 +10,12 @@ Input type detected:
   .md/.mdx/.txt → file read from disk
   plain-text config/data formats (.yaml .yml .json .jsonc .json5 .toml .ini .cfg .conf .properties .csv .tsv .log .xml .env.example)
              → read from disk, shown as ONE code block in the file's language (see
-               "Config and data files" below) — not as markdown (.env itself is
-               deliberately excluded — it commonly holds secrets and annotate history
-               copies file contents; source-code extensions stay with code review)
+               "Config and data files" below) — not as markdown. A .env file
+               (.env, .env.local, …; isSecretEnvPath) opens the same way, but only by
+               its explicit path, never by name search, the folder browser or a link,
+               and its session writes nothing to the data dir (no history copy, no
+               submit record, no feedback archive); source-code extensions stay with
+               code review
              All single-file annotate reads and /api/doc document serves are capped at
              2MB (`MAX_ANNOTATABLE_FILE_BYTES` in `packages/core/annotatable.ts`) —
              larger files get a clear "File too large to annotate (max 2MB)" error.
@@ -43,6 +46,8 @@ User annotates content, provides feedback
 Send Feedback → annotations sent to agent session
 Done / Approve (gate) → positive decision recorded (see the decision control below)
 ```
+
+**Opening view.** config.json `annotateView` (`"wide"` / `"focus"` / `"edit"`) opens an annotate session in that toolbar view, once, when the document first loads; a view the document cannot use (toolbar hidden, Edit on a read-only document, Edit while a draft is offered, folders and bundles) falls back to today's default, and a click in the session wins and is never written back (see `annotateView` in [`environment.md`](environment.md)).
 
 ### AsciiDoc files
 
@@ -207,3 +212,9 @@ The advertised `appUrl` is the proxy under its LOCALHOST spelling with the targe
 **Live restore resilience:** a `find-and-mark` that resolves nothing in live mode keeps its record, seeded with unresolved placeholder targets from the durable anchor/text params, so the mutation-driven reconcile re-acquires the pin once a lazy route or data-dependent tree finishes rendering. Srcdoc restores keep the old fail-closed drop (a static document would never re-resolve).
 
 **Known limitations (documented, not bugs):** hardcoded absolute origins in the app, origin-pinned CORS to secondary APIs, and OAuth `redirect_uri` flows land outside the proxy; frame-busting apps break the wrapper; content-encoded HTML that survives the encoding strip renders without the bridge; cross-page annotation clicks do not navigate; a redirect to a DIFFERENT loopback service (another port) is passed through un-rewritten and the iframe leaves the proxy, which is why the probe refuses such targets up front. Manual smoke loop: `scripts/live-annotate-smoke.sh` (not CI).
+
+## Measured diagrams
+
+Run `plannotator diagram new checkout` to create a starter under the configured Plannotator data directory for this project. The command prints its absolute path. An explicit path such as `./checkout.diagram.json` creates the file there. Keep its top-level ID and its part IDs when revising it.
+
+Open the source with `plannotator annotate checkout.diagram.json`. Select a panel, boundary, section, or connection to inspect its references or leave a numbered comment. Submit feedback through Annotate as usual. A self-contained `plannotator-diagram` fenced block uses the same canvas in a plan. For a static SVG, run `plannotator diagram render checkout.diagram.json -o checkout.svg`.

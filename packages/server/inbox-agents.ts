@@ -9,7 +9,7 @@
  * `<this CLI> inbox mcp`:
  *
  *  - through the agent's own `mcp add` command where it has one (Codex,
- *    Gemini CLI, Windsurf/Devin, Amp, Cline, Pi without Plannotator's
+ *    Gemini CLI, Devin Desktop and Devin CLI, Amp, Cline, Pi without Plannotator's
  *    extension), so Plannotator never edits TOML or JSONC itself;
  *  - else as one key in a plain-JSON file, after a strict parse (Cursor,
  *    Kiro, the Claude desktop app);
@@ -31,18 +31,34 @@
  * CLIs; the real agent CLIs are never run by a test.
  */
 
-import { accessSync, constants as fsConstants, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync } from "node:fs";
+import { accessSync, closeSync, constants as fsConstants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, realpathSync, rmSync, statSync, unlinkSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { spawn as spawnChild } from "node:child_process";
-import { basename, isAbsolute, join, resolve, sep } from "node:path";
+import { StringDecoder } from "node:string_decoder";
+import { basename, isAbsolute, join, resolve, sep, win32 } from "node:path";
 import { cutText } from "@plannotator/core/inbox-questions";
+import { killWindowsProcessTree, planAgentJobSpawn } from "@plannotator/ai/providers/command-path";
+import { envPathOf, foldEnvPath } from "./env-path";
 import {
+  CLAUDE_CODE_MOD_MIN_VERSION,
+  claudeCodeTooOldForMod,
   INBOX_AGENT_IDS,
   INBOX_AGENT_LABELS,
+  INBOX_ANTIGRAVITY_DATA_DIRS,
+  OMP_LOCAL_BUILD_REASON,
   inboxAgentList,
   inboxElsewhereText,
+  inboxGrantText,
+  inboxInstalledText,
+  inboxInstallingText,
   type InboxAgentId,
   type InboxConnectReport,
+  INBOX_MUSE_BIN,
+  INBOX_MUSE_CONFIG_FOLDER,
+  INBOX_MUSE_SETTINGS_FILE,
+  INBOX_MUSE_SETTINGS_SEED,
+  museMcpEntry,
+  museMcpKey,
 } from "@plannotator/core/inbox-types";
 import {
   configuredInboxTool,
@@ -51,16 +67,21 @@ import {
   parseInboxToolEnv,
   resolveClaudeCodeMod,
   resolveInboxTool,
+  resolvePiInboxTool,
   saveConfig,
   type InboxToolHost,
+  type PlannotatorConfig,
 } from "@plannotator/shared/config";
 import { inboxDir } from "@plannotator/shared/inbox/schema";
 import { qwenHome, qwenHomeIsRelative } from "@plannotator/shared/inbox/qwen-sessions";
 import { INBOX_QWEN_TRUST_ON_CONNECT, QWEN_TRUST_REVOKED_REASON, ensureQwenTrust, retryQwenRevoke, setQwenTrust, type QwenTrustOutcome } from "./inbox-qwen-trust";
 import { addJsonMember, removeJsonMember } from "./json-edit";
+import { HERMES_PLUGIN_INSTALL, HERMES_WAKE_GRANT, HERMES_WAKE_SETTING, HERMES_WAKE_UNDO_LINE } from "@plannotator/core/inbox-hermes";
+import { hermesFound, hermesPluginInstalled, hermesWakeGranted } from "./inbox-hermes";
 import {
   agentFileContains,
   describeFsError,
+  placeKey,
   readAgentFile,
   samePlace,
   stripJsonComments,
@@ -100,9 +121,19 @@ export interface AgentEnvironment {
    * Run argv with no stdin, the environment's env, killed (with its process
    * group) after `timeoutMs`, when `signal` aborts, or when this process exits.
    * `cwd`: the folder it runs in (default: this process's). `env`: variables
-   * set on top of the environment's for this run.
+   * set on top of the environment's for this run. `killGroup: false`: on the
+   * limit or exit kill only the CLI itself, never its group (launch: a call
+   * may be the one that starts the person's shared Claude supervisor).
    */
-  run(argv: readonly string[], options: { timeoutMs: number; signal?: AbortSignal; cwd?: string; env?: Readonly<Record<string, string>> }): Promise<AgentRunResult>;
+  /**
+   * `cleanEnv`: the child gets `env` alone (PATH folded in), none of this process's. `stdin`: written to the child's
+   * stdin, which is then closed (without it, stdin is ignored). `outputCap`: what is kept of each stream, in UTF-16 code units (default 64 Ki, about 64 KiB for ASCII).
+   * `stdoutFile`: stdout goes to this file (made new, 0600; a pipe when it can't be made), read once the CLI exited
+   * and then removed: a CLI that writes a long answer and exits at once can lose its end through a pipe, never a file.
+   * `termFirstMs` (POSIX, with its group): on the limit or `signal`, SIGTERM first, and SIGKILL only if it is still
+   * running this long after; the run answers once it ended. This process exiting still kills at once.
+   */
+  run(argv: readonly string[], options: { timeoutMs: number; signal?: AbortSignal; cwd?: string; env?: Readonly<Record<string, string>>; cleanEnv?: boolean; stdin?: string; outputCap?: number; killGroup?: boolean; stdoutFile?: string; termFirstMs?: number }): Promise<AgentRunResult>;
 }
 
 /** The real boundary: this process's home, environment and PATH. */
@@ -116,14 +147,39 @@ export function createAgentEnvironmentFor(input: {
   homeDir: string;
   env: Readonly<Record<string, string | undefined>>;
 }): AgentEnvironment {
-  const { env } = input;
+  const { env, platform } = input;
+  // Windows names PATH in any case (`Path`): the lookup reads it by any spelling.
+  const which = (command: string) => Bun.which(command, { PATH: envPathOf(env, platform) ?? "" });
   return {
-    platform: input.platform,
+    platform,
     homeDir: input.homeDir,
     env,
-    which: (command) => Bun.which(command, { PATH: env.PATH ?? "" }),
-    run: (argv, options) => runWithTimeout(argv, options.env ? { ...env, ...options.env } : env, options.timeoutMs, options.signal, options.cwd),
+    which,
+    run: (argv, options) => {
+      const runEnv = options.cleanEnv ? foldEnvPath({ ...options.env }, platform) : options.env ? foldEnvPath({ ...env, ...options.env }, platform) : env;
+      const shim = windowsShimOf(argv, platform, which);
+      if (shim && "refused" in shim) return Promise.resolve({ exitCode: 127, timedOut: false, stdout: "", stderr: shim.refused });
+      return spawnRun(shim ? shim.argv : argv, runEnv, options.timeoutMs, options.signal, options.cwd, false, options.killGroup ?? true, shim !== null, options.stdin, options.outputCap, options.stdoutFile, options.termFirstMs);
+    },
   };
+}
+
+/**
+ * A Windows `.cmd`/`.bat` CLI (npm's `claude.cmd`): the cmd.exe argv the agent jobs use (`planAgentJobSpawn`, #2372),
+ * since a script can't be spawned without a shell. Null for an `.exe`, any other platform, or a program not found.
+ * Arguments cmd.exe would misread are refused, never passed.
+ */
+export function windowsShimOf(
+  argv: readonly string[],
+  platform: NodeJS.Platform,
+  which: (command: string) => string | null,
+  exists?: (path: string) => boolean,
+): { argv: string[] } | { refused: string } | null {
+  if (platform !== "win32" || !argv[0]) return null;
+  const find = (name: string) => (win32.isAbsolute(name) && (exists ?? existsSync)(name) ? name : which(name));
+  const plan = planAgentJobSpawn([...argv], { which: find, platform, ...(exists ? { exists } : {}) });
+  if (plan.unsafeScript) return { refused: plan.unsafeScript };
+  return plan.verbatim ? { argv: plan.command } : null;
 }
 
 /**
@@ -150,7 +206,8 @@ export function liveAgentRunCount(): number {
  * stdout open cannot hold it. On the time limit, when `signal` aborts, or when
  * this process exits first, the whole group is killed (SIGKILL), so a CLI that
  * hangs never outlives its run. A CLI that exited by itself is left alone (its
- * group may hold a daemon it started on purpose).
+ * group may hold a daemon it started on purpose). `killGroup: false` kills
+ * only the CLI itself, so a daemon it is starting survives even a time-out.
  */
 export function runWithTimeout(
   argv: readonly string[],
@@ -158,8 +215,9 @@ export function runWithTimeout(
   timeoutMs: number,
   signal?: AbortSignal,
   cwd?: string,
+  killGroup = true,
 ): Promise<AgentRunResult> {
-  return spawnRun(argv, env, timeoutMs, signal, cwd, false);
+  return spawnRun(argv, env, timeoutMs, signal, cwd, false, killGroup);
 }
 
 /**
@@ -174,6 +232,15 @@ export function runUntilExit(argv: readonly string[], env: Readonly<Record<strin
   return spawnRun(argv, env, hardLimitMs, undefined, undefined, true);
 }
 
+/**
+ * `runUntilExit` with no limit at all: never killed, however long it takes,
+ * and left to finish if this process stops. For a run that writes a login
+ * (`cswap switch`), where a kill at any moment could land mid-write.
+ */
+export function runToExit(argv: readonly string[], env: Readonly<Record<string, string | undefined>>): Promise<AgentRunResult> {
+  return spawnRun(argv, env, Number.POSITIVE_INFINITY, undefined, undefined, true);
+}
+
 function spawnRun(
   argv: readonly string[],
   env: Readonly<Record<string, string | undefined>>,
@@ -181,39 +248,83 @@ function spawnRun(
   signal: AbortSignal | undefined,
   cwd: string | undefined,
   outlivesThisProcess: boolean,
+  killGroup = true,
+  /** Windows: `argv` is a cmd.exe line already quoted (`windowsShimOf`); a kill ends its tree when `killGroup`. */
+  viaCmd = false,
+  stdin?: string,
+  outputCap = 64 * 1024,
+  stdoutFile?: string,
+  /** POSIX group runs: a stop sends SIGTERM, then SIGKILL after this long if it still runs (`AgentEnvironment.run`). */
+  termFirstMs?: number,
 ): Promise<AgentRunResult> {
-  return new Promise((done) => {
+  return new Promise((resolveRun) => {
     if (signal?.aborted) {
-      done({ exitCode: 124, timedOut: true, stdout: "", stderr: "" });
+      resolveRun({ exitCode: 124, timedOut: true, stdout: "", stderr: "" });
       return;
     }
+    // stdout into a file of its own (`stdoutFile`), when it can be made: read once the CLI exited, then removed.
+    let outFd: number | null = null;
+    if (stdoutFile !== undefined) {
+      try {
+        outFd = openSync(stdoutFile, "wx", 0o600);
+      } catch {
+        outFd = null;
+      }
+    }
+    const outFile = outFd === null ? null : stdoutFile!;
+    const done = (result: AgentRunResult) => {
+      if (outFile === null) return resolveRun(result);
+      const text = result.timedOut ? "" : readRunOutputFile(outFile, outputCap);
+      try {
+        unlinkSync(outFile);
+      } catch {
+        // Already gone.
+      }
+      resolveRun({ ...result, stdout: text });
+    };
     let child: ReturnType<typeof spawnChild>;
     try {
       child = spawnChild(argv[0]!, argv.slice(1), {
-        stdio: ["ignore", "pipe", outlivesThisProcess ? "ignore" : "pipe"],
+        stdio: [stdin === undefined ? "ignore" : "pipe", outFd ?? "pipe", outlivesThisProcess ? "ignore" : "pipe"],
         env: { ...env } as NodeJS.ProcessEnv,
         ...(cwd ? { cwd } : {}),
         detached: process.platform !== "win32",
         windowsHide: true,
+        ...(viaCmd ? { windowsVerbatimArguments: true } : {}),
       });
     } catch (error) {
+      if (outFd !== null) closeSync(outFd);
       done({ exitCode: 127, timedOut: false, stdout: "", stderr: error instanceof Error ? error.message : String(error) });
       return;
+    }
+    // The child has its own copy of the file: this one is never written through.
+    if (outFd !== null) closeSync(outFd);
+    if (stdin !== undefined && child.stdin) {
+      // A child that exits without reading it closes the pipe: that is its answer, not this process's error.
+      child.stdin.on("error", () => {});
+      child.stdin.end(stdin);
     }
     let stdout = "";
     let stderr = "";
     let settled = false;
     let exited = false;
-    const cap = (text: string) => (text.length > 64 * 1024 ? text.slice(0, 64 * 1024) : text);
-    child.stdout?.on("data", (chunk: Buffer) => (stdout = cap(stdout + chunk.toString("utf8"))));
-    child.stderr?.on("data", (chunk: Buffer) => (stderr = cap(stderr + chunk.toString("utf8"))));
+    // `outputCap` counts UTF-16 code units (string length), not bytes. Each stream is decoded across chunks, so a
+    // character split between two chunks (likely in a long output) is kept whole, never U+FFFD.
+    const cap = (text: string) => (text.length > outputCap ? text.slice(0, outputCap) : text);
+    const outText = new StringDecoder("utf8");
+    const errText = new StringDecoder("utf8");
+    child.stdout?.on("data", (chunk: Buffer) => (stdout = cap(stdout + outText.write(chunk))));
+    child.stderr?.on("data", (chunk: Buffer) => (stderr = cap(stderr + errText.write(chunk))));
+    child.stdout?.on("end", () => (stdout = cap(stdout + outText.end())));
+    child.stderr?.on("end", () => (stderr = cap(stderr + errText.end())));
     const kill = () => {
       liveRuns.delete(kill);
       // Once it exited, its pid (and group id) may name another process.
       if (exited) return;
       try {
-        if (process.platform !== "win32" && child.pid) process.kill(-child.pid, "SIGKILL");
-        else child.kill("SIGKILL");
+        if (killGroup && process.platform !== "win32" && child.pid) process.kill(-child.pid, "SIGKILL");
+        // Through cmd.exe the CLI is cmd.exe's child: its tree ends, not cmd.exe alone.
+        else if (!(viaCmd && killGroup && killWindowsProcessTree(child.pid))) child.kill("SIGKILL");
       } catch {
         try {
           child.kill("SIGKILL");
@@ -222,24 +333,42 @@ function spawnRun(
         }
       }
     };
+    const stopped: AgentRunResult = { exitCode: 124, timedOut: true, stdout: "", stderr: "" };
+    /** `termFirstMs`: SIGTERM sent to the group; this timer kills what is left. */
+    let ending: ReturnType<typeof setTimeout> | undefined;
     const stopRun = () => {
+      if (settled || ending !== undefined) return;
+      if (termFirstMs !== undefined && killGroup && process.platform !== "win32" && child.pid && !exited) {
+        try {
+          process.kill(-child.pid, "SIGTERM");
+          ending = setTimeout(() => {
+            kill();
+            finish(stopped);
+          }, termFirstMs);
+          return;
+        } catch {
+          // Its group is gone: killed as without `termFirstMs`.
+        }
+      }
       kill();
-      finish({ exitCode: 124, timedOut: true, stdout: "", stderr: "" });
+      finish(stopped);
     };
     const finish = (result: AgentRunResult) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      clearTimeout(ending);
       signal?.removeEventListener("abort", stopRun);
       liveRuns.delete(kill);
       child.stdout?.destroy();
       child.stderr?.destroy();
       done(result);
     };
-    const timer = setTimeout(stopRun, timeoutMs);
+    // No limit (`runToExit`): no timer, since setTimeout would take Infinity as 1 ms.
+    const timer = Number.isFinite(timeoutMs) ? setTimeout(stopRun, timeoutMs) : undefined;
     if (outlivesThisProcess) {
       // Not in liveRuns, and nothing here keeps this process up for it.
-      timer.unref?.();
+      timer?.unref?.();
       child.unref();
       (child.stdout as { unref?: () => void } | null)?.unref?.();
     } else {
@@ -258,9 +387,45 @@ function spawnRun(
     child.on("exit", (code, exitSignal) => {
       exited = true;
       liveRuns.delete(kill);
+      if (ending !== undefined) {
+        // It ended on the SIGTERM: what else of its group ignored it is killed now (a group id names no other
+        // process while one of its members lives; with none left, the kill finds nothing).
+        clearTimeout(ending);
+        try {
+          if (child.pid) process.kill(-child.pid, "SIGKILL");
+        } catch {
+          // Nothing left.
+        }
+        setTimeout(() => finish(stopped), 50);
+        return;
+      }
       setTimeout(() => finish({ exitCode: code ?? (exitSignal ? 128 : 1), timedOut: false, stdout, stderr }), 50);
     });
   });
+}
+
+/**
+ * A run's stdout file, as text: `outputCap` UTF-16 code units at most, read from at most 3 bytes for each (UTF-8 never
+ * takes more for one), so a huge file is never read whole. "" when it can't be read.
+ */
+function readRunOutputFile(file: string, outputCap: number): string {
+  let fd: number | null = null;
+  try {
+    fd = openSync(file, "r");
+    const buffer = Buffer.alloc(Math.min(fstatSync(fd).size, outputCap * 3));
+    let size = 0;
+    while (size < buffer.length) {
+      const n = readSync(fd, buffer, size, buffer.length - size, size);
+      if (n <= 0) break;
+      size += n;
+    }
+    const text = buffer.subarray(0, size).toString("utf8");
+    return text.length > outputCap ? text.slice(0, outputCap) : text;
+  } catch {
+    return "";
+  } finally {
+    if (fd !== null) closeSync(fd);
+  }
 }
 
 /**
@@ -315,14 +480,53 @@ export function codexHome(e: AgentEnvironment): string {
 export function claudeConfigDir(e: AgentEnvironment): string {
   return envDir(e, "CLAUDE_CONFIG_DIR") ?? join(e.homeDir, ".claude");
 }
+/**
+ * Claude Code's global config, the file it picks itself (2.1.316): `$CLAUDE_CONFIG_DIR/.claude.json` when that is set,
+ * else `~/.claude.json` (`.claude-custom-oauth.json` with `CLAUDE_CODE_CUSTOM_OAUTH_URL` set). A legacy `.config.json`
+ * in its config folder wins when it has anything in it, or is empty and writable with the usual file absent.
+ */
+export function claudeGlobalConfigPath(e: AgentEnvironment): string {
+  const usual = join(envDir(e, "CLAUDE_CONFIG_DIR") ?? e.homeDir, e.env.CLAUDE_CODE_CUSTOM_OAUTH_URL ? ".claude-custom-oauth.json" : ".claude.json");
+  const legacy = join(claudeConfigDir(e), ".config.json");
+  try {
+    const stat = statSync(legacy);
+    if (stat.isFile() && (stat.size > 0 || ((stat.mode & 0o222) !== 0 && !existsSync(usual)))) return legacy;
+  } catch {
+    // No legacy file: the usual one.
+  }
+  return usual;
+}
+
+/** The most `.claude.json` a read-only lookup reads (it holds per-project history and often passes 1 MiB). */
+export const CLAUDE_JSON_MAX_BYTES = 32 * 1024 * 1024;
 export function piAgentDir(e: AgentEnvironment): string {
   return envDir(e, "PI_CODING_AGENT_DIR") ?? join(e.homeDir, ".pi", "agent");
 }
 export function xdgConfigHome(e: AgentEnvironment): string {
   return envDir(e, "XDG_CONFIG_HOME") ?? join(e.homeDir, ".config");
 }
+export function museDir(e: AgentEnvironment): string {
+  return join(xdgConfigHome(e), INBOX_MUSE_CONFIG_FOLDER);
+}
+function museSettings(e: AgentEnvironment): string {
+  return join(museDir(e), INBOX_MUSE_SETTINGS_FILE);
+}
+function museKeys(path: string | null): string[] {
+  const read = path ? readAgentFile(path) : null;
+  if (read?.kind !== "file") return [museMcpKey(null)];
+  try {
+    return [museMcpKey(JSON.parse(read.text))];
+  } catch {
+    return [museMcpKey(null)];
+  }
+}
 export function openCodeConfigDir(e: AgentEnvironment): string {
   return envDir(e, "OPENCODE_CONFIG_DIR") ?? join(xdgConfigHome(e), "opencode");
+}
+const ANTIGRAVITY_DATA_FOLDERS = Object.values(INBOX_ANTIGRAVITY_DATA_DIRS);
+/** Antigravity's MCP file, read by the CLI, the App and the IDE alike. */
+export function antigravityMcpConfig(e: AgentEnvironment): string {
+  return join(e.homeDir, ".gemini", "config", "mcp_config.json");
 }
 /** Gemini CLI's folder: `.gemini` under `$GEMINI_CLI_HOME` when set, else under the home folder. */
 export function geminiDir(e: AgentEnvironment): string {
@@ -338,6 +542,29 @@ export function geminiDir(e: AgentEnvironment): string {
 export function qwenDir(e: AgentEnvironment): string {
   return qwenHome(e.env, e.homeDir, e.homeDir);
 }
+/**
+ * Devin's settings folder, read by the Devin CLI and by Devin Desktop's Devin Local agent alike:
+ * `$XDG_CONFIG_HOME/devin` (macOS too), `%APPDATA%\devin` on Windows, where XDG is not read.
+ */
+export function devinDir(e: AgentEnvironment): string {
+  if (e.platform === "win32") return join(envDir(e, "APPDATA") ?? join(e.homeDir, "AppData", "Roaming"), "devin");
+  return join(xdgConfigHome(e), "devin");
+}
+
+/**
+ * Devin's `plannotator-inbox`: in `mcp_config.json` from Devin CLI 3000.3 (which moves any entry left in
+ * `config.json` there when it starts), in `config.json`'s `mcpServers` before it. The file that holds it, else
+ * `mcp_config.json`.
+ */
+function devinEntry(e: AgentEnvironment, read?: RawReadOptions): { file: string; raw: RawEntry } {
+  const file = join(devinDir(e), "mcp_config.json");
+  const raw = rawJsonEntry(file, ["mcpServers"], true, read);
+  if (raw.kind !== "absent") return { file, raw };
+  const legacy = join(devinDir(e), "config.json");
+  const old = rawJsonEntry(legacy, ["mcpServers"], true, read);
+  return old.kind === "value" ? { file: legacy, raw: old } : { file, raw };
+}
+
 /** The Claude desktop app's settings folder on this platform. */
 export function claudeAppDir(e: AgentEnvironment): string {
   if (e.platform === "darwin") return join(e.homeDir, "Library", "Application Support", "Claude");
@@ -526,9 +753,13 @@ type ConnectWay =
   /** Run the agent's own `mcp add`; remove with its `mcp remove`. */
   | { kind: "cli"; bin: string; add: (command: readonly string[]) => string[]; remove: string[] }
   /** One key in a JSON file (`json`: how it is edited). */
-  | { kind: "json"; keys: readonly string[]; json?: JsonFileRules }
-  /** `inboxTool` on for Plannotator's own extension/plugin. */
-  | { kind: "tool"; host: InboxToolHost }
+  | { kind: "json"; keys: readonly string[]; json?: JsonFileRules; entry?: (command: readonly string[]) => Record<string, unknown> }
+  /**
+   * `inboxTool` on for Plannotator's own extension/plugin; `then`: the agent's own command that finishes connecting it.
+   * `piHost: "oh-my-pi"`: Plannotator's Pi extension inside Oh My Pi, whose tool is on with nothing configured
+   * (resolvePiInboxTool), so connecting it writes no `inboxTool` key (that key is Pi's too).
+   */
+  | { kind: "tool"; host: InboxToolHost; then?: ToolConnectStep; piHost?: "oh-my-pi" }
   /** Only a person can connect it; `why` says how. */
   | { kind: "manual"; why: string }
   /** Nothing to do (Claude Code). */
@@ -560,6 +791,7 @@ interface AgentSpec {
 export interface JsonFileRules {
   comments?: boolean;
   keepReadOnly?: boolean;
+  seed?: Readonly<Record<string, unknown>>;
 }
 
 const NAME = INBOX_MCP_SERVER_NAME;
@@ -578,6 +810,162 @@ export function piExtensionInstalled(e: AgentEnvironment): boolean {
   } catch {
     return false;
   }
+}
+
+/** The npm package Oh My Pi installs as Plannotator's extension (`omp plugin install`). */
+export const OMP_EXTENSION_PACKAGE = "@plannotator/pi-extension";
+/**
+ * What an extension says in its package.json (`plannotator.features`) when its `plannotator_inbox` tool is on in Oh
+ * My Pi with nothing configured. Read from the installed package, never inferred from a version number, so a
+ * release that carries the change is current whatever its number (apps/pi-extension/package.json carries it).
+ */
+export const OMP_EXTENSION_FEATURE = "omp-inbox-tool-default";
+
+/**
+ * Oh My Pi's plugin folders. First the one OMP installs into: `$XDG_DATA_HOME/omp/plugins` once `$XDG_DATA_HOME/omp`
+ * exists, on Linux and macOS only, else `~/.omp/plugins`; then, with XDG, `~/.omp/plugins` too, where OMP keeps its
+ * plugins instead when another agent dir (`PI_CODING_AGENT_DIR`) or a profile is in use (can1357/oh-my-pi
+ * packages/utils/src/dirs.ts, DirResolver and its `isDefault`). The installers read the same folders.
+ */
+export function ompPluginDirs(e: AgentEnvironment): string[] {
+  const xdg = e.platform === "linux" || e.platform === "darwin" ? envDir(e, "XDG_DATA_HOME") : null;
+  const home = join(e.homeDir, ".omp", "plugins");
+  return xdg && isDir(join(xdg, "omp")) ? [join(xdg, "omp", "plugins"), home] : [home];
+}
+
+/**
+ * Plannotator's extension as Oh My Pi installed it, read only. Null: OMP's plugin manifest (`<plugins>/package.json`
+ * dependencies) does not list it. `version` "": listed, but the package's own package.json can't be read (an install
+ * cut short: treated as not installed, so it is installed again). `pinned`: the manifest holds an exact version
+ * (`omp plugin install @plannotator/pi-extension@0.28.60`), left as it is. `local`: a local build, never installed or
+ * upgraded over, whatever its package says: `<plugins>/node_modules/@plannotator/pi-extension` is a symlink (a junction
+ * on Windows), which is all `omp plugin link <path>` and `omp plugin install <path>` write besides a lock entry, with
+ * nothing in the manifest (oh-my-pi plugins/manager.ts `link`, directory-link.ts); or the manifest holds a spec that is
+ * not an npm range or tag (a git URL). `spec` is then the link's target. `current`: its Inbox tool is on in OMP.
+ * A pin or a local build counts in any of `ompPluginDirs`; any other install only in the first, the one OMP installs into.
+ */
+export interface OmpExtension {
+  version: string;
+  spec: string;
+  pinned: boolean;
+  local: boolean;
+  current: boolean;
+  dir: string;
+}
+
+export function ompExtension(e: AgentEnvironment): OmpExtension | null {
+  const found = ompPluginDirs(e).map(ompExtensionIn);
+  return found.find((ext) => ext?.pinned || ext?.local) ?? found[0] ?? null;
+}
+
+/** Plannotator's extension in one OMP plugin folder (`ompExtension`). */
+function ompExtensionIn(dir: string): OmpExtension | null {
+  const entry = join(dir, "node_modules", ...OMP_EXTENSION_PACKAGE.split("/"));
+  const link = symlinkTarget(entry);
+  if (link !== null) return { ...ompPackageState(entry), spec: link, pinned: false, local: true, dir };
+  const manifest = readAgentFile(join(dir, "package.json"));
+  if (manifest.kind !== "file") return null;
+  let spec: unknown;
+  try {
+    const deps = (JSON.parse(manifest.text) as { dependencies?: unknown }).dependencies;
+    if (!deps || typeof deps !== "object" || !(OMP_EXTENSION_PACKAGE in deps)) return null;
+    spec = (deps as Record<string, unknown>)[OMP_EXTENSION_PACKAGE];
+  } catch {
+    return null;
+  }
+  const text = typeof spec === "string" ? spec.trim() : "";
+  const pinned = /^v?\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/.test(text);
+  const local = ompSpecIsLocal(text);
+  return { ...ompPackageState(entry), spec: text, pinned, local, dir };
+}
+
+/** The target of a symlink or junction at `path`, null when `path` is not one. */
+function symlinkTarget(path: string): string | null {
+  try {
+    if (!lstatSync(path).isSymbolicLink()) return null;
+    return readlinkSync(path);
+  } catch {
+    return null;
+  }
+}
+
+/** The installed package's version ("" when unreadable) and whether its Inbox tool is on in OMP. */
+function ompPackageState(entry: string): { version: string; current: boolean } {
+  const pkg = readAgentFile(join(entry, "package.json"));
+  if (pkg.kind !== "file") return { version: "", current: false };
+  try {
+    const parsed = JSON.parse(pkg.text) as { version?: unknown; plannotator?: { features?: unknown } };
+    const version = typeof parsed.version === "string" ? parsed.version : "";
+    const features = parsed.plannotator?.features;
+    return { version, current: version !== "" && Array.isArray(features) && features.includes(OMP_EXTENSION_FEATURE) };
+  } catch {
+    return { version: "", current: false };
+  }
+}
+
+/**
+ * Whether a manifest spec names a local build: anything that is not an npm range, version or dist-tag. Those never
+ * hold ":", "/" or "\\" and never start with "." (`link:../x`, `file:/x`, `./x`, `git+https://…`, `github:o/r`,
+ * `o/r`, `workspace:*`, an `npm:` alias), so one that does is the person's own.
+ */
+export function ompSpecIsLocal(spec: string): boolean {
+  return /[:/\\]/.test(spec) || spec.startsWith(".");
+}
+
+/** The extension's version as OMP installed it: null when not listed, "" when its package can't be read. */
+export function ompExtensionVersion(e: AgentEnvironment): string | null {
+  return ompExtension(e)?.version ?? null;
+}
+
+/** Whether Oh My Pi has an extension whose Inbox tool is on by default (installed, readable, with the feature). */
+export function ompExtensionCurrent(e: AgentEnvironment): boolean {
+  return ompExtension(e)?.current === true;
+}
+
+/**
+ * How long `omp plugin install` may take at the Inbox (it downloads the package). Run outside the connect step's
+ * total limit, off the request path (`startAgentInstall`).
+ */
+export const OMP_INSTALL_TIMEOUT_MS = 180_000;
+
+/** Why an OMP install or upgrade ran and the extension is still not current: what is actually there. */
+function ompNotDone(line: string, e: AgentEnvironment): string {
+  const ext = ompExtension(e);
+  if (!ext) return `${line} ran, but Oh My Pi's plugin folder does not list the extension`;
+  if (ext.version === "") return `${line} ran, but the extension's package in Oh My Pi's plugin folder can't be read`;
+  return `${line} ran, but Oh My Pi still has an older Plannotator extension (${ext.version})`;
+}
+
+/**
+ * Oh My Pi's way: Plannotator's Pi extension and its tool. The connect step installs the extension with OMP's own
+ * command when it is not there (or its package can't be read), or moves one without the OMP default
+ * (`omp plugin upgrade`). An exact version the person pinned in OMP, and a local build, are left as they are.
+ */
+function ompWay(e: AgentEnvironment): ConnectWay {
+  const ext = ompExtension(e);
+  // A pin is the person's whether or not its package can be read, as the installers read it.
+  const args = ext?.local || ext?.pinned ? null : !ext || ext.version === "" ? ["plugin", "install", OMP_EXTENSION_PACKAGE] : !ext.current && !ext.pinned ? ["plugin", "upgrade", OMP_EXTENSION_PACKAGE] : null;
+  const step: ToolConnectStep | null = args
+    ? { bin: "omp", args, done: ompExtensionCurrent, cwd: e.homeDir, timeoutMs: OMP_INSTALL_TIMEOUT_MS, seen: (env) => ompExtensionVersion(env), notDone: ompNotDone }
+    : null;
+  return { kind: "tool", host: "pi", piHost: "oh-my-pi", ...(step ? { then: step } : {}) };
+}
+
+/**
+ * An extension Oh My Pi keeps as the person set it: a local build (said whatever its state), or a pin too old to have
+ * its Inbox tool on there, or one whose package can't be read (still the person's pin: never installed over).
+ * `on`: its tool is on in OMP by default. Null: neither.
+ */
+function ompKept(e: AgentEnvironment): { reason: string; on: boolean } | null {
+  const ext = ompExtension(e);
+  if (ext?.local) return { reason: OMP_LOCAL_BUILD_REASON, on: ext.current };
+  if (!ext || !ext.pinned || ext.current) return null;
+  return { reason: `Plannotator's extension is pinned to ${ext.version || ext.spec.replace(/^v/, "")} in Oh My Pi, a version with its Inbox tool off there by default. omp plugin install ${OMP_EXTENSION_PACKAGE} moves it to the newest.`, on: false };
+}
+
+/** Whether a tool way's Inbox tool is on: Oh My Pi's own default, else the host's. */
+function toolWayOn(way: Extract<ConnectWay, { kind: "tool" }>, config: PlannotatorConfig, env: NodeJS.ProcessEnv): boolean {
+  return way.piHost ? resolvePiInboxTool(config, env, way.piHost) : resolveInboxTool(config, env, way.host);
 }
 
 /**
@@ -665,6 +1053,101 @@ export function dshPluginInstalled(e: AgentEnvironment): boolean {
   });
 }
 
+/** Plannotator's Cline plugin package (apps/cline-plugin). */
+export const CLINE_PLUGIN_PACKAGE = "@plannotator/cline";
+
+/** Cline's home: `$CLINE_DIR` when set, else `~/.cline` (Cline's own rule; a blank value counts as unset). */
+export function clineDir(e: AgentEnvironment): string {
+  return envDir(e, "CLINE_DIR") ?? join(e.homeDir, ".cline");
+}
+
+/** Whether a package.json (by path) names Plannotator's Cline plugin. */
+function namesClinePlugin(manifest: string): boolean {
+  const read = readAgentFile(manifest);
+  if (read.kind !== "file") return false;
+  try {
+    return (JSON.parse(read.text) as { name?: unknown }).name === CLINE_PLUGIN_PACKAGE;
+  } catch {
+    return false;
+  }
+}
+
+function listDir(path: string): string[] {
+  try {
+    return readdirSync(path);
+  } catch {
+    return [];
+  }
+}
+
+/** Whether one Cline plugins folder holds Plannotator's plugin (see clinePluginInstalled). */
+function clinePluginsFolderHasPlugin(plugins: string): boolean {
+  const installed = join(plugins, "_installed");
+  for (const kind of ["npm", "local"]) {
+    for (const id of listDir(join(installed, kind))) {
+      const root = join(installed, kind, id, "package");
+      if (namesClinePlugin(join(root, "node_modules", "@plannotator", "cline", "package.json")) || namesClinePlugin(join(root, "package.json"))) return true;
+    }
+  }
+  for (const entry of listDir(plugins)) {
+    if (entry === "_installed" || entry === "node_modules") continue;
+    const path = join(plugins, entry);
+    if (/\.(?:[cm]?js|ts)$/.test(entry)) {
+      // A plugin module copied in as a file: the built bundle names its package (it reads its own version by it).
+      const read = readAgentFile(path, 4 * 1024 * 1024);
+      if (read.kind === "file" && read.text.includes(`"${CLINE_PLUGIN_PACKAGE}"`)) return true;
+    } else if (namesClinePlugin(join(path, "package.json"))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Whether Plannotator's Cline plugin (`@plannotator/cline`) is in a Cline
+ * plugins folder: the global one (`<cline>/plugins`) or the workspace one of
+ * the folder this runs in (`<cwd>/.cline/plugins`, `cline plugin install
+ * --cwd`). In each: as `cline plugin install` writes it,
+ * `_installed/npm/<id>/package/node_modules/@plannotator/cline` for
+ * `npm:@plannotator/cline` and `_installed/local/<id>/package` for a local
+ * folder; or copied in by hand, as a module file naming the package or a
+ * folder whose package.json does. Git, official and remote installs are not
+ * looked for. Read only: Plannotator never runs cline.
+ */
+export function clinePluginInstalled(e: AgentEnvironment, cwd: string = process.cwd()): boolean {
+  const global = join(clineDir(e), "plugins");
+  const workspace = resolve(cwd, ".cline", "plugins");
+  return clinePluginsFolderHasPlugin(global) || (workspace !== global && clinePluginsFolderHasPlugin(workspace));
+}
+
+export const OPENCLAW_PLUGIN_PACKAGE = "@plannotator/openclaw";
+
+export function openclawStateDir(e: AgentEnvironment): string {
+  const explicit = envDir(e, "OPENCLAW_STATE_DIR");
+  if (explicit) return explicit;
+  const home = envDir(e, "OPENCLAW_HOME") ?? e.homeDir;
+  const profile = e.env.OPENCLAW_PROFILE?.trim().toLowerCase();
+  return join(home, profile && profile !== "default" ? `.openclaw-${profile}` : ".openclaw");
+}
+
+function namesOpenClawPlugin(manifest: string): boolean {
+  const read = readAgentFile(manifest);
+  if (read.kind !== "file") return false;
+  try {
+    return (JSON.parse(read.text) as { name?: unknown }).name === OPENCLAW_PLUGIN_PACKAGE;
+  } catch {
+    return false;
+  }
+}
+
+export function openclawPluginInstalled(e: AgentEnvironment): boolean {
+  const state = openclawStateDir(e);
+  const projects = join(state, "npm", "projects");
+  if (listDir(projects).some((project) => namesOpenClawPlugin(join(projects, project, "node_modules", "@plannotator", "openclaw", "package.json")))) return true;
+  const extensions = join(state, "extensions");
+  return listDir(extensions).some((id) => namesOpenClawPlugin(join(extensions, id, "package.json")));
+}
+
 const CLAUDE_PLUGIN_ID = /^plannotator@/;
 
 /** One Claude Code settings file, parsed (null: missing or unreadable). */
@@ -688,11 +1171,53 @@ function claudeSettingsPluginState(settings: { enabledPlugins?: unknown } | null
   return ours.length > 0 ? false : undefined;
 }
 
-/** Claude Code's settings scopes the Inbox can read, strongest first: managed, then the user's settings.local.json, then settings.json. */
-function claudeSettingsScopes(e: AgentEnvironment): { scope: "managed" | "user"; settings: { enabledPlugins?: unknown; env?: unknown } | null }[] {
+/** A Claude Code settings scope, by Claude's precedence: managed, then the project's local and shared files, then the user's. */
+export type ClaudeSettingsScope = "managed" | "local" | "project" | "user";
+
+/**
+ * Where a launch folder's Claude Code project settings are: `project`, the folder Claude starts in (its
+ * `.claude/settings.json`); `local`, the folder whose `.claude/settings.local.json` Claude reads (the repository's
+ * root, a linked worktree's main checkout, or the folder itself).
+ */
+export type ClaudeProjectSettingsDirs = { project: string; local: string };
+
+/** The most a project's Claude Code settings file may be for the Inbox to read it. */
+export const CLAUDE_PROJECT_SETTINGS_MAX_BYTES = 256 * 1024;
+
+/**
+ * One of a project's Claude Code settings files (`<dir>/.claude/<name>`), parsed, or null: missing, too big, not
+ * JSON, or a symlink (of the file or of `.claude`) that leads out of `dir`. Read only.
+ */
+function readClaudeProjectSettings(dir: string, name: string): { enabledPlugins?: unknown; env?: unknown } | null {
+  const path = join(dir, ".claude", name);
+  const inside = placeKey(dir);
+  const real = placeKey(path);
+  if (!real.startsWith(inside.endsWith(sep) ? inside : `${inside}${sep}`)) return null;
+  const read = readAgentFile(real, CLAUDE_PROJECT_SETTINGS_MAX_BYTES);
+  if (read.kind !== "file") return null;
+  try {
+    const parsed = JSON.parse(stripJsonComments(read.text)) as unknown;
+    return parsed && typeof parsed === "object" ? (parsed as { enabledPlugins?: unknown; env?: unknown }) : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Claude Code's settings scopes the Inbox can read, strongest first: managed, then (for a launch folder) the
+ * project's `settings.local.json` and `settings.json`, then the user's settings.local.json and settings.json.
+ * Without `project` (Settings → Agents, which has no folder): managed and the user's only.
+ */
+function claudeSettingsScopes(e: AgentEnvironment, project: ClaudeProjectSettingsDirs | null = null): { scope: ClaudeSettingsScope; settings: { enabledPlugins?: unknown; env?: unknown } | null }[] {
   const managed = claudeManagedSettingsPath(e);
   return [
     ...(managed ? [{ scope: "managed" as const, settings: readClaudeSettings(managed) }] : []),
+    ...(project
+      ? [
+          { scope: "local" as const, settings: readClaudeProjectSettings(project.local, "settings.local.json") },
+          { scope: "project" as const, settings: readClaudeProjectSettings(project.project, "settings.json") },
+        ]
+      : []),
     { scope: "user" as const, settings: readClaudeSettings(join(claudeConfigDir(e), "settings.local.json")) },
     { scope: "user" as const, settings: readClaudeSettings(join(claudeConfigDir(e), "settings.json")) },
   ];
@@ -701,15 +1226,57 @@ function claudeSettingsScopes(e: AgentEnvironment): { scope: "managed" | "user";
 /**
  * The plugin's state from the scopes (strongest first) and the registry: the
  * strongest scope that names it decides (managed settings turning it off win
+ * over everything; a project's true wins over the user's false, and its false
  * over the user's true), else the registry. Pure.
  */
 export function claudePluginStateFromScopes(
-  scopes: readonly { scope: "managed" | "user"; on: boolean | undefined }[],
+  scopes: readonly { scope: ClaudeSettingsScope; on: boolean | undefined }[],
   registered: boolean,
 ): { state: "enabled" | "disabled" | "absent"; managed: boolean } {
   const decided = scopes.find((scope) => scope.on !== undefined);
   if (decided) return { state: decided.on ? "enabled" : "disabled", managed: decided.scope === "managed" };
   return { state: registered ? "enabled" : "absent", managed: false };
+}
+
+/**
+ * What the person's own Claude Code setup says about permission modes, read-only (the values below only,
+ * nothing else kept), from the same sources Claude Code 2.1.314 reads:
+ * - consent: `skipDangerousModePermissionPrompt` in managed or user `settings.json`, or
+ *   `bypassPermissionsModeAccepted` in the global config (`~/.claude.json`, `$CLAUDE_CONFIG_DIR/.claude.json`).
+ *   Never a project's or a `--settings` file's (Claude says those do not count), and the Inbox never writes it.
+ * - disabled: `permissions.disableBypassPermissionsMode: "disable"` (that value only) in any settings Claude
+ *   merges: managed, the user's `settings.json`, and the launch folder's `.claude/settings{,.local}.json`
+ *   (Claude never reads `~/.claude/settings.local.json` for a session in another folder).
+ * - defaultMode: `permissions.defaultMode`, the strongest scope that sets one (managed, the folder's local and
+ *   shared settings, then the user's); a folder's `bypassPermissions` is skipped, as Claude ignores it.
+ * `folder` is the launch's folder; Settings → Agents passes none (the person's own files only).
+ */
+export function claudeBypassSetup(e: AgentEnvironment, folder: string | null = null): { consent: boolean; disabled: boolean; defaultMode: string | null } {
+  const record = (value: unknown): Record<string, unknown> => (value && typeof value === "object" ? (value as Record<string, unknown>) : {});
+  const permissions = (settings: unknown) => record(record(settings).permissions);
+  const managedPath = claudeManagedSettingsPath(e);
+  const managed = managedPath ? readClaudeSettings(managedPath) : null;
+  const user = readClaudeSettings(join(claudeConfigDir(e), "settings.json"));
+  const projectLocal = folder ? readClaudeSettings(join(folder, ".claude", "settings.local.json")) : null;
+  const project = folder ? readClaudeSettings(join(folder, ".claude", "settings.json")) : null;
+  const disabled = [managed, user, projectLocal, project].some((settings) => permissions(settings).disableBypassPermissionsMode === "disable");
+  const global = readAgentFile(claudeGlobalConfigPath(e));
+  let accepted = false;
+  if (global.kind === "file") {
+    try {
+      accepted = record(JSON.parse(global.text)).bypassPermissionsModeAccepted === true;
+    } catch {
+      accepted = false;
+    }
+  }
+  const consent = accepted || [managed, user].some((settings) => record(settings).skipDangerousModePermissionPrompt === true);
+  const modeOf = (settings: unknown, fromFolder: boolean): string | null => {
+    const mode = permissions(settings).defaultMode;
+    if (typeof mode !== "string" || mode.trim() === "") return null;
+    return fromFolder && mode.trim() === "bypassPermissions" ? null : mode.trim();
+  };
+  const defaultMode = modeOf(managed, false) ?? modeOf(projectLocal, true) ?? modeOf(project, true) ?? modeOf(user, false);
+  return { consent, disabled, defaultMode };
 }
 
 /** Claude Code's managed (enterprise) settings file, per platform. */
@@ -739,12 +1306,14 @@ function claudePluginRegistered(e: AgentEnvironment): boolean {
  * Whether Plannotator's Claude Code plugin is enabled for this user: a
  * settings scope the Inbox can see (user `settings.json` and
  * `settings.local.json`, managed settings) enables it, or Claude Code's plugin
- * registry records it and no scope turns it off. A project's own
- * `.claude/settings.json` and `claude --plugin-dir` are not visible here; the
- * window counts a live Claude Code session as connected for those.
+ * registry records it and no scope turns it off. With `project` (a launch
+ * folder's settings, see ClaudeProjectSettingsDirs) that folder's local and
+ * shared settings count too, by Claude's precedence. `claude --plugin-dir` is
+ * not visible here; the window counts a live Claude Code session as connected
+ * for that.
  */
-export function claudeCodePluginEnabled(e: AgentEnvironment): boolean {
-  return claudeCodePluginState(e) === "enabled";
+export function claudeCodePluginEnabled(e: AgentEnvironment, project: ClaudeProjectSettingsDirs | null = null): boolean {
+  return claudeCodePluginStatus(e, project).state === "enabled";
 }
 
 /**
@@ -757,8 +1326,8 @@ export function claudeCodePluginState(e: AgentEnvironment): "enabled" | "disable
 }
 
 /** claudeCodePluginState, and whether managed (enterprise) settings decided it. */
-export function claudeCodePluginStatus(e: AgentEnvironment): { state: "enabled" | "disabled" | "absent"; managed: boolean } {
-  const scopes = claudeSettingsScopes(e).map(({ scope, settings }) => ({ scope, on: claudeSettingsPluginState(settings) }));
+export function claudeCodePluginStatus(e: AgentEnvironment, project: ClaudeProjectSettingsDirs | null = null): { state: "enabled" | "disabled" | "absent"; managed: boolean } {
+  const scopes = claudeSettingsScopes(e, project).map(({ scope, settings }) => ({ scope, on: claudeSettingsPluginState(settings) }));
   return claudePluginStateFromScopes(scopes, claudePluginRegistered(e));
 }
 
@@ -874,12 +1443,8 @@ async function versionRefusal(e: AgentEnvironment, bin: string, path: string, ti
 const VERSION_ANSWER_TTL_MS = 60_000;
 const versionAnswers = new Map<string, { at: number; answer: Promise<AgentRunResult> }>();
 
-/**
- * `<path> --version`, answered once per minute for the same program (its
- * path, size and change time) and the same environment, so the connect step
- * and Qwen's trusted-sender check ask once. A run that timed out is not kept.
- */
-export function agentVersionRun(e: AgentEnvironment, path: string, options: { timeoutMs: number; signal?: AbortSignal; cwd?: string }): Promise<AgentRunResult> {
+/** The same program (its path, size, change time and inode), folder and environment: the same `--version` answer. */
+function versionAnswerKey(e: AgentEnvironment, path: string, cwd?: string): string {
   let stamp = "";
   try {
     const stat = statSync(path);
@@ -887,7 +1452,16 @@ export function agentVersionRun(e: AgentEnvironment, path: string, options: { ti
   } catch {
     // Not there: asked as it is (the run says why).
   }
-  const key = JSON.stringify([path, stamp, options.cwd ?? null, e.platform, e.homeDir, e.env]);
+  return JSON.stringify([path, stamp, cwd ?? null, e.platform, e.homeDir, e.env]);
+}
+
+/**
+ * `<path> --version`, answered once per minute for the same program (its
+ * path, size and change time) and the same environment, so the connect step
+ * and Qwen's trusted-sender check ask once. A run that timed out is not kept.
+ */
+export function agentVersionRun(e: AgentEnvironment, path: string, options: { timeoutMs: number; signal?: AbortSignal; cwd?: string }): Promise<AgentRunResult> {
+  const key = versionAnswerKey(e, path, options.cwd);
   const at = Date.now();
   for (const [old, value] of versionAnswers) if (at - value.at > VERSION_ANSWER_TTL_MS) versionAnswers.delete(old);
   const kept = versionAnswers.get(key);
@@ -902,6 +1476,8 @@ export function agentVersionRun(e: AgentEnvironment, path: string, options: { ti
 
 /** Qwen Code's settings.json: JSON with comments, edited by Plannotator itself; a read-only one is left alone. */
 const QWEN_SETTINGS_RULES: JsonFileRules = { comments: true, keepReadOnly: true };
+
+const MUSE_SETTINGS_RULES: JsonFileRules = { seed: INBOX_MUSE_SETTINGS_SEED };
 
 /**
  * Qwen Code is connected by editing its user settings.json directly, never
@@ -968,8 +1544,8 @@ export const AGENT_SPECS: readonly AgentSpec[] = [
     id: "windsurf",
     detect: (e) => !!e.which("devin"),
     way: (e, probe) => cliWay(e, "devin", (cmd) => ["mcp", "add", "-s", "user", NAME, "--", ...cmd], ["mcp", "remove", "-s", "user", NAME], INBOX_CONNECT_AGENT_TIMEOUT_MS, probe === true),
-    file: (e) => join(xdgConfigHome(e), "devin", "config.json"),
-    raw: (e, read) => rawJsonEntry(join(xdgConfigHome(e), "devin", "config.json"), ["mcpServers"], true, read),
+    file: (e) => devinEntry(e).file,
+    raw: (e, read) => devinEntry(e, read).raw,
     remove: { bin: "devin", args: ["mcp", "remove", "-s", "user", NAME] },
   },
   {
@@ -982,9 +1558,13 @@ export const AGENT_SPECS: readonly AgentSpec[] = [
   },
   {
     id: "cline",
-    detect: (e) => !!e.which("cline"),
-    // Cline CLI's `mcp add` and its config file are not verified (and a positional word can start a task), so a person adds it.
-    way: async () => ({ kind: "manual", why: "Cline's MCP command is not verified; add it in Cline's MCP settings" }),
+    detect: (e) => clinePluginInstalled(e) || !!e.which("cline"),
+    // With Plannotator's plugin: its tool, and the wake (apps/cline-plugin). Without it, Cline CLI's `mcp add` and its
+    // config file are not verified (and a positional word can start a task), so a person adds the plugin or the server.
+    way: async (e) =>
+      clinePluginInstalled(e)
+        ? { kind: "tool", host: "cline" }
+        : { kind: "manual", why: `add Plannotator's Cline plugin (cline plugin install npm:${CLINE_PLUGIN_PACKAGE}), or the server in Cline's MCP settings` },
     file: () => null,
     raw: () => null,
   },
@@ -1007,6 +1587,15 @@ export const AGENT_SPECS: readonly AgentSpec[] = [
     remove: { bin: "pi", args: ["mcp", "remove", NAME] },
   },
   {
+    // Oh My Pi: Plannotator's Pi extension, installed as an OMP plugin. Its own agent, apart from Pi (another
+    // command, another plugin folder, the tool on by default). Its sessions still reach the Inbox as Pi's.
+    id: "oh-my-pi",
+    detect: (e) => !!e.which("omp") || ompExtensionVersion(e) !== null,
+    way: async (e) => ompWay(e),
+    file: () => null,
+    raw: () => null,
+  },
+  {
     id: "opencode",
     detect: (e) => openCodePluginInstalled(e) || !!e.which("opencode") || !!e.which("opencode2"),
     // Without the plugin: opencode.json may be JSONC and per project, so a person adds it.
@@ -1023,6 +1612,42 @@ export const AGENT_SPECS: readonly AgentSpec[] = [
     way: async (e) => (dshPluginInstalled(e) ? { kind: "tool", host: "dsh" } : { kind: "manual", why: "add Plannotator's DeepSeek Harness plugin (dsh plugin --profile <profile> add @plannotator/dsh)" }),
     file: () => null,
     raw: () => null,
+  },
+  {
+    id: "muse",
+    detect: (e) => !!e.which(INBOX_MUSE_BIN) || isDir(museDir(e)),
+    way: async (e) => ({ kind: "json", keys: museKeys(museSettings(e)), json: MUSE_SETTINGS_RULES, entry: museMcpEntry }),
+    file: (e) => museSettings(e),
+    raw: (e, read) => rawJsonEntry(museSettings(e), museKeys(museSettings(e)), false, read),
+  },
+  {
+    id: "openclaw",
+    detect: (e) => openclawPluginInstalled(e) || !!e.which("openclaw") || isDir(openclawStateDir(e)),
+    way: async (e) =>
+      openclawPluginInstalled(e)
+        ? { kind: "tool", host: "openclaw" }
+        : { kind: "manual", why: `add Plannotator's OpenClaw plugin (openclaw plugins install ${OPENCLAW_PLUGIN_PACKAGE})` },
+    file: () => null,
+    raw: () => null,
+  },
+  {
+    id: "hermes",
+    detect: (e) => hermesPluginInstalled(e) || hermesFound(e),
+    way: async (e) =>
+      hermesPluginInstalled(e)
+        ? { kind: "tool", host: "hermes", then: { bin: "hermes", args: HERMES_WAKE_GRANT, done: hermesWakeGranted, setting: HERMES_WAKE_SETTING, undo: HERMES_WAKE_UNDO_LINE } }
+        : { kind: "manual", why: `add Plannotator's Hermes Agent plugin (${HERMES_PLUGIN_INSTALL})` },
+    file: () => null,
+    raw: () => null,
+  },
+  {
+    // Antigravity: the agy CLI, the App and the IDE all read one MCP file. Each product makes its own data folder
+    // under ~/.gemini at its first run. The file is plain JSON (it may be there and empty).
+    id: "antigravity",
+    detect: (e) => !!e.which("agy") || ANTIGRAVITY_DATA_FOLDERS.some((name) => isDir(join(e.homeDir, ".gemini", name))),
+    way: async () => ({ kind: "json", keys: ["mcpServers"] }),
+    file: (e) => antigravityMcpConfig(e),
+    raw: (e, read) => rawJsonEntry(antigravityMcpConfig(e), ["mcpServers"], false, read),
   },
   {
     id: "claude-app",
@@ -1061,11 +1686,12 @@ export interface JsonEntryUndo {
 type WriteOutcome = { ok: true; changed: boolean; undo?: JsonEntryUndo } | { ok: false; reason: string };
 
 /** Delete a file Plannotator created once it holds nothing but the empty containers along `keys`. */
-function deleteIfOnlyOurs(path: string, keys: readonly string[]): void {
+function deleteIfOnlyOurs(path: string, keys: readonly string[], seed: Readonly<Record<string, unknown>> = {}): void {
   const read = readAgentFile(path);
   if (read.kind !== "file") return;
   let skeleton: unknown = {};
   for (const key of [...keys].reverse()) skeleton = { [key]: skeleton };
+  skeleton = { ...seed, ...(skeleton as Record<string, unknown>) };
   try {
     if (read.text.trim() && JSON.stringify(JSON.parse(read.text)) !== JSON.stringify(skeleton)) return;
     rmSync(read.target, { force: true });
@@ -1123,8 +1749,8 @@ function undoJsonEntry(text: string, undo: JsonEntryUndo | undefined, keys: read
 export function writeJsonEntry(
   path: string,
   keys: readonly string[],
-  value: { command: string; args: string[] } | undefined,
-  ours: readonly (readonly string[])[] = value ? [[value.command, ...value.args]] : [],
+  value: Record<string, unknown> | undefined,
+  ours: readonly (readonly string[])[] = value ? [entryArgv(value) ?? []] : [],
   undo?: JsonEntryUndo,
   rules: JsonFileRules = {},
 ): WriteOutcome {
@@ -1133,6 +1759,7 @@ export function writeJsonEntry(
   if (read.kind === "refused") return { ok: false, reason: `${path} can't be edited (${read.reason})` };
   if (read.kind === "missing" && value === undefined) return { ok: true, changed: false };
   const original = read.kind === "file" ? read.text : "";
+  const start = !original.trim() && value !== undefined && rules.seed ? `${JSON.stringify(rules.seed, null, 2)}\n` : original;
   if (original.trim()) {
     let parsed: unknown;
     try {
@@ -1153,7 +1780,7 @@ export function writeJsonEntry(
       ? { ok: true as const, changed: true, text: undone }
       : value === undefined
         ? removeJsonMember(original, keys, NAME, { comments })
-        : addJsonMember(original, keys, NAME, value, { comments });
+        : addJsonMember(start, keys, NAME, value, { comments });
   if (!edit.ok) return { ok: false, reason: `${path} can't be edited without reshaping it (${edit.reason}), so Plannotator left it as it was` };
   if (!edit.changed) return { ok: true, changed: false };
   if (rules.keepReadOnly && read.kind === "file" && !writableFile(read.target, read.mode)) {
@@ -1207,6 +1834,14 @@ export interface InboxAgentsFile {
   manual_said?: Partial<Record<InboxAgentId, string>>;
   /** Each agent last said to be connected in another file than the environment names (`recorded -> now`): said once. */
   elsewhere_said?: Partial<Record<InboxAgentId, string>>;
+  /**
+   * An install the connect step ran that did not finish connecting the agent (Oh My Pi's `omp plugin install`), under
+   * which Plannotator (`version`) and with what was there (`seen`): not run again at each start until either changes,
+   * so a release npm does not carry yet is not fetched at every start. Settings' switch runs it whatever this says.
+   */
+  install_failed?: Partial<Record<InboxAgentId, { version: string; seen: string | null; reason: string }>>;
+  /** What the shared `inboxTool` key held before Settings turned an agent sharing it (Oh My Pi) off: put back on. */
+  tool_before_off?: Partial<Record<InboxAgentId, boolean | null>>;
 }
 
 export function inboxAgentsPath(dataDir: string): string {
@@ -1253,6 +1888,26 @@ export interface ConnectOptions {
    * nothing is written.
    */
   signal?: AbortSignal;
+  /** This Plannotator's version ("dev" when unknown): a failed install is tried again only under another. */
+  version?: string;
+  /** Internal: the connect step hands an install back (`installing`) to run outside its total limit. */
+  installInBackground?: boolean;
+  /**
+   * A Claude Code session has polled this Inbox since it started (live now or not: a laptop that slept, a session
+   * that ended), so the mod loads in the person's Claude Code: its version is then not asked (`claudeCodeTooOld`).
+   */
+  claudeCodeSeen?: boolean;
+  /**
+   * Where `claudeCodeTooOld` looks for `claude` and runs its `--version`: the Inbox's own server passes launch's
+   * environment (its PATH, the login shell's, Claude's install folders), so it judges the `claude` New message would
+   * start. Absent: `environment`.
+   */
+  claudeCodeVersionEnvironment?: () => AgentEnvironment | Promise<AgentEnvironment>;
+  /**
+   * `claudeCodeModRefused`'s answer, asked once for a whole read (inbox-claude-code-floor.ts): every reach and note
+   * step of that read uses it instead of asking again. Absent: asked where needed.
+   */
+  claudeCodeTooOld?: string | null;
 }
 
 function firstLine(text: string): string {
@@ -1266,13 +1921,35 @@ export function formatSeconds(ms: number): string {
   return `${Number.isInteger(seconds) ? seconds : seconds.toFixed(1)} s`;
 }
 
+/**
+ * The agent's own command that finishes connecting its tool. With `setting` and `undo`, it turns on a setting of the
+ * agent's (Hermes' wake), said once; without them, it installs Plannotator's extension (Oh My Pi), which the person's
+ * switch in Settings runs too. `cwd`: the folder it runs in. `timeoutMs`: its own time limit.
+ */
+interface ToolConnectStep {
+  bin: string;
+  args: readonly string[];
+  done: (e: AgentEnvironment) => boolean;
+  setting?: string;
+  undo?: string;
+  cwd?: string;
+  timeoutMs?: number;
+  /** An install: the version of what is there now (null: nothing), so a failure is tried again only once that changes. */
+  seen?: (e: AgentEnvironment) => string | null;
+  /** An install that ran and is still not done: what is actually there. */
+  notDone?: (line: string, e: AgentEnvironment) => string;
+}
+
+type ToolGrant = { setting: string; undo: string };
+
 type AgentOutcome =
-  | { kind: "added"; record: InboxAgentRecord }
-  | { kind: "already"; record: InboxAgentRecord | null }
+  | { kind: "added"; record: InboxAgentRecord; granted?: ToolGrant }
+  | { kind: "already"; record: InboxAgentRecord | null; granted?: ToolGrant }
   | { kind: "foreign"; record: InboxAgentRecord; path: string | null }
   | { kind: "failed"; reason: string; path: string | null }
   | { kind: "manual"; why: string }
   | { kind: "off"; record: InboxAgentRecord }
+  | { kind: "installing"; step: ToolConnectStep }
   | { kind: "none" };
 
 /** The commands that count as this CLI's entry: what it writes now, and what a record says it wrote. */
@@ -1298,16 +1975,29 @@ async function connectOne(spec: AgentSpec, options: ConnectOptions, at: string):
   if (way.kind === "tool") {
     // The env var decides (and locks the switch): nothing to write.
     if (parseInboxToolEnv(e.env as NodeJS.ProcessEnv) !== undefined) {
-      return resolveInboxTool(loadConfig(), e.env as NodeJS.ProcessEnv, way.host) ? { kind: "already", record: null } : { kind: "none" };
+      if (!toolWayOn(way, loadConfig(), e.env as NodeJS.ProcessEnv)) return { kind: "none" };
+      if (!way.then || way.then.setting || way.then.done(e)) return { kind: "already", record: null };
     }
-    const configured = configuredInboxTool(loadConfig(), way.host);
-    if (configured === true) return { kind: "already", record: { state: "found", reach: "tool", path: null, at } };
+    const configured = parseInboxToolEnv(e.env as NodeJS.ProcessEnv) !== undefined ? true : configuredInboxTool(loadConfig(), way.host);
     if (configured === false) return { kind: "off", record: { state: "off", reach: "tool", path: null, at } };
-    saveConfig({ inboxTool: inboxToolWith(loadConfig().inboxTool, { [way.host]: true }) });
-    if (configuredInboxTool(loadConfig(), way.host) !== true) {
-      return { kind: "failed", reason: "Plannotator's config.json can't be written", path: null };
+    // Oh My Pi with an extension the person keeps (a pin or a local build) whose tool is off there: not connected,
+    // said once with why; nothing is installed over it.
+    const kept = way.piHost === "oh-my-pi" && configured !== true ? ompKept(e) : null;
+    if (kept && !kept.on) return { kind: "manual", why: kept.reason };
+    // Oh My Pi's tool is on with nothing configured: nothing to write (the `pi` key would turn Pi's on too).
+    if (configured !== true && !way.piHost) {
+      saveConfig({ inboxTool: inboxToolWith(loadConfig().inboxTool, { [way.host]: true }) });
+      if (configuredInboxTool(loadConfig(), way.host) !== true) {
+        return { kind: "failed", reason: "Plannotator's config.json can't be written", path: null };
+      }
     }
-    return { kind: "added", record: { state: "added", reach: "tool", path: null, at } };
+    const step = way.then && !way.then.done(e) ? way.then : null;
+    // An install (Oh My Pi's `omp plugin install`) at an Inbox start runs outside the step's total limit.
+    if (step && !step.setting && options.installInBackground) return { kind: "installing", step };
+    const unfinished = step ? await finishToolConnect(e, step, options.agentTimeoutMs ?? step.timeoutMs ?? timeoutMs) : null;
+    if (unfinished) return { kind: "failed", reason: unfinished, path: null };
+    const granted = step?.setting && step.undo ? { granted: { setting: step.setting, undo: step.undo } } : {};
+    return configured === true ? { kind: "already", record: { state: "found", reach: "tool", path: null, at }, ...granted } : { kind: "added", record: { state: "added", reach: "tool", path: null, at }, ...granted };
   }
   const before = classify(spec.raw(e) ?? { kind: "absent" }, ourCommands(options), true);
   if (before.kind === "unreadable") {
@@ -1318,7 +2008,7 @@ async function connectOne(spec: AgentSpec, options: ConnectOptions, at: string):
   if (way.kind === "json") {
     const [cmd, ...args] = command;
     const created = readAgentFile(file!).kind === "missing";
-    const result = writeJsonEntry(file!, way.keys, { command: cmd!, args }, undefined, undefined, way.json);
+    const result = writeJsonEntry(file!, way.keys, way.entry ? way.entry(command) : { command: cmd!, args }, [command], undefined, way.json);
     if (!result.ok) return { kind: "failed", reason: result.reason.split(e.homeDir).join("~"), path: file };
     return { kind: "added", record: { state: "added", reach: "mcp", path: file, command, at, ...(result.undo ? { undo: result.undo } : {}), ...(created ? { created: true } : {}) } };
   }
@@ -1335,6 +2025,93 @@ async function connectOne(spec: AgentSpec, options: ConnectOptions, at: string):
     return { kind: "failed", reason: `${way.bin} mcp add ran, but ${displayPath(file, e)} does not have the entry`, path: file };
   }
   return { kind: "added", record: { state: "added", reach: "mcp", path: file, command, at } };
+}
+
+async function finishToolConnect(e: AgentEnvironment, then: ToolConnectStep, timeoutMs: number): Promise<string | null> {
+  const line = [then.bin, ...then.args].join(" ");
+  const bin = e.which(then.bin);
+  if (!bin) return `${then.bin} is not on PATH, so run ${line} yourself`;
+  const ran = await e.run([bin, ...then.args], { timeoutMs, ...(then.cwd ? { cwd: then.cwd } : {}) });
+  if (ran.timedOut) return `${line} did not finish within ${formatSeconds(timeoutMs)}`;
+  if (ran.exitCode !== 0) {
+    const why = firstLine(ran.stderr) || firstLine(ran.stdout);
+    return `${line} exited with code ${ran.exitCode}${why ? ` (${why})` : ""}`;
+  }
+  // An install that exits 0 counts only once the agent's own files show it (Oh My Pi's plugin manifest).
+  if (!then.setting && !then.done(e)) return then.notDone ? then.notDone(line, e) : `${line} ran, but the extension is not there`;
+  return null;
+}
+
+const agentInstalls = new Map<string, Promise<string | null>>();
+
+/** Every background install still running (tests, and an Inbox that waits before it stops). */
+export async function agentInstallsSettled(): Promise<void> {
+  await Promise.all([...agentInstalls.values()]);
+}
+
+/** Run an install as this agent's one running install (Settings' switch and Connect): nothing written here. */
+function trackAgentInstall(dataDir: string, id: InboxAgentId, run: () => Promise<string | null>): Promise<string | null> {
+  const key = `${dataDir}\0${id}`;
+  const job = run().finally(() => agentInstalls.delete(key));
+  agentInstalls.set(key, job);
+  return job;
+}
+
+/** The install running for this agent and data folder, if any. */
+function agentInstallRunning(dataDir: string, id: InboxAgentId): Promise<string | null> | undefined {
+  return agentInstalls.get(`${dataDir}\0${id}`);
+}
+
+/**
+ * Run an agent's install (Oh My Pi's `omp plugin install`) off the request path, up to its own time limit and
+ * outside the connect step's total, never two at once for one agent. When it ends, its outcome is written: the
+ * record and a "restart to load it" line, or the failure, said once and kept per Plannotator version and per what
+ * was there, so it is not run again at each start. False: one is already running.
+ */
+function startAgentInstall(id: InboxAgentId, step: ToolConnectStep, options: ConnectOptions): boolean {
+  const key = `${options.dataDir}\0${id}`;
+  if (agentInstalls.has(key)) return false;
+  const e = options.environment;
+  const seenBefore = step.seen?.(e) ?? null;
+  const version = options.version ?? "dev";
+  const scoped: AgentEnvironment = options.signal ? { ...e, run: (argv, runOptions) => e.run(argv, { ...runOptions, signal: options.signal }) } : e;
+  const job = (async (): Promise<string | null> => {
+    let reason: string | null;
+    try {
+      reason = await finishToolConnect(scoped, step, step.timeoutMs ?? INBOX_CONNECT_AGENT_TIMEOUT_MS);
+    } catch (error) {
+      reason = error instanceof Error ? error.message : String(error);
+    }
+    // The Inbox stopped: the install was cut off; the next start tries again.
+    if (options.signal?.aborted) return reason;
+    const at = (options.now ?? (() => new Date()))().toISOString();
+    const file = readInboxAgents(options.dataDir);
+    const pending = file.last_report && !file.last_report.seen ? file.last_report : null;
+    const report: InboxConnectReport & { seen?: boolean } = pending ?? { at, first: false, added: [], already: [], failed: [], foreign: [], manual: [], unfinished: [], claude_code: false };
+    if (reason === null) {
+      file.agents[id] = { state: "added", reach: "tool", path: null, at };
+      if (file.install_failed) delete file.install_failed[id];
+      if (file.failures) delete file.failures[id];
+      if (!report.added.includes(id)) report.added.push(id);
+      report.installed = [...(report.installed ?? []).filter((agent) => agent !== id), id];
+      if (!file.first_connected_at) file.first_connected_at = at;
+    } else {
+      (file.install_failed ??= {})[id] = { version, seen: seenBefore, reason };
+      const said = file.failures?.[id] === reason;
+      (file.failures ??= {})[id] = reason;
+      if (!said) report.failed = [...report.failed.filter((failure) => failure.agent !== id), { agent: id, reason, path: null }];
+      if (said && !pending) return reason;
+    }
+    file.last_report = { ...report, seen: false };
+    try {
+      writeInboxAgents(options.dataDir, file);
+    } catch {
+      // Not kept: the next start finds the extension (done) or tries again.
+    }
+    return reason;
+  })().finally(() => agentInstalls.delete(key));
+  agentInstalls.set(key, job);
+  return true;
 }
 
 /**
@@ -1354,6 +2131,8 @@ export async function connectInboxAgents(options: ConnectOptions): Promise<Inbox
   report.claude_code = claudeCodePluginEnabled(e) && claudeCodeInboxToolOn(e);
 
   const pending = AGENT_SPECS.filter((spec) => spec.id !== "claude-code" && spec.detect(e));
+  // Installs already running (a start's, or Settings'): what they write when they end is kept by this run's write.
+  const racing = pending.filter((spec) => agentInstallRunning(options.dataDir, spec.id)).map((spec) => spec.id);
   // An agent with a record is never added again by itself; an MCP entry it
   // had is checked (read only) so Settings can say it was removed outside.
   for (const spec of pending) {
@@ -1390,7 +2169,7 @@ export async function connectInboxAgents(options: ConnectOptions): Promise<Inbox
     const record = file.agents[spec.id];
     if (record?.reach !== "mcp" || record.state !== "added" || record.removed_outside_at) continue;
     const way = await spec.way(e);
-    if (way.kind !== "tool" || !resolveInboxTool(loadConfig(), e.env as NodeJS.ProcessEnv, way.host)) continue;
+    if (way.kind !== "tool" || !toolWayOn(way, loadConfig(), e.env as NodeJS.ProcessEnv)) continue;
     if ((await removeOurMcpEntry(spec.id, options, record)) === null) file.agents[spec.id] = { state: "found", reach: "tool", path: null, at };
   }
   const toConnect = pending.filter((spec) => !file.agents[spec.id]);
@@ -1401,7 +2180,7 @@ export async function connectInboxAgents(options: ConnectOptions): Promise<Inbox
   // behind (a hung CLI in its own process group would otherwise outlive us).
   const runs = new AbortController();
   const scoped: AgentEnvironment = { ...e, run: (argv, runOptions) => e.run(argv, { ...runOptions, signal: runs.signal }) };
-  const stepOptions: ConnectOptions = { ...options, environment: scoped };
+  const stepOptions: ConnectOptions = { ...options, environment: scoped, installInBackground: true };
   let timer: ReturnType<typeof setTimeout> | undefined;
   let onAbort: (() => void) | undefined;
   await Promise.race([
@@ -1432,6 +2211,8 @@ export async function connectInboxAgents(options: ConnectOptions): Promise<Inbox
 
   const failures = { ...(file.failures ?? {}) };
   const manualSaid = { ...(file.manual_said ?? {}) };
+  /** Installs started once this run's records are written, so their own write comes after. */
+  const installs: { id: InboxAgentId; step: ToolConnectStep }[] = [];
   for (const spec of toConnect) {
     const outcome = settled.get(spec.id);
     if (!outcome) {
@@ -1444,10 +2225,12 @@ export async function connectInboxAgents(options: ConnectOptions): Promise<Inbox
       case "added":
         report.added.push(spec.id);
         file.agents[spec.id] = outcome.record;
+        if (outcome.granted) (report.granted ??= []).push({ agent: spec.id, ...outcome.granted });
         break;
       case "already":
         report.already.push(spec.id);
         if (outcome.record) file.agents[spec.id] = outcome.record;
+        if (outcome.granted) (report.granted ??= []).push({ agent: spec.id, ...outcome.granted });
         break;
       case "foreign":
         report.foreign.push({ agent: spec.id, path: displayPath(outcome.path, e) });
@@ -1456,6 +2239,21 @@ export async function connectInboxAgents(options: ConnectOptions): Promise<Inbox
       case "off":
         file.agents[spec.id] = outcome.record;
         break;
+      case "installing": {
+        // Not again under the same Plannotator with the same extension there, after it failed; never two at once.
+        const failed = file.install_failed?.[spec.id];
+        const version = options.version ?? "dev";
+        const seen = outcome.step.seen?.(e) ?? null;
+        if (failed && failed.version === version && failed.seen === seen) break;
+        // Running now, or one that ended while this run waited for the others (it wrote its own outcome).
+        if (agentInstallRunning(options.dataDir, spec.id) || outcome.step.done(e)) {
+          if (!racing.includes(spec.id)) racing.push(spec.id);
+          break;
+        }
+        installs.push({ id: spec.id, step: outcome.step });
+        (report.installing ??= []).push(spec.id);
+        break;
+      }
       case "failed":
         // A lasting failure is said once; tried again every run.
         if (failures[spec.id] !== outcome.reason) report.failed.push({ agent: spec.id, reason: outcome.reason, path: displayPath(outcome.path, e) });
@@ -1500,6 +2298,26 @@ export async function connectInboxAgents(options: ConnectOptions): Promise<Inbox
     if (options.signal?.aborted) return report;
     if (retry?.kind === "failed" && !retry.repeated) (report.trust_failed ??= []).push({ agent: "qwen", reason: retry.reason });
   }
+  // An install that ended while this run worked wrote its outcome (the record, its "Installed…" line or its failure):
+  // read again and kept, never written over.
+  if (racing.length > 0) {
+    const fresh = readInboxAgents(options.dataDir);
+    const theirs = fresh.last_report && !fresh.last_report.seen ? fresh.last_report : null;
+    for (const id of racing) {
+      if (fresh.agents[id]) file.agents[id] = fresh.agents[id];
+      const failedNow = fresh.install_failed?.[id];
+      if (failedNow) (file.install_failed ??= {})[id] = failedNow;
+      else if (file.install_failed) delete file.install_failed[id];
+      if (fresh.failures?.[id]) (file.failures ??= {})[id] = fresh.failures[id];
+      if (theirs?.installed?.includes(id)) {
+        report.installed = [...(report.installed ?? []).filter((agent) => agent !== id), id];
+        if (!report.added.includes(id)) report.added.push(id);
+        report.already = report.already.filter((agent) => agent !== id);
+      }
+      const failure = theirs?.failed.find((failed) => failed.agent === id);
+      if (failure && !report.failed.some((failed) => failed.agent === id)) report.failed.push(failure);
+    }
+  }
   if (report.added.length > 0 && !file.first_connected_at) file.first_connected_at = at;
   const news =
     report.added.length > 0 ||
@@ -1507,6 +2325,8 @@ export async function connectInboxAgents(options: ConnectOptions): Promise<Inbox
     report.foreign.length > 0 ||
     (report.elsewhere?.length ?? 0) > 0 ||
     (report.trusted?.length ?? 0) > 0 ||
+    (report.granted?.length ?? 0) > 0 ||
+    (report.installed?.length ?? 0) > 0 ||
     (report.trust_failed?.length ?? 0) > 0;
   file.last_report = news ? { ...report, seen: false } : file.last_report;
   try {
@@ -1514,6 +2334,11 @@ export async function connectInboxAgents(options: ConnectOptions): Promise<Inbox
   } catch {
     // The records could not be kept: this run's adds are found again next time ("found").
   }
+  // Said as installing only when this run's install started (Settings' switch may own the one running now).
+  for (const install of installs) {
+    if (!startAgentInstall(install.id, install.step, options)) report.installing = (report.installing ?? []).filter((id) => id !== install.id);
+  }
+  if (report.installing?.length === 0) delete report.installing;
   return report;
 }
 
@@ -1532,12 +2357,16 @@ export function formatConnectReport(report: InboxConnectReport): string[] {
       lines.push(`Connected ${inboxAgentList(report.added)} to the Inbox (new on this computer).`);
     }
     if (report.added.includes("claude-app")) lines.push("Restart the Claude app to use it there.");
+    if (report.added.includes("antigravity")) lines.push("Restart the Antigravity App or IDE to use it there; a new agy session has it at once.");
   }
   if (report.trusted?.length) {
     lines.push(
       `Plannotator can now send your replies straight into any running ${inboxAgentList(report.trusted)} session, without it asking you first (Plannotator is its trusted sender). Turning it off in Settings → Agents, or plannotator uninstall, removes that.`,
     );
   }
+  for (const grant of report.granted ?? []) lines.push(inboxGrantText(grant));
+  for (const agent of report.installed ?? []) lines.push(inboxInstalledText(agent));
+  for (const agent of report.installing ?? []) lines.push(inboxInstallingText(agent));
   for (const failure of report.trust_failed ?? []) {
     lines.push(`${INBOX_AGENT_LABELS[failure.agent]} won't get your replies by itself: ${failure.reason}. Plannotator tries again at the next plannotator inbox.`);
   }
@@ -1614,7 +2443,8 @@ export function planInboxAgentRemoval(dataDir: string, e: AgentEnvironment, ourC
       // Checked as the agent's own entry is: one gone is nothing to do, one the person replaced is theirs (named
       // once, then no longer recorded); one that can't be read is tried, so the reason is said.
       const strayOurs = stray.command ? [stray.command] : record?.command ? [record.command] : [];
-      const strayRead = classify(rawJsonEntry(stray.path, strayJson!.keys, strayJson!.rules.comments === true), strayOurs, false);
+      const strayFile = jsonFileFor(spec.id, stray.path)!;
+      const strayRead = classify(rawJsonEntry(stray.path, strayFile.keys, strayFile.rules.comments === true), strayOurs, false);
       if (strayRead.kind === "absent") continue;
       if (strayRead.kind === "other") {
         skipped.push(`${label}'s "${NAME}" in ${displayPath(stray.path, e)} now runs something else (changed by hand), so it is yours`);
@@ -1625,8 +2455,8 @@ export function planInboxAgentRemoval(dataDir: string, e: AgentEnvironment, ourC
         stray: stray.path,
         describe: `MCP server ${NAME} from ${label} (${displayPath(stray.path, e)}, that entry only)`,
         apply: async () => {
-          const result = writeJsonEntry(stray.path, strayJson!.keys, undefined, strayOurs, stray.undo, strayJson!.rules);
-          if (result.ok && stray.created) deleteIfOnlyOurs(stray.path, strayJson!.keys);
+          const result = writeJsonEntry(stray.path, strayFile.keys, undefined, strayOurs, stray.undo, strayFile.rules);
+          if (result.ok && stray.created) deleteIfOnlyOurs(stray.path, strayFile.keys, strayFile.rules.seed);
           return result.ok ? null : result.reason;
         },
       });
@@ -1654,14 +2484,14 @@ export function planInboxAgentRemoval(dataDir: string, e: AgentEnvironment, ourC
     if (read && read.kind !== "ours") continue;
     const path = recordedFile(spec, e, record) ?? record.path ?? null;
     const shown = displayPath(path, e);
-    const json = jsonFileFor(spec.id);
+    const json = jsonFileFor(spec.id, path);
     if (json && path) {
       items.push({
         agent: spec.id,
         describe: `MCP server ${NAME} from ${label} (${shown}, that entry only)`,
         apply: async () => {
           const result = writeJsonEntry(path, json.keys, undefined, ours, record.undo, json.rules);
-          if (result.ok && record.created) deleteIfOnlyOurs(path, json.keys);
+          if (result.ok && record.created) deleteIfOnlyOurs(path, json.keys, json.rules.seed);
           return result.ok ? null : result.reason;
         },
       });
@@ -1690,9 +2520,10 @@ export function planInboxAgentRemoval(dataDir: string, e: AgentEnvironment, ourC
 }
 
 /** The agents whose JSON file Plannotator edits itself: where their entry is and how the file is edited. */
-function jsonFileFor(id: InboxAgentId): { keys: readonly string[]; rules: JsonFileRules } | null {
+function jsonFileFor(id: InboxAgentId, path: string | null = null): { keys: readonly string[]; rules: JsonFileRules } | null {
   if (id === "qwen") return { keys: ["mcpServers"], rules: QWEN_SETTINGS_RULES };
-  return id === "cursor" || id === "kiro" || id === "claude-app" ? { keys: ["mcpServers"], rules: {} } : null;
+  if (id === "muse") return { keys: museKeys(path), rules: MUSE_SETTINGS_RULES };
+  return id === "cursor" || id === "kiro" || id === "claude-app" || id === "antigravity" ? { keys: ["mcpServers"], rules: {} } : null;
 }
 
 /**
@@ -1709,7 +2540,7 @@ function recordedFile(spec: AgentSpec, e: AgentEnvironment, record: InboxAgentRe
 /** The recorded entry's raw value (`recordedFile`), read only. */
 function recordedRaw(spec: AgentSpec, e: AgentEnvironment, record: InboxAgentRecord | undefined): RawEntry | null {
   const path = recordedFile(spec, e, record);
-  const json = jsonFileFor(spec.id);
+  const json = jsonFileFor(spec.id, path);
   if (!json || !path || path === spec.file(e)) return spec.raw(e);
   return rawJsonEntry(path, json.keys, json.rules.comments === true);
 }
@@ -1751,9 +2582,6 @@ export function claudeCodeMcpEntry(e: AgentEnvironment, ours: readonly (readonly
   // .claude.json holds Claude Code's per-project history and often passes 1 MiB; this read only looks.
   return classify(rawJsonEntry(claudeCodeMcpPath(e), ["mcpServers"], false, read), ours, true);
 }
-
-/** The most `.claude.json` the read-only MCP lookup reads. */
-const CLAUDE_JSON_MAX_BYTES = 32 * 1024 * 1024;
 
 /** Claude Code reaches the Inbox through Plannotator's plugin (its mod registers the tool); without the plugin only a person can connect it. */
 function claudeCodeWay(e: AgentEnvironment): ConnectWay {
@@ -1798,10 +2626,12 @@ export async function inboxAgentReach(id: InboxAgentId, options: ConnectOptions)
   const record = readInboxAgents(options.dataDir).agents[id];
   // Where its recorded entry is (`QWEN_HOME` may name another file now): that is what Settings shows and switches.
   const path = displayPath(recordedFile(spec, e, record), e);
-  // Claude Code connected by hand through MCP, where the plugin gives it no tool (not installed, disabled, or its mod off):
-  // it reaches the Inbox (without the wake). Checked before the agent is called off.
-  if (id === "claude-code" && (way.kind === "manual" || !claudeCodeModOn(e)) && claudeCodeMcpEntry(e, ourCommands(options, record)).kind === "ours") {
-    return { kind: "mcp", on: true, state: "connected", path: displayPath(join(envDir(e, "CLAUDE_CONFIG_DIR") ?? e.homeDir, ".claude.json"), e), locked: false, reason: null };
+  // Claude Code too old to load the plugin's mod (asked only where the plugin would otherwise give it the tool).
+  const tooOld = id === "claude-code" ? await claudeCodeModRefused(options) : null;
+  // Claude Code connected by hand through MCP, where the plugin gives it no tool (not installed, disabled, its mod off, or
+  // a Claude Code too old for the mod): it reaches the Inbox (without the wake). Checked before the agent is called off.
+  if (id === "claude-code" && (way.kind === "manual" || !claudeCodeModOn(e) || tooOld) && claudeCodeMcpEntry(e, ourCommands(options, record)).kind === "ours") {
+    return { kind: "mcp", on: true, state: "connected", path: displayPath(claudeCodeMcpPath(e), e), locked: false, reason: null };
   }
   // Connected in another file than the environment names (`QWEN_HOME` differs): off here, the switch moves it.
   if (record && recordedElsewhere(spec, e, record)) {
@@ -1812,8 +2642,21 @@ export async function inboxAgentReach(id: InboxAgentId, options: ConnectOptions)
     const locked = parseInboxToolEnv(e.env as NodeJS.ProcessEnv) !== undefined;
     // Claude Code's tool comes from the plugin's mod: with the mod off it has none, whatever inboxTool says.
     const modOff = way.host === "claude-code" && !claudeCodeModOn(e);
-    const on = !modOff && resolveInboxTool(loadConfig(), e.env as NodeJS.ProcessEnv, way.host);
-    return { kind: "tool", on, state: on ? "connected" : "off", path: null, locked, reason: modOff ? CLAUDE_CODE_MOD_OFF_REASON : null };
+    // A Claude Code too old to load the mod's module has none either, and nothing here can turn it on: not connected, and why.
+    if (tooOld) return { kind: "tool", on: false, state: "not_connected", path: null, locked, reason: claudeCodeTooOldReason(tooOld) };
+    // Oh My Pi without Plannotator's extension (or with one too old to have the tool on): not connected yet; turning
+    // it on installs it. One the person turned off by name stays off.
+    if (way.then && !way.then.setting && configuredInboxTool(loadConfig(), way.host) !== false && toolWayOn(way, loadConfig(), e.env as NodeJS.ProcessEnv) !== false) {
+      return { kind: "tool", on: false, state: "not_connected", path: null, locked: false, reason: `Turning this on runs ${[way.then.bin, ...way.then.args].join(" ")}.` };
+    }
+    // Oh My Pi with an extension the person pinned before the OMP default, or a local build without it: off unless
+    // turned on by name or by env. A local build is said either way.
+    const kept = way.piHost === "oh-my-pi" ? ompKept(e) : null;
+    if (kept && !kept.on && configuredInboxTool(loadConfig(), way.host) !== true && parseInboxToolEnv(e.env as NodeJS.ProcessEnv) !== true) {
+      return { kind: "tool", on: false, state: "off", path: null, locked, reason: kept.reason };
+    }
+    const on = !modOff && toolWayOn(way, loadConfig(), e.env as NodeJS.ProcessEnv) && (!way.then || way.then.setting !== undefined || way.then.done(e));
+    return { kind: "tool", on, state: on ? "connected" : "off", path: null, locked, reason: modOff ? CLAUDE_CODE_MOD_OFF_REASON : (kept?.reason ?? null) };
   }
   if (way.kind === "manual") return { kind: "manual", on: false, state: "manual", path, locked: false, reason: way.why };
   if (way.kind === "none") return { kind: "none", on: false, state: "manual", path, locked: false, reason: null };
@@ -1828,6 +2671,15 @@ export async function inboxAgentReach(id: InboxAgentId, options: ConnectOptions)
   if (record?.state === "off") return { kind: "mcp", on: false, state: "off", path, locked: false, reason: null };
   if (record && (record.state === "added" || record.state === "found")) return { kind: "mcp", on: false, state: "removed", path, locked: false, reason: null };
   return { kind: "mcp", on: false, state: "not_connected", path, locked: false, reason: null };
+}
+
+/** Take a host's `inboxTool` key out of config.json, so its default decides again. Returns an error reason, or null. */
+function clearInboxTool(host: InboxToolHost, e: AgentEnvironment): string | null {
+  if (parseInboxToolEnv(e.env as NodeJS.ProcessEnv) !== undefined) return "PLANNOTATOR_INBOX_TOOL decides this";
+  const next = inboxToolWith(loadConfig().inboxTool, {});
+  delete next[host];
+  saveConfig({ inboxTool: next });
+  return configuredInboxTool(loadConfig(), host) === undefined ? null : "Plannotator's config.json can't be written";
 }
 
 /** Turn a host's `plannotator_inbox` tool on or off in config.json (the old Settings switch). Returns an error reason, or null. */
@@ -1846,6 +2698,61 @@ export function setInboxTool(host: InboxToolHost, on: boolean, e: AgentEnvironme
  */
 /** Why Claude Code has no Inbox tool with its plugin installed. */
 export const CLAUDE_CODE_MOD_OFF_REASON = "Plannotator's Claude Code mod is off (PLANNOTATOR_CLAUDE_MOD or claudeCodeMod), so Claude Code has no Inbox tool";
+
+/** Why Claude Code has no Inbox tool with its plugin installed and the mod on: the `claude` on PATH is too old (Settings → Agents). */
+export function claudeCodeTooOldReason(version: string): string {
+  return `Claude Code ${version} is too old for Plannotator's plugin. Update Claude Code to ${CLAUDE_CODE_MOD_MIN_VERSION} or newer.`;
+}
+
+type ClaudeCodeFloorOptions = Pick<ConnectOptions, "environment" | "claudeCodeSeen" | "claudeCodeVersionEnvironment" | "claudeCodeTooOld">;
+
+/**
+ * `claudeCodeTooOld`'s answers by program and environment (`versionAnswerKey`), each kept a minute whatever it was:
+ * a `claude` that hangs or fails is unknown for that minute, not run again on every read. A changed program (an
+ * update) is a new key, asked at once.
+ */
+const claudeFloorAnswers = new Map<string, { at: number; answer: Promise<string | null> }>();
+
+/**
+ * The version of the `claude` New message would start (`claudeCodeVersionEnvironment`, else `environment`) when it
+ * is older than the mod's floor (CLAUDE_CODE_MOD_MIN_VERSION), which has no hooks modules, so Claude Code has no
+ * Inbox tool and no reply wake; else null: no `claude`, no readable Claude Code version (a timeout, a failure, another
+ * program named `claude`), new enough, or a Claude Code session has polled this Inbox since it started
+ * (`claudeCodeSeen`: the mod loads in the person's Claude Code, so the one found here is not the whole story).
+ */
+export async function claudeCodeTooOld(options: ClaudeCodeFloorOptions): Promise<string | null> {
+  if (options.claudeCodeSeen) return null;
+  const e = (await options.claudeCodeVersionEnvironment?.()) ?? options.environment;
+  const path = e.which("claude");
+  if (!path) return null;
+  const key = versionAnswerKey(e, path);
+  const at = Date.now();
+  for (const [old, value] of claudeFloorAnswers) if (at - value.at > VERSION_ANSWER_TTL_MS) claudeFloorAnswers.delete(old);
+  const kept = claudeFloorAnswers.get(key);
+  if (kept) return kept.answer;
+  const answer = agentVersionRun(e, path, { timeoutMs: 5_000 }).then(
+    (ran) => {
+      if (ran.timedOut || ran.exitCode !== 0) return null;
+      const line = ran.stdout.split(/\r?\n/).map((l) => l.trim()).find(Boolean) ?? "";
+      return claudeCodeTooOldForMod(line) ? /^(\d+\.\d+\.\d+)/.exec(line)![1]! : null;
+    },
+    () => null,
+  );
+  claudeFloorAnswers.set(key, { at, answer });
+  return answer;
+}
+
+/**
+ * `claudeCodeTooOld`, asked only where the plugin would otherwise give Claude Code its Inbox tool (the plugin enabled
+ * and its mod on), so reading the agents runs no `claude` otherwise. A read that asked already
+ * (`claudeCodeTooOld` in the options) is answered from that.
+ */
+export async function claudeCodeModRefused(options: ClaudeCodeFloorOptions): Promise<string | null> {
+  if (options.claudeCodeTooOld !== undefined) return options.claudeCodeTooOld;
+  const e = options.environment;
+  if (!claudeCodePluginEnabled(e) || !claudeCodeModOn(e)) return null;
+  return claudeCodeTooOld(options);
+}
 
 /**
  * Remove the MCP entry Plannotator recorded adding for an agent whose own
@@ -1894,6 +2801,21 @@ export function setMoveRollbackHookForTests(hook: (() => void) | null): void {
   beforeMoveRollback = hook;
 }
 
+/**
+ * Pi's own switch wrote `inboxTool.pi` (Settings' inbox_tool route): forget what Oh My Pi's off remembered, so turning
+ * OMP on again never puts back a value the person has changed since.
+ */
+export function forgetOmpToolBeforeOff(dataDir: string): void {
+  const file = readInboxAgents(dataDir);
+  if (file.tool_before_off?.["oh-my-pi"] === undefined) return;
+  delete file.tool_before_off["oh-my-pi"];
+  try {
+    writeInboxAgents(dataDir, file);
+  } catch {
+    // Not kept: OMP's on then restores the remembered value, as before.
+  }
+}
+
 export async function setInboxAgentReach(id: InboxAgentId, on: boolean, options: ConnectOptions): Promise<string | null> {
   /** Said once the switch is done: the switch held, and something beside it did not (Qwen Code's trusted sender). */
   let notice: string | null = null;
@@ -1918,8 +2840,43 @@ export async function setInboxAgentReach(id: InboxAgentId, on: boolean, options:
       const removed = await removeOurMcpEntry(id, options, file.agents[id]);
       if (removed) return `Plannotator's earlier MCP entry for ${INBOX_AGENT_LABELS[id]} could not be removed, so its Inbox tool stays off: ${removed}`;
     }
-    const problem = setInboxTool(way.host, on, e);
+    // Oh My Pi shares Pi's key (the extension reads `pi` in both). Off writes `pi: false` and remembers what was there;
+    // on puts that back (a Pi turned on by name stays on), or takes the key out so each default decides again.
+    let problem: string | null;
+    if (way.piHost) {
+      const before = configuredInboxTool(loadConfig(), way.host);
+      if (parseInboxToolEnv(e.env as NodeJS.ProcessEnv) !== undefined) problem = "PLANNOTATOR_INBOX_TOOL decides this";
+      else if (!on) {
+        problem = setInboxTool(way.host, false, e);
+        if (!problem && before !== false) (file.tool_before_off ??= {})[id] = before ?? null;
+      } else if (before === false) {
+        const restore = file.tool_before_off?.[id];
+        problem = restore === true ? setInboxTool(way.host, true, e) : clearInboxTool(way.host, e);
+        if (!problem && file.tool_before_off) delete file.tool_before_off[id];
+      } else problem = null;
+    } else {
+      problem = setInboxTool(way.host, on, e);
+      // Pi's own switch wrote the key Oh My Pi shares: what OMP's off remembered is no longer the person's latest choice.
+      if (!problem && way.host === "pi" && file.tool_before_off) delete file.tool_before_off["oh-my-pi"];
+    }
     if (problem) return problem;
+    if (on && way.then && !way.then.setting && !way.then.done(e)) {
+      // One already running (started with the Inbox): wait for it rather than start a second. One started here is
+      // tracked the same way, so a start meanwhile waits for it too.
+      const running = agentInstallRunning(options.dataDir, id);
+      const step = way.then;
+      const unfinished = running ? await running : await trackAgentInstall(options.dataDir, id, () => finishToolConnect(e, step, options.agentTimeoutMs ?? step.timeoutMs ?? INBOX_CONNECT_AGENT_TIMEOUT_MS));
+      if (unfinished && !way.then.done(e)) return unfinished;
+      // The background install may have written the file meanwhile: carry on from what it wrote.
+      if (running) Object.assign(file, readInboxAgents(options.dataDir), { tool_before_off: file.tool_before_off });
+      if (file.install_failed) delete file.install_failed[id];
+      // This switch owned the install: its "Installed… /restart" line is written here (the background one writes its own).
+      if (!running) {
+        const pendingReport = file.last_report && !file.last_report.seen ? file.last_report : null;
+        const said: InboxConnectReport = pendingReport ?? { at, first: false, added: [], already: [], failed: [], foreign: [], manual: [], unfinished: [], claude_code: false };
+        file.last_report = { ...said, installed: [...(said.installed ?? []).filter((agent) => agent !== id), id], seen: false };
+      }
+    }
     file.agents[id] = { state: on ? "added" : "off", reach: "tool", path: null, at };
   } else if (on) {
     const previous = file.agents[id];
@@ -1936,12 +2893,12 @@ export async function setInboxAgentReach(id: InboxAgentId, on: boolean, options:
       const moved = await moveRecordedEntry(spec, options, previous!);
       if (moved) {
         // The old one cannot go: the new one is taken back out, so only the recorded entry is ever left.
-        const json = jsonFileFor(id);
         const added = outcome.kind === "added" ? outcome.record : null;
+        const json = jsonFileFor(id, added?.path ?? null);
         if (json && added?.path) {
           beforeMoveRollback?.();
           const undone = writeJsonEntry(added.path, json.keys, undefined, added.command ? [added.command] : [], added.undo, json.rules);
-          if (undone.ok && added.created) deleteIfOnlyOurs(added.path, json.keys);
+          if (undone.ok && added.created) deleteIfOnlyOurs(added.path, json.keys, json.rules.seed);
           if (!undone.ok) {
             // Both stay: the new one is recorded too, so uninstall removes it.
             file.agents[id] = { ...previous!, strays: [...(previous!.strays ?? []), { path: added.path, ...(added.command ? { command: added.command } : {}), ...(added.undo ? { undo: added.undo } : {}), ...(added.created ? { created: true } : {}) }] };

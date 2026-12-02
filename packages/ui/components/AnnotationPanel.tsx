@@ -1,9 +1,7 @@
-import React, { createContext, useContext, useMemo, useState, useRef, useEffect, useId } from 'react';
+import React, { useMemo, useState, useRef, useEffect } from 'react';
 import { AnnotationType, type Annotation, type Block, type CodeAnnotation, type EditorAnnotation } from '../types';
 import type { MentionSource } from '../utils/mentions';
-import { useMentionAutocomplete } from '../hooks/useMentionAutocomplete';
-import { MentionAutocompleteMenu, mentionActiveOptionId } from './MentionAutocomplete';
-import { buildSectionRefIndex, parseSectionRefs } from '../utils/sectionRefs';
+import { buildSectionRefIndex } from '../utils/sectionRefs';
 import { isCurrentUser } from '../utils/identity';
 import { ImageThumbnail } from './ImageThumbnail';
 import { EditorAnnotationCard } from './EditorAnnotationCard';
@@ -18,45 +16,28 @@ import type { AnnotationScope, AnnotationDocumentGroup } from '../utils/annotati
 import type { QuestionPanelRow } from '../utils/questionAnswers';
 import { QuestionsPanelSection } from './QuestionsPanelSection';
 import { HostTitle } from './HostTitle';
-import { isCommentSubmitKey } from '../utils/commentSubmitKey';
+import { holdsImeEscape, isCommentSubmitKey } from '../utils/commentSubmitKey';
+import { hasUnsavedCommentContent } from '../utils/commentContent';
 import { useConfigValue } from '../config/useConfig';
-import { imageRegionNumbers, RegionCardInfo, RegionNumber, regionOf } from './ImageRegions';
+import { imageRegionNumbers } from './ImageRegions';
+import {
+  ANNOTATION_QUOTE_CLASS,
+  ANNOTATION_TEXT_CLASS,
+  ANNOTATION_TYPE_COLOR,
+  ANNOTATION_TYPE_LABEL,
+  annotationTypeLabel,
+  AnnotationCardByline,
+} from './AnnotationCardParts';
+// The plan-annotation card is its own export (AnnotationCard.tsx), so a host
+// can lay cards out itself; this panel draws every plan card with it.
+import { AnnotationCard, RegionCardContext } from './AnnotationCard';
+import { PencilIcon, TrashCardIcon } from '../icons/AnnotationCardIcons';
 
-/** What a region card (#2100) needs from its panel: each region's number on
- *  its image, and how to load the image for the crop thumbnail. */
-const RegionCardContext = createContext<{ numbers: ReadonlyMap<string, number>; thumbSrc?: (src: string) => string | null }>({
-  numbers: new Map(),
-});
-
-// Card type-word colors. Deletion uses `destructive` (reliably red on every
-// theme, matching the in-document .deletion highlight). Comment uses the
-// `annotation-comment` token, which defaults to each theme's --accent (so it
-// stays consistent with the .comment highlight) but is overridden to a legible
-// blue in neutral themes whose accent is a low-contrast gray (e.g. "simple").
-// Global has no in-document highlight, so it uses a fixed legible purple.
-const TYPE_COLOR: Record<AnnotationType, string> = {
-  [AnnotationType.DELETION]: 'text-destructive',
-  [AnnotationType.COMMENT]: 'text-annotation-comment',
-  [AnnotationType.GLOBAL_COMMENT]: 'text-purple-500',
-};
-
-const TYPE_LABEL: Record<AnnotationType, string> = {
-  [AnnotationType.DELETION]: 'Deletion',
-  [AnnotationType.COMMENT]: 'Comment',
-  [AnnotationType.GLOBAL_COMMENT]: 'Global',
-};
-
-const PencilIcon = () => (
-  <svg className="w-3 h-3" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
-    <path strokeLinecap="round" strokeLinejoin="round" d="M11 5H6a2 2 0 00-2 2v11a2 2 0 002 2h11a2 2 0 002-2v-5m-1.414-9.414a2 2 0 112.828 2.828L11.828 15H9v-2.828l8.586-8.586z" />
-  </svg>
-);
-
-const TrashCardIcon = () => (
-  <svg className="w-3 h-3" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
-    <path strokeLinecap="round" strokeLinejoin="round" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" />
-  </svg>
-);
+// The card's parts (type word and colour, byline, quote and text styles) live
+// in AnnotationCardParts so the contents rail's mark card reads the same.
+const TYPE_COLOR = ANNOTATION_TYPE_COLOR;
+const CardByline = AnnotationCardByline;
+export { ANNOTATION_TYPE_COLOR, ANNOTATION_TYPE_LABEL, AnnotationCardByline, ANNOTATION_QUOTE_CLASS, ANNOTATION_TEXT_CLASS };
 
 /**
  * Order annotations so every reply follows its parent (replies among
@@ -123,6 +104,8 @@ interface PanelProps {
   onEdit?: (id: string, updates: Partial<Annotation>) => void;
   selectedId: string | null;
   codeAnnotations?: CodeAnnotation[];
+  /** A short note on a code annotation's card (the Inbox's "Written on older code"). */
+  codeAnnotationNote?: (annotation: CodeAnnotation) => string | null;
   onSelectCodeAnnotation?: (id: string) => void;
   onDeleteCodeAnnotation?: (id: string) => void;
   onEditCodeAnnotation?: (id: string, updates: Partial<CodeAnnotation>) => void;
@@ -245,6 +228,25 @@ interface PanelProps {
    * Absent: no crop.
    */
   imageRegionSrc?: (src: string) => string | null;
+  /**
+   * The host's own section at the foot of the timeline, inside its scroll area,
+   * so the cards and the section scroll as one (the Inbox's earlier comments).
+   * Absent: no wrapper element, exactly as before.
+   */
+  timelineFooter?: React.ReactNode;
+  /**
+   * An empty timeline without "No annotations yet" and its hint, for a host
+   * that has something else to show there (see `timelineFooter`). The way to
+   * other files' comments stays. Default false: exactly as before.
+   */
+  hideEmptyMessage?: boolean;
+  /**
+   * Opt-in: an edit of a saved comment that the host kept (its file closed)
+   * and puts back. Each new object opens that card's edit box once, holding
+   * those words, not saved (the card's own Save and Cancel act on it). The
+   * open document's cards and code cards only. Absent: nothing changes.
+   */
+  reopenEdit?: { id: string; text: string } | null;
 }
 
 export const AnnotationPanel: React.FC<PanelProps> = ({
@@ -257,6 +259,7 @@ export const AnnotationPanel: React.FC<PanelProps> = ({
   onEdit,
   selectedId,
   codeAnnotations = [],
+  codeAnnotationNote,
   onSelectCodeAnnotation,
   onDeleteCodeAnnotation,
   onEditCodeAnnotation,
@@ -291,6 +294,9 @@ export const AnnotationPanel: React.FC<PanelProps> = ({
   renderCardBody,
   imageRegionSrc,
   onNavigateAnchor,
+  timelineFooter,
+  hideEmptyMessage = false,
+  reopenEdit,
 }) => {
   // `#Heading` links in comment text; nothing is parsed unless the host can navigate.
   const sectionRefs = useMemo(
@@ -562,6 +568,7 @@ export const AnnotationPanel: React.FC<PanelProps> = ({
                             header={group.isCurrent ? renderCardHeader?.(annotation) : undefined}
                             parts={group.isCurrent ? cardParts?.(annotation) : undefined}
                             body={group.isCurrent ? renderCardBody?.(annotation) : undefined}
+                            reopenEdit={group.isCurrent && reopenEdit?.id === annotation.id ? reopenEdit : undefined}
                             mentionSource={mentionSource}
                             unanchored={group.isCurrent ? (unanchoredIds?.has(annotation.id) ?? false) : false}
                             sectionRefs={group.isCurrent ? sectionRefs : undefined}
@@ -592,6 +599,7 @@ export const AnnotationPanel: React.FC<PanelProps> = ({
                   <CodeAnnotationCard
                     key={annotation.id}
                     annotation={annotation}
+                    note={codeAnnotationNote?.(annotation)}
                     isSelected={selectedId === annotation.id}
                     isMe={isCurrentUser(annotation.author)}
                     onSelect={() => onSelectCodeAnnotation?.(annotation.id)}
@@ -637,21 +645,25 @@ export const AnnotationPanel: React.FC<PanelProps> = ({
             Select text in the document to comment. Question and option text is selectable too.
           </p>
         ) : timelineCount === 0 ? (
-          (!directEdits || directEdits.length === 0) && (
-            <div className="flex flex-col items-center justify-center px-4 py-16 text-center">
-              <p className="text-xs text-muted-foreground/60">
-                No annotations yet
-              </p>
-              <p className="mt-1 text-[11px] text-muted-foreground/40">
-                {emptyHint}
-              </p>
+          (!directEdits || directEdits.length === 0) && (!hideEmptyMessage || (scopeEnabled && otherGroupCount > 0)) && (
+            <div className={`flex flex-col items-center justify-center px-4 ${hideEmptyMessage ? 'py-1' : 'py-16'} text-center`}>
+              {!hideEmptyMessage && (
+                <>
+                  <p className="text-xs text-muted-foreground/60">
+                    No annotations yet
+                  </p>
+                  <p className="mt-1 text-[11px] text-muted-foreground/40">
+                    {emptyHint}
+                  </p>
+                </>
+              )}
               {scopeEnabled && otherGroupCount > 0 && (
                 <button
                   type="button"
                   data-pn-touch-target="true"
                   data-annotation-view-all="true"
                   onClick={() => onAnnotationScopeChange!('all')}
-                  className="mt-3 cursor-pointer rounded-md px-2 py-1 text-[11px] text-primary/80 transition-colors hover:bg-surface-1 hover:text-primary"
+                  className={`${hideEmptyMessage ? '' : 'mt-3 '}cursor-pointer rounded-md px-2 py-1 text-[11px] text-primary/80 transition-colors hover:bg-surface-1 hover:text-primary`}
                 >
                   View all {otherGroupCount} in {otherGroups.length} other file{otherGroups.length === 1 ? '' : 's'}
                 </button>
@@ -682,6 +694,7 @@ export const AnnotationPanel: React.FC<PanelProps> = ({
                       header={renderCardHeader?.(entry.annotation)}
                   parts={cardParts?.(entry.annotation)}
                   body={renderCardBody?.(entry.annotation)}
+                      reopenEdit={reopenEdit?.id === entry.annotation.id ? reopenEdit : undefined}
                       mentionSource={mentionSource}
                       unanchored={unanchoredIds?.has(entry.annotation.id) ?? false}
                     />
@@ -702,6 +715,7 @@ export const AnnotationPanel: React.FC<PanelProps> = ({
                   header={renderCardHeader?.(entry.annotation)}
                   parts={cardParts?.(entry.annotation)}
                   body={renderCardBody?.(entry.annotation)}
+                  reopenEdit={reopenEdit?.id === entry.annotation.id ? reopenEdit : undefined}
                   mentionSource={mentionSource}
                   unanchored={unanchoredIds?.has(entry.annotation.id) ?? false}
                 />
@@ -710,12 +724,14 @@ export const AnnotationPanel: React.FC<PanelProps> = ({
                 <CodeAnnotationCard
                   key={entry.annotation.id}
                   annotation={entry.annotation}
+                  note={codeAnnotationNote?.(entry.annotation)}
                   isSelected={selectedId === entry.annotation.id}
                   isMe={isCurrentUser(entry.annotation.author)}
                   onSelect={() => onSelectCodeAnnotation?.(entry.annotation.id)}
                   onDelete={() => onDeleteCodeAnnotation?.(entry.annotation.id)}
                   onEdit={onEditCodeAnnotation ? (updates: Partial<CodeAnnotation>) => onEditCodeAnnotation(entry.annotation.id, updates) : undefined}
                   readOnly={readOnly}
+                  reopenEdit={reopenEdit?.id === entry.annotation.id ? reopenEdit : undefined}
                 />
               )
             ))}
@@ -740,6 +756,7 @@ export const AnnotationPanel: React.FC<PanelProps> = ({
 
           </>
         )}
+        {timelineFooter}
         </div>
       </OverlayScrollArea>
 
@@ -805,51 +822,6 @@ export const AnnotationPanel: React.FC<PanelProps> = ({
 
   return <RegionCardContext.Provider value={regionCards}>{panel}</RegionCardContext.Provider>;
 };
-
-function formatTimestamp(ts: number): string {
-  const now = Date.now();
-  const diff = now - ts;
-  const seconds = Math.floor(diff / 1000);
-  const minutes = Math.floor(seconds / 60);
-  const hours = Math.floor(minutes / 60);
-  const days = Math.floor(hours / 24);
-
-  if (seconds < 60) return 'now';
-  if (minutes < 60) return `${minutes}m`;
-  if (hours < 24) return `${hours}h`;
-  if (days < 7) return `${days}d`;
-
-  // An older date names its year: "Oct 20" alone reads as this October.
-  const date = new Date(ts);
-  const thisYear = date.getFullYear() === new Date(now).getFullYear();
-  return date.toLocaleDateString(
-    undefined,
-    thisYear ? { month: 'short', day: 'numeric' } : { month: 'short', day: 'numeric', year: 'numeric' },
-  );
-}
-
-/**
- * A card's "author · time" line. The author truncates (its full name in the
- * title) while the time never shrinks, so a long name cannot push the time
- * out; `<bdi>` keeps a right-to-left name from reordering the time around it.
- * The text reads exactly as before: "Alice (me) · 5m".
- */
-const CardByline: React.FC<{ author?: string; isMe: boolean; timestamp: number }> = ({ author, isMe, timestamp }) => (
-  <span data-annotation-byline="true" className="flex min-w-0 items-center text-[10px] text-muted-foreground/50">
-    {author ? (
-      <>
-        <HostTitle title={author} cut>
-          <span data-annotation-author="true" className="min-w-0 truncate">
-            <bdi>{author}</bdi>
-          </span>
-        </HostTitle>
-        {isMe ? <span data-annotation-me="true" className="shrink-0 whitespace-pre"> (me)</span> : null}
-        <span className="shrink-0 whitespace-pre"> · </span>
-      </>
-    ) : null}
-    <span data-annotation-time="true" className="shrink-0">{formatTimestamp(timestamp)}</span>
-  </span>
-);
 
 /** Pinned card for committed direct edits: +N/−M summary, expandable unified
  *  diff, and a two-step discard. Not part of the annotation timeline — edits
@@ -952,390 +924,48 @@ const DirectEditsCard: React.FC<{
   );
 };
 
-/** Comment text, with each `#Heading text` as a link that scrolls to that heading. */
-const AnnotationText: React.FC<{
-  text: string;
-  className: string;
-  sectionRefs?: Map<string, string>;
-  onNavigateAnchor?: (hash: string) => void;
-}> = ({ text, className, sectionRefs, onNavigateAnchor }) => {
-  const parts = React.useMemo(
-    () => (sectionRefs && onNavigateAnchor ? parseSectionRefs(text, sectionRefs) : [text]),
-    [text, sectionRefs, onNavigateAnchor],
-  );
-
-  return (
-    <p className={className}>
-      {parts.map((part, i) =>
-        typeof part === 'string' ? (
-          part
-        ) : (
-          <a
-            key={i}
-            href={`#${part.anchor}`}
-            className="rounded-sm font-medium text-primary underline-offset-2 hover:underline focus-visible:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
-            onClick={(e) => {
-              // The host scrolls; the card's own onSelect would scroll to the
-              // annotation instead, and the URL hash stays as it was.
-              e.preventDefault();
-              e.stopPropagation();
-              onNavigateAnchor!(`#${part.anchor}`);
-            }}
-          >
-            {part.label}
-          </a>
-        ),
-      )}
-    </p>
-  );
-};
-
-/**
- * The plan-annotation card's edit box.
- *
- * Mounted only while a card is in edit mode, which is also what scopes an
- * `@` pick to ONE edit session: `useMentionAutocomplete`'s tagged-people
- * state lives and dies with this component, so reopening the editor starts
- * with nobody picked and a pick-less save is `{ text }` again.
- *
- * Without a `mentionSource` every mention path here is inert — no listener,
- * no menu state, no picker DOM, and the textarea's attributes are exactly
- * the ones it rendered before the prop existed (all five mention-related
- * ARIA attributes resolve to `undefined`).
- *
- * KNOWN DIFFERENCE from `CommentPopover`: no chip overlay. The token stays
- * plain text here. Chips live in `ComposerTextarea` (mirrored overlay behind
- * a transparent-text textarea) and duplicating that layer is not the way to
- * get them — the follow-up is to make this box use `ComposerTextarea`.
- */
-const AnnotationEditComposer: React.FC<{
-  value: string;
-  onChange: (text: string) => void;
-  /** Save with the mention ids the body still tags (empty without a source). */
-  onSave: (mentions: readonly string[]) => void;
-  onCancel: () => void;
-  mentionSource?: MentionSource;
-}> = ({ value, onChange, onSave, onCancel, mentionSource }) => {
-  const textareaRef = useRef<HTMLTextAreaElement>(null);
-  const mention = useMentionAutocomplete({ text: value, setText: onChange, textareaRef, source: mentionSource });
-  const listboxId = `annotation-card-mentions-${useId().replace(/:/g, '')}`;
-  const menuOpen = mention.menu !== null;
-  const enterSavesComment = useConfigValue('enterSavesComment');
-
-  // Focus-on-open, unchanged: this component mounts exactly when editing starts.
-  useEffect(() => {
-    if (textareaRef.current) {
-      textareaRef.current.focus();
-      textareaRef.current.select();
-    }
-  }, []);
-
-  const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-    // The menu is offered the key FIRST: while it is open Escape closes it
-    // (and only a second Escape cancels the edit), and an arrowed-to row
-    // takes Enter. Mod+Enter is never consumed by the menu.
-    if (mention.onKeyDown(e)) return;
-    if (isCommentSubmitKey(e, enterSavesComment)) {
-      e.preventDefault();
-      onSave(mention.mentionIds);
-    } else if (e.key === 'Escape') {
-      e.preventDefault();
-      onCancel();
-    }
-  };
-
-  return (
-    <div onClick={(e: React.MouseEvent) => e.stopPropagation()}>
-      <textarea
-        data-pn-mobile-editable="true"
-        ref={textareaRef}
-        value={value}
-        onChange={(e: React.ChangeEvent<HTMLTextAreaElement>) => { onChange(e.target.value); mention.onSelect(); }}
-        onSelect={mention.onSelect}
-        onKeyDown={handleKeyDown}
-        placeholder="Add your comment..."
-        aria-label="Annotation comment"
-        aria-autocomplete={mentionSource ? 'list' : undefined}
-        aria-haspopup={mentionSource ? 'listbox' : undefined}
-        aria-controls={menuOpen ? listboxId : undefined}
-        aria-owns={menuOpen ? listboxId : undefined}
-        aria-activedescendant={mentionActiveOptionId(listboxId, mention.menu)}
-        className="w-full resize-none rounded-lg border border-border/50 bg-card px-2.5 py-2 text-base leading-relaxed text-foreground outline-none transition-colors placeholder:text-muted-foreground/50 focus:border-primary/40 focus:ring-1 focus:ring-primary/20"
-        style={{ fieldSizing: 'content', minHeight: 44 } as React.CSSProperties}
-      />
-      <div className="mt-1.5 flex justify-end gap-1.5">
-        <Button variant="ghost" size="xxs" onClick={onCancel}>Cancel</Button>
-        <Button size="xxs" disabled={!value.trim()} onClick={() => onSave(mention.mentionIds)}>Save</Button>
-      </div>
-      <MentionAutocompleteMenu id={listboxId} menu={mention.menu} onSelect={mention.select} />
-    </div>
-  );
-};
-
-const AnnotationCard: React.FC<{
-  annotation: Annotation;
-  isSelected: boolean;
-  isMe: boolean;
-  onSelect: () => void;
-  onDelete: () => void;
-  onEdit?: (updates: Partial<Annotation>) => void;
-  readOnly?: boolean;
-  footer?: React.ReactNode;
-  /** Host slot in the card's header row (see `renderCardHeader`). */
-  header?: React.ReactNode;
-  /** An `@` mention source for the edit box (see `mentionSource`). */
-  mentionSource?: MentionSource;
-  /** The annotation has no live location in the document (host-reported). */
-  unanchored?: boolean;
-  /** Built-in parts to draw (see `cardParts`). */
-  parts?: { quote?: boolean; images?: boolean; text?: boolean; actions?: boolean };
-  /** Host body, drawn where the comment text goes (see `renderCardBody`). */
-  body?: React.ReactNode;
-  sectionRefs?: Map<string, string>;
-  onNavigateAnchor?: (hash: string) => void;
-}> = ({ annotation, isSelected, isMe, onSelect, onDelete, onEdit, readOnly = false, footer, header, mentionSource, unanchored = false, parts, body, sectionRefs, onNavigateAnchor }) => {
-  // `text: false`: the stored text is the host's stand-in, never the person's words; the edit box starts empty.
-  const shownText = parts?.text === false ? '' : annotation.text || '';
-  const [isEditing, setIsEditing] = useState(false);
-  const [editText, setEditText] = useState(shownText);
-  // A comment on part of an image (#2100): numbered like its box, with the
-  // crop, file, size and line in place of the quote.
-  const regionCards = useContext(RegionCardContext);
-  const region = regionOf(annotation);
-  const regionNumber = region ? regionCards.numbers.get(annotation.id) : undefined;
-
-  // Update editText when annotation.text changes
-  useEffect(() => {
-    if (!isEditing) {
-      setEditText(shownText);
-    }
-  }, [shownText, isEditing]);
-
-  const handleStartEdit = (e: React.MouseEvent) => {
-    e.stopPropagation();
-    setEditText(shownText);
-    setIsEditing(true);
-  };
-
-  const handleSaveEdit = (mentions: readonly string[]) => {
-    if (onEdit) {
-      // The presence rule, same as the creation composers': the key exists
-      // only when a source was supplied AND at least one id survived to save,
-      // so an untouched or pick-less edit can never wipe tags the annotation
-      // already carries.
-      if (mentionSource && mentions.length > 0) onEdit({ text: editText, mentions });
-      else onEdit({ text: editText });
-    }
-    setIsEditing(false);
-  };
-
-  const handleCancelEdit = () => {
-    setEditText(shownText);
-    setIsEditing(false);
-  };
-
-  const typeColor = TYPE_COLOR[annotation.type] ?? 'text-muted-foreground';
-  const typeLabel = TYPE_LABEL[annotation.type] ?? 'Note';
-  const isGlobal = annotation.type === AnnotationType.GLOBAL_COMMENT;
-
-  // The edit box, mounted only while editing (see AnnotationEditComposer).
-  const editComposer = (
-    <AnnotationEditComposer
-      value={editText}
-      onChange={setEditText}
-      onSave={handleSaveEdit}
-      onCancel={handleCancelEdit}
-      mentionSource={mentionSource}
-    />
-  );
-
-  return (
-    <div
-      data-annotation-id={annotation.id}
-      role="button"
-      tabIndex={0}
-      onClick={onSelect}
-      onKeyDown={(e: React.KeyboardEvent<HTMLDivElement>) => {
-        if ((e.key === 'Enter' || e.key === ' ') && e.target === e.currentTarget) {
-          e.preventDefault();
-          onSelect();
-        }
-      }}
-      className={cn(
-        'group w-full cursor-pointer rounded-lg px-3 py-2.5 text-left transition-colors duration-150 outline-none focus-visible:ring-2 focus-visible:ring-ring/50',
-        isSelected ? 'bg-surface-1 ring-1 ring-border/50' : 'hover:bg-surface-1/50',
-      )}
-    >
-      {/* Header: type word + author · time + actions */}
-      <div className="mb-1.5 flex items-center gap-1.5">
-        <span className={cn('text-[11px] font-medium', typeColor)}>{typeLabel}</span>
-        {region && regionNumber !== undefined && <RegionNumber n={regionNumber} selected={isSelected} />}
-        {region && (
-          <span data-annotation-region="true" className="text-[9px] px-1.5 py-0.5 rounded font-medium bg-muted text-muted-foreground">
-            Region
-          </span>
-        )}
-        {annotation.diffContext && (
-          <span className="text-[9px] px-1.5 py-0.5 rounded font-medium bg-muted text-muted-foreground">
-            diff
-          </span>
-        )}
-        {annotation.pageUrl && (
-          <HostTitle title={annotation.pageUrl}>
-            <span className="text-[9px] px-1.5 py-0.5 rounded font-medium bg-muted text-muted-foreground truncate max-w-[10rem]">
-              {annotation.pageUrl}
-            </span>
-          </HostTitle>
-        )}
-        {unanchored && (
-          <HostTitle title="This comment no longer matches a location in the document">
-            <span data-annotation-unanchored="true" className="text-[9px] px-1.5 py-0.5 rounded font-medium bg-muted text-muted-foreground">
-              Unanchored
-            </span>
-          </HostTitle>
-        )}
-        <CardByline author={annotation.author} isMe={isMe} timestamp={annotation.createdA} />
-        {/* Host header slot (a status stamp etc.) — interactions inside it
-            must not toggle card selection, exactly like the footer slot.
-            Rendered under readOnly too: its contents are host-owned. */}
-        {header != null && header !== false && (
-          <div
-            data-annotation-card-header="true"
-            className="flex min-w-0 items-center"
-            onClick={(e: React.MouseEvent) => e.stopPropagation()}
-            onKeyDown={(e: React.KeyboardEvent) => e.stopPropagation()}
-          >
-            {header}
-          </div>
-        )}
-        {!readOnly && parts?.actions !== false && (
-          <div className="ml-auto flex items-center gap-0.5 opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100 [@media(hover:none)]:opacity-100">
-            {onEdit && annotation.type !== AnnotationType.DELETION && !isEditing && (
-              <HostTitle title="Edit annotation" name>
-                <button
-                  type="button"
-                  onClick={handleStartEdit}
-                  className="relative rounded-md p-1.5 text-muted-foreground transition-colors before:absolute before:-inset-1.5 before:content-[''] hover:text-foreground"
-                >
-                  <PencilIcon />
-                </button>
-              </HostTitle>
-            )}
-            <HostTitle title="Delete annotation" name>
-              <button
-                type="button"
-                onClick={(e: React.MouseEvent<HTMLButtonElement>) => { e.stopPropagation(); onDelete(); }}
-                className="relative rounded-md p-1.5 text-muted-foreground transition-colors before:absolute before:-inset-1.5 before:content-[''] hover:text-destructive"
-              >
-                <TrashCardIcon />
-              </button>
-            </HostTitle>
-          </div>
-        )}
-      </div>
-
-      {/* Global Comment - show text directly */}
-      {isGlobal ? (
-        isEditing ? (
-          editComposer
-        ) : (
-          <AnnotationText
-            text={annotation.text || ''}
-            className="whitespace-pre-wrap [overflow-wrap:anywhere] text-[13px] leading-relaxed text-foreground/90"
-            sectionRefs={sectionRefs}
-            onNavigateAnchor={onNavigateAnchor}
-          />
-        )
-      ) : (
-        <>
-          {/* A region shows its crop, file, size and line instead of a quote. */}
-          {region && parts?.quote !== false && (
-            <RegionCardInfo region={region} thumbSrc={regionCards.thumbSrc?.(region.src) ?? null} />
-          )}
-          {/* Quote — the annotated text */}
-          {!region && parts?.quote !== false && (
-            <p className="mb-1.5 line-clamp-2 whitespace-pre-wrap [overflow-wrap:anywhere] font-mono text-[11px] leading-relaxed text-muted-foreground/80">
-              "{annotation.originalText}"
-            </p>
-          )}
-
-          {/* Comment/Replacement Text */}
-          {annotation.type !== AnnotationType.DELETION && (
-            isEditing ? (
-              editComposer
-            ) : (
-              shownText && (
-                <AnnotationText
-                  text={shownText}
-                  className="whitespace-pre-wrap [overflow-wrap:anywhere] text-[13px] leading-relaxed text-foreground/90"
-                  sectionRefs={sectionRefs}
-                  onNavigateAnchor={onNavigateAnchor}
-                />
-              )
-            )
-          )}
-          {body != null && body !== false && body}
-        </>
-      )}
-
-      {/* Attached Images */}
-      {parts?.images !== false && annotation.images && annotation.images.length > 0 && (
-        <div className="mt-2 flex flex-wrap gap-1.5">
-          {annotation.images.map((img, idx) => (
-            <div key={idx} className="text-center">
-              <ImageThumbnail
-                path={img.path}
-                size="sm"
-                showRemove={false}
-              />
-              <HostTitle title={img.name} cut>
-                <div className="text-[9px] text-muted-foreground truncate max-w-[3rem]">{img.name}</div>
-              </HostTitle>
-            </div>
-          ))}
-        </div>
-      )}
-
-      {/* Host footer slot (reply/resolve UI etc.) — interactions inside it
-          must not toggle card selection. */}
-      {footer != null && footer !== false && (
-        <div
-          data-annotation-card-footer="true"
-          className="mt-2"
-          onClick={(e: React.MouseEvent) => e.stopPropagation()}
-          onKeyDown={(e: React.KeyboardEvent) => e.stopPropagation()}
-        >
-          {footer}
-        </div>
-      )}
-    </div>
-  );
-};
-
 const CodeAnnotationCard: React.FC<{
   annotation: CodeAnnotation;
+  note?: string | null;
   isSelected: boolean;
   isMe: boolean;
   onSelect: () => void;
   onDelete: () => void;
   onEdit?: (updates: Partial<CodeAnnotation>) => void;
   readOnly?: boolean;
-}> = ({ annotation, isSelected, isMe, onSelect, onDelete, onEdit, readOnly = false }) => {
+  /** An edit put back for this card (`PanelProps.reopenEdit`). */
+  reopenEdit?: { id: string; text: string } | null;
+}> = ({ annotation, note, isSelected, isMe, onSelect, onDelete, onEdit, readOnly = false, reopenEdit }) => {
   const [isEditing, setIsEditing] = useState(false);
   const [editText, setEditText] = useState(annotation.text || '');
   const enterSavesComment = useConfigValue('enterSavesComment');
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const reopenedRef = useRef<{ id: string; text: string } | null>(null);
+  const caretAtEndRef = useRef(false);
 
   useEffect(() => {
     if (isEditing) {
-      textareaRef.current?.focus();
-      textareaRef.current?.select();
+      const area = textareaRef.current;
+      area?.focus();
+      // Words put back: the caret after them (selecting them would let one key replace them all).
+      if (caretAtEndRef.current && area) area.setSelectionRange(area.value.length, area.value.length);
+      else area?.select();
+      caretAtEndRef.current = false;
     }
   }, [isEditing]);
 
   useEffect(() => {
     if (!isEditing) setEditText(annotation.text || '');
   }, [annotation.text, isEditing]);
+
+  // An edit the host put back opens once, holding its words.
+  useEffect(() => {
+    if (!reopenEdit || readOnly || !onEdit || reopenEdit.id !== annotation.id || reopenedRef.current === reopenEdit) return;
+    reopenedRef.current = reopenEdit;
+    caretAtEndRef.current = true;
+    setEditText(reopenEdit.text);
+    setIsEditing(true);
+  }, [annotation.id, onEdit, readOnly, reopenEdit]);
 
   const handleSaveEdit = () => {
     onEdit?.({ text: editText });
@@ -1374,9 +1004,9 @@ const CodeAnnotationCard: React.FC<{
       {/* Header: type word + author · time + actions */}
       <div className="mb-1.5 flex items-center gap-1.5">
         {isGlobal
-          ? <span className={cn('text-[11px] font-medium', TYPE_COLOR[AnnotationType.GLOBAL_COMMENT])}>{TYPE_LABEL[AnnotationType.GLOBAL_COMMENT]}</span>
+          ? <span className={cn('text-[11px] font-medium', TYPE_COLOR[AnnotationType.GLOBAL_COMMENT])}>{annotationTypeLabel(AnnotationType.GLOBAL_COMMENT)}</span>
           : <span className="text-[11px] font-medium text-primary">Code</span>}
-        <CardByline author={annotation.author} isMe={isMe} timestamp={annotation.createdAt} />
+        <CardByline author={annotation.author} isMe={isMe} timestamp={annotation.createdAt} codeAnnotation={annotation} />
         {!readOnly && (
           <div className="ml-auto flex items-center gap-0.5 opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100 [@media(hover:none)]:opacity-100">
             {onEdit && !isEditing && (
@@ -1386,7 +1016,7 @@ const CodeAnnotationCard: React.FC<{
                   onClick={(e) => { e.stopPropagation(); setIsEditing(true); }}
                   className="relative rounded-md p-1.5 text-muted-foreground transition-colors before:absolute before:-inset-1.5 before:content-[''] hover:text-foreground"
                 >
-                  <PencilIcon />
+                  <PencilIcon className="w-3 h-3" />
                 </button>
               </HostTitle>
             )}
@@ -1396,7 +1026,7 @@ const CodeAnnotationCard: React.FC<{
                 onClick={(e) => { e.stopPropagation(); onDelete(); }}
                 className="relative rounded-md p-1.5 text-muted-foreground transition-colors before:absolute before:-inset-1.5 before:content-[''] hover:text-destructive"
               >
-                <TrashCardIcon />
+                <TrashCardIcon className="w-3 h-3" />
               </button>
             </HostTitle>
           </div>
@@ -1411,6 +1041,7 @@ const CodeAnnotationCard: React.FC<{
           </div>
         </HostTitle>
       )}
+      {note && <p className="mt-1 text-[11px] text-muted-foreground" data-code-annotation-note="">{note}</p>}
 
       {annotation.originalCode && (
         <p className="mt-1.5 line-clamp-2 whitespace-pre-wrap [overflow-wrap:anywhere] font-mono text-[11px] leading-relaxed text-muted-foreground/80">
@@ -1426,6 +1057,7 @@ const CodeAnnotationCard: React.FC<{
             value={editText}
             onChange={(e) => setEditText(e.target.value)}
             onKeyDown={(e) => {
+              if (holdsImeEscape(e)) return;
               if (isCommentSubmitKey(e, enterSavesComment)) {
                 e.preventDefault();
                 handleSaveEdit();
@@ -1441,7 +1073,7 @@ const CodeAnnotationCard: React.FC<{
           />
           <div className="mt-1.5 flex justify-end gap-1.5">
             <Button variant="ghost" size="xxs" onClick={handleCancelEdit}>Cancel</Button>
-            <Button size="xxs" disabled={!editText.trim()} onClick={handleSaveEdit}>Save</Button>
+            <Button size="xxs" disabled={!hasUnsavedCommentContent(editText, annotation.images)} onClick={handleSaveEdit}>Save</Button>
           </div>
         </div>
       ) : (
@@ -1456,7 +1088,7 @@ const CodeAnnotationCard: React.FC<{
         <div className="mt-2 flex flex-wrap gap-1.5">
           {annotation.images.map((img) => (
             <div key={img.path} className="text-center">
-              <ImageThumbnail path={img.path} size="sm" showRemove={false} />
+              <ImageThumbnail path={img.path} size="sm" showRemove={false} file={img.kind === 'file'} />
               <HostTitle title={img.name} cut>
                 <div className="text-[9px] text-muted-foreground truncate max-w-[3rem]">{img.name}</div>
               </HostTitle>
