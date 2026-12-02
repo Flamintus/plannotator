@@ -41,6 +41,8 @@ import { open, type FileHandle } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, parse, relative, resolve, sep } from "node:path";
 import { isDotenvFileName } from "@plannotator/core/annotatable";
+import { inboxOwnSecretRefusal } from "./own-secrets";
+import { inboxInlineMediaKind } from "@plannotator/core/inbox-inline-media";
 import { MAX_REVIEW_IMAGE_PREVIEW_BYTES, MAX_REVIEW_IMAGE_PREVIEW_PIXELS, isReviewImagePath } from "../diff-paths";
 import { isLfsPointer, readImageDimensions, sniffImageContentType } from "../review-image";
 
@@ -77,7 +79,9 @@ const NOT_LOCAL_SRC_RE = /^(https?:|\/\/|\\\\|data:|blob:)/i;
  * Every image source the body names, as the window sends it: the markdown
  * `![alt](src)` target as written and each `<img src>` value decoded. Remote
  * (`http(s):`, protocol-relative `//host/…`), `data:` and `blob:` sources are
- * left out: the window never asks the server for them.
+ * left out: the window never asks the server for them. Nor does it for a
+ * picture written inside code (a fence or an inline code span, which it draws
+ * as the text it is), so those are left out too.
  */
 export function inboxMessageImageRefs(body: string): Set<string> {
   const refs = new Set<string>();
@@ -86,13 +90,14 @@ export function inboxMessageImageRefs(body: string): Set<string> {
     if (NOT_LOCAL_SRC_RE.test(src)) return;
     refs.add(src);
   };
-  for (const match of body.matchAll(MARKDOWN_IMAGE_RE)) add(match[1]);
-  for (const match of body.matchAll(HTML_IMG_SRC_RE)) add(decodeAttribute(match[1] ?? match[2] ?? match[3] ?? ""));
+  const text = blankCode(body);
+  for (const match of text.matchAll(MARKDOWN_IMAGE_RE)) add(match[1]);
+  for (const match of text.matchAll(HTML_IMG_SRC_RE)) add(decodeAttribute(match[1] ?? match[2] ?? match[3] ?? ""));
   return refs;
 }
 
 /** Fenced code blocks and inline code spans, blanked to spaces (line breaks kept) so the image grammar never matches inside them. */
-function blankCode(body: string): string {
+export function blankCode(body: string): string {
   const blank = (text: string) => text.replace(/[^\n]/g, " ");
   const lines = body.split("\n");
   let fence: string | null = null;
@@ -117,9 +122,16 @@ function blankCode(body: string): string {
  * a run of N backticks opens a span that the next run of exactly N closes
  * (CommonMark); a run with no such closer stays literal. Each run length has
  * one cursor over the runs of that length, and cursors only move forward, so
- * a body of many unmatched backticks is still linear.
+ * a body of many unmatched backticks is still linear. A span never crosses a
+ * blank line: the window draws inline code paragraph by paragraph, so a stray
+ * backtick in one paragraph is literal even when another has one too.
  */
 export function blankInlineCode(text: string): string {
+  const parts = text.split(/(\r?\n[ \t\r]*\n)/);
+  return parts.length === 1 ? blankInlineCodeInBlock(text) : parts.map((part, i) => (i % 2 === 0 ? blankInlineCodeInBlock(part) : part)).join("");
+}
+
+function blankInlineCodeInBlock(text: string): string {
   const runs: { start: number; end: number }[] = [];
   for (let i = 0; i < text.length; ) {
     if (text.charCodeAt(i) !== 96) {
@@ -167,12 +179,52 @@ export function blankInlineCode(text: string): string {
 }
 
 /**
+ * The body with each image source outside code that `rename` names (by the
+ * source as `inboxMessageImageRefsInOrder` gives it) written as its new value:
+ * a markdown target percent-encoded, an `<img src>` quoted. Everything else is
+ * left exactly as it was.
+ */
+export function renameInboxMessageImageSources(body: string, rename: ReadonlyMap<string, string>): string {
+  if (rename.size === 0) return body;
+  const text = blankCode(body);
+  const edits: { start: number; end: number; value: string }[] = [];
+  for (const match of text.matchAll(new RegExp(MARKDOWN_IMAGE_RE.source, "dg"))) {
+    const [start, end] = match.indices![1]!;
+    const next = rename.get(body.slice(start, end));
+    if (next !== undefined) edits.push({ start, end, value: encodeURIComponent(next).replace(/[()]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`) });
+  }
+  for (const match of text.matchAll(new RegExp(HTML_IMG_SRC_RE.source, "dgi"))) {
+    const group = [1, 2, 3].find((n) => match.indices![n]);
+    if (group === undefined) continue;
+    const [start, end] = match.indices![group]!;
+    const next = rename.get(decodeAttribute(body.slice(start, end)));
+    if (next === undefined) continue;
+    const quoted = `"${next.replace(/&/g, "&amp;").replace(/"/g, "&quot;")}"`;
+    // A quoted value keeps its quotes: the edit covers them too.
+    edits.push(group === 3 ? { start, end, value: quoted } : { start: start - 1, end: end + 1, value: quoted });
+  }
+  edits.sort((a, b) => b.start - a.start);
+  let out = body;
+  for (const edit of edits) out = out.slice(0, edit.start) + edit.value + out.slice(edit.end);
+  return out;
+}
+
+/**
  * The images the body shows, each once, in the order the text shows them:
  * the sources `inboxMessageImageRefs` finds, minus any inside a code block or
  * an inline code span (drawn as code, never as an image). What the store
  * captures (inline-images.ts), in the order the window steps through them.
  */
 export function inboxMessageImageRefsInOrder(body: string): string[] {
+  return imageSourcesInOrder(body).filter((src) => !NOT_LOCAL_SRC_RE.test(src) && inboxInlineMediaKind(src) === null);
+}
+
+export function inboxMessageMediaRefsInOrder(body: string): string[] {
+  return imageSourcesInOrder(body).filter((src) => !NOT_LOCAL_SRC_RE.test(src) && inboxInlineMediaKind(src) !== null);
+}
+
+/** The pictures, sounds and videos the body shows, each once, in text order: what a later read of the thread captures. */
+export function inboxMessageShownFileRefsInOrder(body: string): string[] {
   return imageSourcesInOrder(body).filter((src) => !NOT_LOCAL_SRC_RE.test(src));
 }
 
@@ -320,6 +372,8 @@ function exemptsHidden(anchor: string, protectedHomes: readonly string[]): boole
  */
 function hiddenPath(path: string, anchors: readonly string[], homes: readonly string[]): boolean {
   if (isDotenvFileName(basename(path))) return true;
+  // The Inbox's own keys (own-secrets.ts), wherever its data folder is, for every agent.
+  if (inboxOwnSecretRefusal(path) !== null) return true;
   const dot = inboxHomeDotFolder(path, homes);
   // An anchor exempts it only from inside that hidden folder (a project in `~/.claude/worktrees/`), never from above it.
   return dot !== null && !anchors.some((folder) => isInside(path, folder) && isInside(folder, dot));
@@ -364,7 +418,7 @@ function spellings(folder: string): string[] {
  * refusal, or the file to read (its realpath, and the absolute path it was
  * named by). Never throws.
  */
-function locateInboxMessageImage(input: InboxMessageImageInput): Refusal | { ok: true; real: string; named: string } {
+export function locateInboxMessageImage(input: InboxMessageImageInput, accept: "image" | "media" = "image"): Refusal | { ok: true; real: string; named: string } {
   const src = input.path;
   if (typeof src !== "string" || src === "") return refuse(400, "validation_error", "path: required.") as Refusal;
   if (src.length > INBOX_MESSAGE_IMAGE_PATH_MAX || /[\u0000-\u001f\u007f]/.test(src)) {
@@ -384,7 +438,7 @@ function locateInboxMessageImage(input: InboxMessageImageInput): Refusal | { ok:
   const anchors = area.filter((folder) => exemptsHidden(folder, protectedHomes));
   const inArea = (path: string) => input.anywhere === true || area.some((folder) => isInside(path, folder));
 
-  const candidates = pathCandidates(src).filter((candidate) => isReviewImagePath(candidate));
+  const candidates = pathCandidates(src).filter((candidate) => (accept === "media" ? inboxInlineMediaKind(candidate) !== null : isReviewImagePath(candidate)));
   if (candidates.length === 0) return refuse(415, "not_an_image", "Only png, jpg, gif, webp, svg, avif, bmp and ico images are shown.") as Refusal;
 
   for (const candidate of candidates) {
@@ -472,6 +526,32 @@ export async function readInboxMessageImageAsync(input: InboxMessageImageInput):
   return finishImage(read.bytes, located, read.mtime);
 }
 
+/**
+ * One picture by its absolute path, wherever it is on this computer: an
+ * attached HTML page's picture outside its folder (packages/server/html-assets.ts,
+ * `pictures`). `refused` is judged on the path as named and on its realpath,
+ * so a symlink into a hidden folder is refused too (`403 image_hidden`); then
+ * rule 4: one descriptor, a regular file within the caps, the bytes sniffed
+ * as an image (an SVG by its `<svg>` root), never the name's type. Never throws.
+ */
+const HIDDEN_ANYWHERE = "That image is a .env file, or in a hidden folder.";
+
+export async function readInboxPictureAsync(named: string, refused: (path: string) => boolean): Promise<InboxMessageImageResult> {
+  if (!isAbsolute(named) || /[\u0000-\u001f\u007f]/.test(named)) return refuse(400, "validation_error", "path: not a usable image path.");
+  if (refused(named)) return refuse(403, "image_hidden", HIDDEN_ANYWHERE);
+  let real: string;
+  try {
+    real = realpathSync(named);
+  } catch (error) {
+    if (isPermissionError(error)) return failRead(403, "image_unreadable", UNREADABLE);
+    return { ...failRead(404, "image_missing", "That image is not on disk."), notYet: true };
+  }
+  if (refused(real)) return refuse(403, "image_hidden", HIDDEN_ANYWHERE);
+  const read = await readImageFileAsync(real);
+  if (!read.ok) return read;
+  return finishImage(read.bytes, { real, named }, read.mtime);
+}
+
 const OPEN_FLAGS = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);
 const TOO_LARGE = "That image is larger than 10 MB.";
 const CHANGED = "That image changed while it was read.";
@@ -495,7 +575,7 @@ function headRefusal(head: Buffer): Refusal | null {
 }
 
 /** The path must still lead to the file a descriptor read, so a parent folder swapped for a symlink in between is caught. */
-function stillSameFile(real: string, stat: { dev: number; ino: number }): boolean {
+export function stillSameFile(real: string, stat: { dev: number; ino: number }): boolean {
   try {
     if (realpathSync(real) !== real) return false;
     const again = statSync(real);

@@ -6,7 +6,7 @@
  * window's usual guards.
  */
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { InboxPromptsSettings } from "@plannotator/core/inbox-types";
@@ -14,6 +14,7 @@ import { INBOX_REMINDER_MAX_CHARS, INBOX_REMINDER_TEXT, INBOX_REMINDER_TEXT_NO_W
 import { DEFAULT_PLAN_APPROVED_PROMPT, DEFAULT_REVIEW_DENIED_SUFFIX } from "@plannotator/shared/prompts";
 import { startInboxServer, type InboxServer } from "./inbox";
 import { createAgentEnvironmentFor } from "./inbox-agents";
+import { addInboxNote, INBOX_NOTE_BLOCK, inboxNoteBlockWith } from "./inbox-agent-notes";
 
 const roots: string[] = [];
 const servers: InboxServer[] = [];
@@ -62,7 +63,6 @@ describe("Settings → Prompts", () => {
       defaults: { wake: INBOX_REMINDER_TEXT, no_wake: INBOX_REMINDER_TEXT_NO_WAKE },
       max: INBOX_REMINDER_MAX_CHARS,
       on: prompts.reminder.on,
-      editable: true,
       wakes: { "claude-code": true, pi: true, opencode: true },
       over: { shared: null, runtimes: { "claude-code": null, pi: null, opencode: null } },
     });
@@ -178,12 +178,33 @@ describe("Settings → Prompts", () => {
     expect((await read(server)).reminder.wakes).toEqual({ "claude-code": true, pi: true, opencode: true });
   });
 
+  test("Guided reviews: the one guide-instructions.md file the review UI edits; set, read back, capped, deleted, config.json untouched", async () => {
+    const { server, dataDir, onDisk } = await world({ displayName: "Ann" });
+    const file = join(dataDir, "guide-instructions.md");
+    expect((await read(server)).guide).toEqual({ text: null, max: 12000 });
+    const saved = await post(server, { serverSession: server.serverSession, prompts: { guide: "Start with the riskiest change." } });
+    expect(saved.status).toBe(200);
+    expect(((await saved.json()) as { prompts: InboxPromptsSettings }).prompts.guide?.text).toBe("Start with the riskiest change.");
+    expect(readFileSync(file, "utf8")).toBe("Start with the riskiest change.\n");
+    // Written by the review UI's route, read here.
+    writeFileSync(file, "Call the tenant a workspace.\n");
+    expect((await read(server)).guide?.text).toBe("Call the tenant a workspace.");
+    const over = await post(server, { serverSession: server.serverSession, prompts: { guide: "x".repeat(12001) } });
+    expect([over.status, ((await over.json()) as { field: string }).field]).toEqual([422, "prompts.guide"]);
+    expect(readFileSync(file, "utf8")).toBe("Call the tenant a workspace.\n");
+    expect((await post(server, { serverSession: server.serverSession, prompts: { guide: null } })).status).toBe(200);
+    expect(existsSync(file)).toBe(false);
+    expect(onDisk()).toEqual({ displayName: "Ann" });
+  });
+
   test("a malformed change is refused before anything is written", async () => {
     const { server, onDisk } = await world({ displayName: "Ann" });
     const bodies: unknown[] = [
       null,
       "text",
       { review: { denied: "no" } },
+      {},
+      { guide: 5 },
       { inbox: {} },
       { inbox: { reminder: 5 } },
       { inbox: { other: "x" } },
@@ -209,5 +230,110 @@ describe("Settings → Prompts", () => {
     const stale = await post(server, { ...change, serverSession: "not-this-one" });
     expect(stale.status).toBe(409);
     expect(onDisk()).toEqual({ displayName: "Ann" });
+  });
+
+  test("rules save beside the reminder, an agent's own beside its reminder; Back to default deletes only the rules", async () => {
+    const { server, onDisk } = await world({ prompts: { inbox: { reminder: "Shared line.", runtimes: { pi: { reminder: "Pi line." } } } } });
+    const save = async (inbox: unknown) => {
+      const response = await post(server, { serverSession: server.serverSession, prompts: { inbox } });
+      expect(response.status).toBe(200);
+      return ((await response.json()) as { prompts: InboxPromptsSettings }).prompts;
+    };
+    let prompts = await save({ rules: "Only message me when you are blocked or done." });
+    prompts = await save({ runtimes: { pi: { rules: "Keep messages under 10 lines." } } });
+    expect(prompts.rules?.shared).toBe("Only message me when you are blocked or done.");
+    expect(prompts.rules?.runtimes).toEqual({ "claude-code": null, pi: "Keep messages under 10 lines.", opencode: null });
+    expect(onDisk().prompts.inbox).toEqual({
+      reminder: "Shared line.",
+      rules: "Only message me when you are blocked or done.",
+      runtimes: { pi: { reminder: "Pi line.", rules: "Keep messages under 10 lines." } },
+    });
+    await save({ rules: null });
+    await save({ runtimes: { pi: { rules: null } } });
+    expect(onDisk().prompts.inbox).toEqual({ reminder: "Shared line.", runtimes: { pi: { reminder: "Pi line." } } });
+  });
+
+  test("rules that would not fit with the reminder they follow are refused with 422 and nothing is written", async () => {
+    const { server, onDisk } = await world({ displayName: "Ann" });
+    const room = (await read(server)).rules!.room.shared;
+    const over = await post(server, { serverSession: server.serverSession, prompts: { inbox: { rules: "r".repeat(room + 1) } } });
+    expect(over.status).toBe(422);
+    expect(onDisk()).toEqual({ displayName: "Ann" });
+    const fits = await post(server, { serverSession: server.serverSession, prompts: { inbox: { rules: "r".repeat(room) } } });
+    expect(fits.status).toBe(200);
+  });
+
+  test("saving rules rewrites the note Plannotator wrote in each agent's instructions; Back to default puts today's block back", async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "plannotator-inbox-prompts-note-")));
+    roots.push(root);
+    const home = join(root, "home");
+    mkdirSync(join(home, ".claude"), { recursive: true });
+    const dataDir = join(root, "data");
+    mkdirSync(dataDir, { recursive: true });
+    previousDataDir = process.env.PLANNOTATOR_DATA_DIR;
+    process.env.PLANNOTATOR_DATA_DIR = dataDir;
+    const agentEnvironment = createAgentEnvironmentFor({ platform: "linux", homeDir: home, env: { HOME: home, PATH: "", CLAUDE_CONFIG_DIR: join(home, ".claude") } });
+    expect(addInboxNote("claude-code", dataDir, agentEnvironment, undefined, { config: {} }).ok).toBe(true);
+    const note = join(home, ".claude", "rules", "plannotator-inbox.md");
+    const server = await startInboxServer({ dataDir, agentEnvironment });
+    servers.push(server);
+    const save = async (inbox: unknown) => expect((await post(server, { serverSession: server.serverSession, prompts: { inbox } })).status).toBe(200);
+    await save({ rules: "Ask me before you delete any file." });
+    expect(readFileSync(note, "utf8")).toBe(`${inboxNoteBlockWith("Ask me before you delete any file.")}\n`);
+    await save({ runtimes: { "claude-code": { rules: "Never send from reviewer sessions." } } });
+    expect(readFileSync(note, "utf8")).toBe(`${inboxNoteBlockWith("Never send from reviewer sessions.")}\n`);
+    await save({ rules: null, runtimes: { "claude-code": { rules: null } } });
+    expect(readFileSync(note, "utf8")).toBe(`${INBOX_NOTE_BLOCK}\n`);
+    // The reminder's own text is no rules change: the note is not touched.
+    await save({ reminder: "Shared line." });
+    expect(readFileSync(note, "utf8")).toBe(`${INBOX_NOTE_BLOCK}\n`);
+    // A note that cannot be written (its folder locked): the save still succeeds and the rules are kept.
+    chmodSync(join(home, ".claude", "rules"), 0o500);
+    try {
+      await save({ rules: "Keep messages short." });
+      expect(readFileSync(note, "utf8")).toBe(`${INBOX_NOTE_BLOCK}\n`);
+      expect(JSON.parse(readFileSync(join(dataDir, "config.json"), "utf8")).prompts.inbox.rules).toBe("Keep messages short.");
+      expect((await read(server)).rules?.shared).toBe("Keep messages short.");
+    } finally {
+      chmodSync(join(home, ".claude", "rules"), 0o755);
+    }
+  });
+
+  test("over /mcp: Codex gets the rules in the instructions even while its note holds them (the Inbox cannot tell which file it reads)", async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "plannotator-inbox-prompts-mcp-")));
+    roots.push(root);
+    const home = join(root, "home");
+    mkdirSync(join(home, ".codex"), { recursive: true });
+    const dataDir = join(root, "data");
+    mkdirSync(dataDir, { recursive: true });
+    const first = { prompts: { inbox: { rules: "Ask me before you delete any file." } } };
+    writeFileSync(join(dataDir, "config.json"), JSON.stringify(first));
+    previousDataDir = process.env.PLANNOTATOR_DATA_DIR;
+    process.env.PLANNOTATOR_DATA_DIR = dataDir;
+    const agentEnvironment = createAgentEnvironmentFor({ platform: "linux", homeDir: home, env: { HOME: home, PATH: "", CODEX_HOME: join(home, ".codex") } });
+    expect(addInboxNote("codex", dataDir, agentEnvironment, undefined, { config: first }).ok).toBe(true);
+    const note = join(home, ".codex", "AGENTS.md");
+    const server = await startInboxServer({ dataDir, agentEnvironment });
+    servers.push(server);
+    const instructions = async (name: string): Promise<string> => {
+      const response = await fetch(`http://127.0.0.1:${server.port}/mcp`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name, version: "1.0.0" } } }),
+      });
+      const text = await response.text();
+      const body = text.trimStart().startsWith("{") ? text : text.split("\n").find((line) => line.startsWith("data: "))!.slice(6);
+      return (JSON.parse(body) as { result: { instructions: string } }).result.instructions;
+    };
+    expect(readFileSync(note, "utf8")).toContain("Ask me before you delete any file.");
+    expect(await instructions("codex-mcp-client")).toContain("Ask me before you delete any file.");
+    expect(await instructions("gemini-cli-mcp-client")).toContain("Ask me before you delete any file.");
+    expect(await instructions("some-mcp-client")).toContain("Ask me before you delete any file.");
+    // New rules: the save rewrites the note, and the next Codex connection gets the new ones in the instructions too.
+    expect((await post(server, { serverSession: server.serverSession, prompts: { inbox: { rules: "Keep messages short." } } })).status).toBe(200);
+    expect(readFileSync(note, "utf8")).toContain("Keep messages short.");
+    const next = await instructions("codex-mcp-client");
+    expect(next).toContain("Keep messages short.");
+    expect(next).not.toContain("Ask me before you delete any file.");
   });
 });

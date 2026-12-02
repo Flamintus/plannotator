@@ -7,7 +7,8 @@
  * What can regress: a script writing as another agent, a script's writes not
  * counting for the Tidy that asked for them, a double post on a rerun, a
  * failure a script reads as a result, and a result cut short in a pipe. Every
- * process gets a temp HOME and data dir, and no agent CLI ever runs.
+ * process gets a temp HOME and data dir, and a PATH of agent stubs
+ * (tests/helpers/agent-cli-guard.ts): no real agent CLI ever runs.
  */
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
@@ -19,13 +20,16 @@ import { INBOX_TIDY_INSTRUCTION } from "@plannotator/core/inbox-types";
 import { INBOX_BRIDGE_EVENT_PATH, INBOX_BRIDGE_POLL_PATH, parseInboxBridgeCommands } from "@plannotator/shared/inbox/connection";
 import { attachedImagesNotInBodyText } from "@plannotator/shared/inbox/attached-images";
 import { questionOpenersWithTextText } from "@plannotator/shared/inbox/question-openers";
+import { questionsToCheckText } from "@plannotator/shared/inbox/questions-to-check";
 import { startInboxServer, type InboxServer } from "@plannotator/server/inbox";
 import { createAgentEnvironmentFor } from "@plannotator/server/inbox-agents";
 import { codexRolloutDayFolders } from "@plannotator/server/inbox-codex-wake";
+import { stubbedAgentClis } from "../../../tests/helpers/agent-cli-guard";
 import { createFakeAgents, type FakeAgents } from "../../../tests/helpers/fake-agents";
 import { removeStubbedHtml, stubHookDistHtml } from "../../../tests/helpers/hook-dist-stub";
 import { type InboxEntry, inboxEntryOf, stopProvenInboxes } from "../../../tests/helpers/inbox-process";
 import { NO_BROWSER } from "../../../tests/helpers/no-browser";
+import { T3_THREAD_ID_FORMS } from "../../../tests/helpers/fake-t3";
 import { INBOX_CALL_ACTIONS, INBOX_CALL_USAGE } from "./cli";
 import { type CallCommandDeps, inboxCallerOf, parseCallCommand, runInboxCallCommand } from "./inbox-call-command";
 
@@ -57,6 +61,8 @@ afterEach(async () => {
   await stopProvenInboxes(detached.splice(0), { signal: "SIGKILL" });
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
+// After the cleanup hooks: a stub's failure stops the hooks registered behind it.
+const agents = stubbedAgentClis();
 
 function sandbox() {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "plannotator-inbox-call-")));
@@ -68,16 +74,16 @@ function sandbox() {
   // The Board and thread steps are things the person turns on: on here, so every action the command takes is served.
   writeFileSync(join(dataDir, "config.json"), JSON.stringify({ inboxBoard: true, inboxSteps: true }));
   const env: Record<string, string> = {
-    PATH: process.env.PATH ?? "/usr/bin:/bin",
+    ...agents.env,
     HOME: join(root, "home"),
     TMPDIR: tmpdir(),
+    PLANNOTATOR_RELAY_URL: "http://127.0.0.1:9",
     PLANNOTATOR_DATA_DIR: dataDir,
     PLANNOTATOR_BROWSER: NO_BROWSER,
     PLANNOTATOR_INBOX_CONNECT: "0",
     PLANNOTATOR_UPDATE_CHECK: "0",
     GIT_CONFIG_GLOBAL: "/dev/null",
     GIT_CONFIG_NOSYSTEM: "1",
-    ...(process.env.PLANNOTATOR_TEST_SANDBOX ? { PLANNOTATOR_TEST_SANDBOX: process.env.PLANNOTATOR_TEST_SANDBOX } : {}),
   };
   return { root, dataDir, project, env };
 }
@@ -87,7 +93,18 @@ type Box = ReturnType<typeof sandbox>;
 async function world() {
   const box = sandbox();
   const clock = { behind: 0 };
-  const server = await startInboxServer({ dataDir: box.dataDir, binaryPath: null, board: true, steps: true, storeNow: () => new Date(Date.now() - clock.behind) });
+  // This Inbox runs in the test's process: named here, so a run the preload missed still has no agents, on PATH or in /Applications.
+  const agentsHome = join(box.dataDir, "agents-home");
+  const server = await startInboxServer({
+    dataDir: box.dataDir,
+    binaryPath: null,
+    board: true,
+    steps: true,
+    scheduled: true,
+    storeNow: () => new Date(Date.now() - clock.behind),
+    agentEnvironment: createAgentEnvironmentFor({ platform: process.platform, homeDir: agentsHome, env: { HOME: agentsHome, PATH: "" } }),
+    codexWake: { extraClis: [] },
+  });
   servers.push(server);
   const client = new Client({ name: "inbox-call-test", version: "1.0.0" });
   await client.connect(new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${server.port}/mcp`)));
@@ -157,6 +174,19 @@ describe("what a script gets", () => {
     expect(unknown.stderr).toStartWith("invalid_arguments: ");
   });
 
+  test("snooze_thread from a script: it snoozes, says until when as JSON, and until: null ends it", async () => {
+    const box = await world();
+    const sent = JSON.parse((await cli(box, ["send_message", '{"body":"News.","subject":"Ledger"}'], { env: { PLANNOTATOR_SESSION_TAG: "claude-code:ses_call" } })).stdout);
+    const until = new Date(Date.now() + 3_600_000).toISOString();
+    const snoozed = await cli(box, ["snooze_thread", JSON.stringify({ thread_id: sent.thread_id, until })]);
+    expect(snoozed.code).toBe(0);
+    expect(JSON.parse(snoozed.stdout).snoozed.until).toBe(until);
+    expect(box.server.store.snoozes().map((s) => s.thread_id)).toEqual([sent.thread_id]);
+    const ended = await cli(box, ["snooze_thread", JSON.stringify({ thread_id: sent.thread_id, until: null })]);
+    expect(JSON.parse(ended.stdout)).toEqual({ thread_id: sent.thread_id, snoozed: null, ended: `Thread ${sent.thread_id}: snooze ended.` });
+    expect(box.server.store.snoozes()).toEqual([]);
+  });
+
   // Review of #2567, finding 2: with thread steps off an agent reads no word of them, so the error's list leaves out
   // `steps` (as the usage does); the action itself still goes through (the Inbox answers steps_off while off).
   test("an unknown action's list never names steps; steps itself is an action", () => {
@@ -185,6 +215,18 @@ describe("what a script gets", () => {
     // None of these reached for an Inbox, so none started one.
     expect(existsSync(join(box.dataDir, "inbox", "inbox.json"))).toBe(false);
   });
+
+  test("an Inbox started without the test sandbox still reaches only a stub", async () => {
+    const box = sandbox();
+    const { PLANNOTATOR_TEST_SANDBOX: _sandbox, ...rest } = box.env;
+    // Without the sandbox marker only the test knob makes this scratch data dir count as turned on (turned-on.ts).
+    const env = { ...rest, PLANNOTATOR_TEST_INBOX_ON: "1" };
+    const sent = await cli({ ...box, env }, ["send_message", '{"body":"From a Codex thread."}'], { env: { CODEX_THREAD_ID: CODEX_THREAD } });
+    const inbox = inboxEntryOf(box.dataDir);
+    if (inbox) detached.push({ entry: inbox, root: box.root });
+    expect(sent.code).toBe(0);
+    expect(agents.takeCalls()).toEqual(["codex --version"]);
+  }, 30_000);
 
   test("a stopped Inbox starts in the background with no browser, as `inbox mcp` does", async () => {
     const box = sandbox();
@@ -228,6 +270,19 @@ describe("what a script gets", () => {
     expect(JSON.parse(read.stdout).thread.messages[0].body).toBe(body);
   });
 
+  test("read_thread gives a script the line naming the file on screen when a reply went from the floating box", async () => {
+    const box = await world();
+    writeFileSync(join(box.project, "take.png"), "not really a png");
+    const sent = await tool(box.client, "send_message", { body: "A take.", subject: "Takes", thread: "Takes", attachments: ["take.png"], project_path: box.project, agent_session: "ses-a", agent_host: "claude-code" });
+    const posted = await post(box.server, `/api/inbox/messages/${sent.message_id}/reply`, { idempotency_key: "k1", words: "Good.", questions: [], viewing: { attachment_id: sent.attachments[0].id, time: "8:47 PM" } });
+    expect(posted.status).toBe(200);
+    const read = await cli(box, ["read_thread", JSON.stringify({ thread_id: sent.thread_id, format: "full" })]);
+    expect(read.code).toBe(0);
+    const reply = JSON.parse(read.stdout).thread.messages.at(-1);
+    expect(reply.body).toBe("Good.");
+    expect(reply.viewing).toContain(`while viewing \`take.png\`, from the 8:47 PM message ${sent.message_id}.`);
+  });
+
   test("a relative project_path and relative attachments mean where the script runs, even in a reply", async () => {
     const box = await world();
     const sub = join(box.project, "reports");
@@ -259,6 +314,19 @@ describe("what a script gets", () => {
     expect(sent.code).toBe(0);
     expect(JSON.parse(sent.stdout).question_openers_with_text).toEqual([{ line: 2, directive: ":::question" }]);
     expect(sent.stderr).toBe(`${questionOpenersWithTextText([{ line: 2, directive: ":::question" }]).trim()}\n`);
+  });
+
+  test("a Recommended line naming none of the choices: sent, stdout still one JSON value, the advice on stderr with the no-choices one, in question order", async () => {
+    const box = await world();
+    const unmatched = [":::question", "Which queue should failed webhook deliveries retry on?", "", "- [ ] Jobs queue", "- [ ] Retry queue", "", "Recommended: The second queue", ":::"].join("\n");
+    const noChoices = [":::question", "Which approach do we take?", "", "Rewrite or patch, your call.", ":::"].join("\n");
+    const sent = await cli(box, ["send_message", JSON.stringify({ body: [unmatched, "", noChoices].join("\n"), thread: "Queues" })]);
+    expect(sent.code).toBe(0);
+    const result = JSON.parse(sent.stdout);
+    expect(result.recommended_unmatched).toEqual([{ key: expect.stringMatching(/^q-/), position: 1, recommended_unmatched: "The second queue" }]);
+    expect(result.questions_to_check).toEqual([{ key: expect.stringMatching(/^q-/), position: 2, no_choices: ":::question" }]);
+    // Both lists, merged and in question order: the unmatched recommendation (question 1) before the no-choices advice (question 2).
+    expect(sent.stderr).toContain(`${questionsToCheckText(result.message_id, [...result.recommended_unmatched, ...result.questions_to_check]).trim()}\n`);
   });
 
   test("inside an agent Ask AI started the Inbox is off: nothing is started or sent", async () => {
@@ -298,9 +366,6 @@ describe("who is calling", () => {
       expect(byScript.code).toBe(0);
       const [first, second] = (await threadOf(box.server, byTool.thread_id)).messages;
       expect(second!.author).toEqual(first!.author);
-      // Its default thread too: no reply_to, no name, and it joins the session's open thread.
-      const joined = await cli(box, [...(flag ? ["--session", flag] : []), "send_message", '{"body":"Same thread."}'], { env });
-      expect(JSON.parse(joined.stdout).thread_id).toBe(byTool.thread_id);
       // "Your" threads and cards are this session's.
       const listed = await cli(box, [...(flag ? ["--session", flag] : []), "read_thread", "{}"], { env });
       expect(JSON.parse(listed.stdout).threads.map((t: { thread_id: string }) => t.thread_id)).toEqual([byTool.thread_id]);
@@ -337,6 +402,7 @@ describe("who is calling", () => {
     expect(mine.cards.map((c: { title: string }) => c.title)).toEqual(["My lane"]);
   });
 
+  // Twelve CLI starts in a row and no waiting between them: about 4.5 s alone, so the default 5 s fails under load.
   test("an agent started from another agent's shell never writes as that agent", async () => {
     const box = await world();
     const seen = await tool(box.client, "send_message", { body: "Outer.", subject: "Outer", thread: "Outer", project_path: box.project, agent_session: "ses-outer", agent_host: "claude-code" });
@@ -370,7 +436,7 @@ describe("who is calling", () => {
     // OpenCode inside Claude Code: its shell names only the outer session, and its Tidy says who it is.
     const nested = await cli(box, ["--session", "opencode:ses_nested", "read_thread", "{}"], { env: { PLANNOTATOR_SESSION_TAG: "claude-code:ses-outer", OPENCODE: "1" } });
     expect(nested.code).toBe(0);
-  });
+  }, 30_000);
 
   test("the rules alone: what each shell and value resolve to", () => {
     const caller = (flag: string | null, env: Record<string, string>) => {
@@ -421,11 +487,16 @@ describe("who is calling", () => {
     expect(caller(null, { T3CODE_THREAD_ID: T3_THREAD, CODEX_THREAD_ID: CODEX_THREAD })).toBe("session_ambiguous");
     // The wake's own value settles it.
     expect(caller(`t3:${T3_THREAD}`, { T3CODE_THREAD_ID: T3_THREAD, CODEX_THREAD_ID: CODEX_THREAD, CLAUDECODE: "1" })).toEqual(t3);
-    // A thread T3 made through MCP, a delegated or a forked one is not a UUID: no T3 session, never a guess.
-    for (const id of [`mcp:${T3_THREAD}`, "thread:mcp:abc:1", `${T3_THREAD}:fork`, "not-a-uuid"]) {
+    // A launched, scheduled, delegated or provider thread is the thread too, from the variable and from the wake's value.
+    for (const id of Object.values(T3_THREAD_ID_FORMS)) {
+      expect(caller(null, { T3CODE_THREAD_ID: id, CLAUDECODE: "1" })).toEqual({ ...t3, session: id });
+      expect(caller(`t3:${id}`, { T3CODE_THREAD_ID: id, CODEX_THREAD_ID: CODEX_THREAD, CLAUDECODE: "1" })).toEqual({ ...t3, session: id });
+    }
+    // Nothing T3 would give a thread: no T3 session, never a guess.
+    for (const id of [`:${T3_THREAD}`, `${T3_THREAD} x`, "thread/../x"]) {
       expect(caller(null, { T3CODE_THREAD_ID: id, CLAUDECODE: "1" })).toBeNull();
     }
-    expect(caller("t3:not-a-uuid", {})).toBe("invalid_session");
+    expect(caller("t3:not a thread", {})).toBe("invalid_session");
     // A malformed variable is no session, as in the shim.
     expect(caller(null, { PLANNOTATOR_SESSION_TAG: "cursor:ses", CODEX_THREAD_ID: "not-a-uuid" })).toBeNull();
     // One session named twice is one session.

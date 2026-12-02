@@ -174,16 +174,19 @@ describe('where the threads on a document are drawn', () => {
 });
 
 describe('a message holding a comment thread still open opens unfolded', () => {
-  const fold = (folded: string[], hidden: string[][], revealed: number[] = []) => ({ folded: new Set(folded), hidden, revealed: new Set(revealed) });
+  const fold = (folded: string[], hidden: string[][], shown: number[] = hidden.map(() => 0)) => ({ folded: new Set(folded), hidden, shown });
 
   test('out of its fold and of "N earlier messages", the run cut around it; the others stay as they are', () => {
     const next = unfoldOpenThreads(fold(['a0', 'r0', 'a1', 'r1', 'a2', 'r2'], [['r0', 'a1', 'r1']]), new Set(['a1']));
     expect([...next.folded]).toEqual(['a0', 'r0', 'r1', 'a2', 'r2']);
     expect(next.hidden).toEqual([['r0'], ['r1']]);
+    expect(next.shown).toEqual([0, 0]);
+    // A run opened partly: what showed still shows.
+    expect(unfoldOpenThreads(fold(['a1'], [['r0', 'a1', 'r1', 'r2']], [2]), new Set(['a1'])).shown).toEqual([0, 2]);
   });
 
   test('once: the person may fold it again; a run the person opened stays open; nothing to open, the same fold', () => {
-    const once = unfoldOpenThreads(fold(['a0', 'a1', 'a2', 'a3', 'a4'], [['a1', 'a2']], [0]), new Set(['a3']));
+    const once = unfoldOpenThreads(fold(['a0', 'a1', 'a2', 'a3', 'a4'], [['a1', 'a2']], [2]), new Set(['a3']));
     expect(once.hidden).toEqual([]);
     const foldedAgain = { ...once, folded: new Set([...once.folded, 'a3']) };
     expect(unfoldOpenThreads(foldedAgain, new Set(['a3']))).toBe(foldedAgain);

@@ -2,8 +2,6 @@
 set -e
 
 REPO="backnotprop/plannotator"
-SEM_REPO="Ataraxy-Labs/sem"
-SEM_VERSION="v0.8.0"
 INSTALL_DIR="$HOME/.local/bin"
 
 # First plannotator release that carries SLSA build-provenance attestations.
@@ -70,7 +68,7 @@ MODEL_INVOCABLE_FLAG=""
 NON_INTERACTIVE=0
 RECONFIGURE=0
 # Binary-only mode. Installs just the plannotator binary (to $INSTALL_DIR) and
-# no persistent state elsewhere — no sem sidecar, no CallDiff or agent-terminal runtime, no
+# no persistent state elsewhere — no CallDiff or agent-terminal runtime, no
 # skills, hooks, slash commands, or per-agent config (Claude, Codex, OpenCode,
 # Gemini, Kiro, Vibe, Qwen Code). Set by --minimal (1) / --no-minimal (0); -1 =
 # neither flag given (fall through to the PLANNOTATOR_MINIMAL env var). Resolved
@@ -141,8 +139,8 @@ Options:
                          (e.g. plannotator-review,plannotator-compound), or
                          "none". Skills are user-invoked-only by default.
   --minimal              Install only the plannotator binary (aliased
-                         --binary-only). Skips the sem semantic-diff sidecar,
-                         the CallDiff runtime, the agent-terminal runtime, and every per-agent
+                         --binary-only). Skips the CallDiff runtime, the
+                         agent-terminal runtime, and every per-agent
                          integration (skills, hooks, slash commands, and config
                          for Claude, Codex, OpenCode, Gemini, Kiro, and Vibe). No
                          persistent state is written outside $HOME/.local/bin
@@ -224,11 +222,6 @@ gh login is required. The credential-free path needs one JSON tool on PATH
 (node, python3, or jq) to extract the bundle; without one, and whenever the
 public bundle fetch or bundle verification does not complete, gh's
 authenticated fetch runs as the fallback.
-
-The optional semantic-diff sidecar (the 'sem' binary, used by code review) is
-installed after Plannotator itself. Skip it by exporting
-PLANNOTATOR_SKIP_SEM_INSTALL=1. Its download is time-bounded, so a slow network
-never blocks an otherwise-complete install.
 
 The optional annotate agent terminal runtime is installed after Plannotator
 itself. Skip it by exporting PLANNOTATOR_SKIP_AGENT_TERMINAL_INSTALL=1. If
@@ -423,7 +416,7 @@ done
 
 # Resolve binary-only mode. Precedence: --minimal / --no-minimal flag >
 # PLANNOTATOR_MINIMAL env var > default (off). The env var lets `curl ... | bash`
-# runs opt in without a flag, matching how PLANNOTATOR_SKIP_SEM_INSTALL et al.
+# runs opt in without a flag, matching how PLANNOTATOR_SKIP_SKILLS_INSTALL et al.
 # work; --no-minimal lets a flag override an env var that enables it.
 minimal=0
 case "${PLANNOTATOR_MINIMAL:-}" in
@@ -845,14 +838,148 @@ if [ "$verify_attestation" -eq 1 ]; then
     fi
 fi
 
-binary_url="https://github.com/${REPO}/releases/download/${latest_tag}/${binary_name}"
+release_download_url_allowed() {
+    local url="$1" authority host
+    case "$url" in
+        https://*) authority="${url#https://}" ;;
+        http://*) authority="${url#http://}" ;;
+        *) return 1 ;;
+    esac
+    authority="${authority%%[/?#]*}"
+    case "$authority" in
+        ""|*@*) return 1 ;;
+    esac
+    case "$url" in
+        https://*) return 0 ;;
+    esac
+    host="$(printf '%s' "$authority" | tr '[:upper:]' '[:lower:]')"
+    case "$host" in
+        "[::1]"|"[::1]:"*) return 0 ;;
+    esac
+    host="${host%%:*}"
+    [ "$host" = "localhost" ] && return 0
+    [[ "$host" =~ ^127\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$ ]]
+}
+
+release_download_base="https://github.com/${REPO}/releases/download"
+release_download_override="${PLANNOTATOR_RELEASE_DOWNLOAD_URL:-}"
+# Read the value as update-prepare does (trim, then drop trailing slashes), so
+# the binary and the checksum Plannotator pinned come from the same place.
+release_download_override="${release_download_override#"${release_download_override%%[![:space:]]*}"}"
+release_download_override="${release_download_override%"${release_download_override##*[![:space:]]}"}"
+while [ "${release_download_override%/}" != "$release_download_override" ]; do
+    release_download_override="${release_download_override%/}"
+done
+if [ -n "$release_download_override" ] && release_download_url_allowed "$release_download_override"; then
+    release_download_base="$release_download_override"
+fi
+
+binary_url="${release_download_base}/${latest_tag}/${binary_name}"
 checksum_url="${binary_url}.sha256"
 
 mkdir -p "$INSTALL_DIR"
 
-tmp_file=$(mktemp)
-# A stalled download gives up after a minute (an update holds its lock while it runs).
-curl -fsSL -o "$tmp_file" --speed-limit 1 --speed-time 60 "$binary_url"
+# Release downloads retry a dropped connection (#2788): one HTTP/2 reset or
+# timeout used to fail the whole install or update. This is for the small
+# .sha256; the binary resumes instead (download_release_binary below).
+# --retry-all-errors (curl 7.71+) also retries the errors plain
+# --retry treats as final, such as an HTTP/2 stream error (curl 92); an older
+# curl rejects the option, so it gets --retry alone. The probe puts the
+# option before --version, which ends curl's option parsing.
+curl_retry_args=(--retry 3 --retry-delay 2)
+if curl --retry-all-errors --version >/dev/null 2>&1; then
+    curl_retry_args+=(--retry-all-errors)
+fi
+
+# download_release_file <url> <file> <max seconds> [<retry seconds>]: each
+# attempt must connect within 30 s, gives up after a minute below 1 byte/s (an
+# update holds its lock while it runs) and after <max seconds>, and no retry
+# starts after <retry seconds> (default: <max seconds>). When curl still ends
+# in an HTTP/2 error (92), one more run goes over HTTP/1.1. Returns curl's
+# exit status.
+download_release_file() {
+    _dl_status=0
+    curl -fsSL "${curl_retry_args[@]}" --connect-timeout 30 --max-time "$3" --retry-max-time "${4:-$3}" \
+        --speed-limit 1 --speed-time 60 -o "$2" "$1" || _dl_status=$?
+    if [ "$_dl_status" -eq 92 ]; then
+        echo "The download hit an HTTP/2 error; trying again over HTTP/1.1..." >&2
+        _dl_status=0
+        curl -fsSL --http1.1 "${curl_retry_args[@]}" --connect-timeout 30 --max-time "$3" --retry-max-time "${4:-$3}" \
+            --speed-limit 1 --speed-time 60 -o "$2" "$1" || _dl_status=$?
+    fi
+    return "$_dl_status"
+}
+
+# download_release_binary <url> <file>: the binary download continues where a
+# dropped or stalled connection stopped, instead of starting the ~200 MB again
+# from zero. Each attempt is one curl run: the first starts at byte 0, each
+# later one asks for the rest with a Range request (curl -C -), always from
+# <url> again (a github.com URL that redirects to a signed one that expires,
+# so the redirected URL is never reused). curl's own --retry is not used here:
+# it throws away the bytes of the attempt it retries. Bounds: at most 30
+# attempts, at most 4 in a row that add no bytes, 2 s apart, and nothing runs
+# past 6 hours from the start, so a link at about 10 KB/s still finishes the
+# binary and a dead or trickling one stops. A stall (below 1 byte/s for 60 s)
+# ends an attempt and the next one continues. A server that ignores the Range
+# (curl exit 33) gets the whole file again, and later attempts start from zero.
+# After an HTTP/2 error (curl 92) the attempts go over HTTP/1.1. curl's error
+# is printed only when it gives up, and the status is its last exit code. The
+# SHA-256 check below still covers the whole file.
+# PLANNOTATOR_DOWNLOAD_STALL_SECONDS and PLANNOTATOR_DOWNLOAD_RETRY_DELAY are
+# internal knobs for the tests.
+download_release_binary() {
+    _db_url="$1"
+    _db_file="$2"
+    _db_stall="${PLANNOTATOR_DOWNLOAD_STALL_SECONDS:-60}"
+    case "$_db_stall" in ''|*[!0-9]*|0) _db_stall=60 ;; esac
+    _db_delay="${PLANNOTATOR_DOWNLOAD_RETRY_DELAY:-2}"
+    case "$_db_delay" in ''|*[!0-9]*) _db_delay=2 ;; esac
+    _db_deadline=$((SECONDS + 21600))
+    _db_attempt=0
+    _db_idle=0
+    _db_range=1
+    _db_http=()
+    while :; do
+        _db_attempt=$((_db_attempt + 1))
+        _db_resume=()
+        _db_have=$(wc -c < "$_db_file" 2>/dev/null | tr -d ' ') || _db_have=0
+        case "$_db_have" in ''|*[!0-9]*) _db_have=0 ;; esac
+        if [ "$_db_have" -gt 0 ]; then
+            if [ "$_db_range" -eq 1 ]; then
+                _db_resume=(-C -)
+            else
+                : > "$_db_file"
+                _db_have=0
+            fi
+        fi
+        _db_left=$((_db_deadline - SECONDS))
+        [ "$_db_left" -ge 1 ] || _db_left=1
+        _db_status=0
+        _db_err=$(curl -fsSL ${_db_http[@]+"${_db_http[@]}"} ${_db_resume[@]+"${_db_resume[@]}"} \
+            --connect-timeout 30 --max-time "$_db_left" --speed-limit 1 --speed-time "$_db_stall" \
+            -o "$_db_file" "$_db_url" 2>&1) || _db_status=$?
+        [ "$_db_status" -ne 0 ] || return 0
+        if [ "$_db_status" -eq 33 ]; then
+            _db_range=0
+        fi
+        if [ "$_db_status" -eq 92 ] && [ "${#_db_http[@]}" -eq 0 ]; then
+            echo "The download hit an HTTP/2 error; trying again over HTTP/1.1..." >&2
+            _db_http=(--http1.1)
+        fi
+        _db_now=$(wc -c < "$_db_file" 2>/dev/null | tr -d ' ') || _db_now=0
+        case "$_db_now" in ''|*[!0-9]*) _db_now=0 ;; esac
+        if [ "$_db_now" -gt "$_db_have" ]; then
+            _db_idle=0
+        else
+            _db_idle=$((_db_idle + 1))
+        fi
+        if [ "$_db_attempt" -ge 30 ] || [ "$_db_idle" -ge 4 ] || [ "$SECONDS" -ge "$_db_deadline" ]; then
+            [ -z "$_db_err" ] || printf '%s\n' "$_db_err" >&2
+            return "$_db_status"
+        fi
+        sleep "$_db_delay"
+    done
+}
 
 # Safe updates (step 1): `plannotator update`, Update now and auto-update run
 # this script after the running Plannotator downloaded it, and the .sha256 of
@@ -884,14 +1011,89 @@ else
         # Plannotator, never the network): check as before rather than block.
         echo "Note: the update carried no checksum for ${binary_name}; checking the release's .sha256 instead."
     fi
-    expected_checksum=$(curl -fsSL "$checksum_url" | cut -d' ' -f1)
+    checksum_file=$(mktemp)
+    checksum_status=0
+    download_release_file "$checksum_url" "$checksum_file" 120 || checksum_status=$?
+    if [ "$checksum_status" -ne 0 ]; then
+        rm -f "$checksum_file"
+        echo "Could not download the checksum for ${binary_name} ${latest_tag} (curl exit ${checksum_status}). Nothing was changed; try again later." >&2
+        exit 1
+    fi
+    expected_checksum=$(cut -d' ' -f1 < "$checksum_file" | tr -d '\r' | tr 'ABCDEF' 'abcdef')
+    rm -f "$checksum_file"
+    # The same shape check as the pinned value: an empty or garbled .sha256
+    # (a proxy's page, a cut-off file) never gets as far as the compare.
+    case "$expected_checksum" in
+        *[!0123456789abcdef]*) expected_checksum="" ;;
+    esac
+    if [ "${#expected_checksum}" -ne 64 ]; then
+        echo "The checksum file for ${binary_name} ${latest_tag} is not a SHA-256 checksum. Nothing was changed; try again later." >&2
+        exit 1
+    fi
 fi
 
-if [ "$(uname -s)" = "Darwin" ]; then
-    actual_checksum=$(shasum -a 256 "$tmp_file" | cut -d' ' -f1)
-else
-    actual_checksum=$(sha256sum "$tmp_file" | cut -d' ' -f1)
+sha256_of() {
+    if [ "$(uname -s)" = "Darwin" ]; then
+        shasum -a 256 "$1" | cut -d' ' -f1
+    else
+        sha256sum "$1" | cut -d' ' -f1
+    fi
+}
+
+packed_suffixes=".tar.xz .gz"
+case "${PLANNOTATOR_SKIP_COMPRESSED_DOWNLOAD:-}" in
+    1|true|yes|TRUE|YES|True|Yes) packed_suffixes="" ;;
+esac
+
+can_unpack() {
+    case "$1" in
+        .tar.xz) command -v tar >/dev/null 2>&1 && { [ "$(uname -s)" = "Darwin" ] || command -v xz >/dev/null 2>&1; } ;;
+        .gz) command -v gzip >/dev/null 2>&1 ;;
+        *) return 1 ;;
+    esac
+}
+
+unpack_release_asset() {
+    case "$1" in
+        .tar.xz) tar -xJOf "$2" "$binary_name" ;;
+        .gz) gzip -dc < "$2" ;;
+    esac > "$3" 2>/dev/null
+}
+
+tmp_file=$(mktemp)
+taken=""
+actual_checksum=""
+for packed_suffix in $packed_suffixes; do
+    can_unpack "$packed_suffix" || continue
+    curl -fsSLI -o /dev/null --connect-timeout 30 --max-time 60 "${binary_url}${packed_suffix}" 2>/dev/null || continue
+    packed_file=$(mktemp)
+    if download_release_binary "${binary_url}${packed_suffix}" "$packed_file" 2>/dev/null &&
+        unpack_release_asset "$packed_suffix" "$packed_file" "$tmp_file"; then
+        actual_checksum=$(sha256_of "$tmp_file")
+        if [ "$actual_checksum" = "$expected_checksum" ]; then
+            taken="${binary_name}${packed_suffix}"
+        fi
+    fi
+    rm -f "$packed_file"
+    [ -z "$taken" ] || break
+    : > "$tmp_file"
+    actual_checksum=""
+done
+
+if [ -z "$taken" ]; then
+    # Exit 1, not curl's code: the updater gives some codes a meaning.
+    binary_status=0
+    download_release_binary "$binary_url" "$tmp_file" || binary_status=$?
+    if [ "$binary_status" -ne 0 ]; then
+        rm -f "$tmp_file"
+        echo "Could not download ${binary_name} ${latest_tag} (curl exit ${binary_status}). Nothing was changed; try again later." >&2
+        exit 1
+    fi
+    taken="$binary_name"
 fi
+echo "Downloaded ${taken}."
+
+[ -n "$actual_checksum" ] || actual_checksum=$(sha256_of "$tmp_file")
 
 if [ "$actual_checksum" != "$expected_checksum" ]; then
     rm -f "$tmp_file"
@@ -1211,113 +1413,6 @@ if [ "$T3_HOOK_FLAG" -ne -1 ]; then
     fi
 fi
 
-# The sem archives' SHA-256 for SEM_VERSION, pinned here instead of read from
-# the release's checksums.txt, which would come over the same connection as
-# the archive. Bump them with SEM_VERSION (keep install.ps1 / install.cmd in step).
-sem_sha256_for_asset() {
-    case "$1" in
-        sem-darwin-arm64.tar.gz) echo "a98235ac9f8fae93364ddb7c681036fbe33af756db40e067331ef2091ecc8e6a" ;;
-        sem-linux-arm64.tar.gz)  echo "c0d4ccede55e166481358013c397f2772e4d76b72df45d567c45792b8033aec9" ;;
-        sem-linux-x86_64.tar.gz) echo "d3476497d8e5648ddb4aa6f82f75ad1a21d0155a5941744c744f464109928707" ;;
-        *)                       return 1 ;;
-    esac
-}
-
-sem_asset_for_platform() {
-    case "$platform" in
-        darwin-arm64) echo "sem-darwin-arm64.tar.gz" ;;
-        linux-arm64)  echo "sem-linux-arm64.tar.gz" ;;
-        linux-x64)    echo "sem-linux-x86_64.tar.gz" ;;
-        *)            return 1 ;;
-    esac
-}
-
-install_sem_sidecar() {
-    case "${PLANNOTATOR_SKIP_SEM_INSTALL:-}" in
-        1|true|yes|TRUE|YES|True|Yes)
-            echo "Skipping semantic diff sidecar install (PLANNOTATOR_SKIP_SEM_INSTALL is set)"
-            return 0
-            ;;
-    esac
-
-    sem_asset="$(sem_asset_for_platform 2>/dev/null || true)"
-    if [ -z "$sem_asset" ]; then
-        echo "Skipping semantic diff sidecar install (sem does not publish ${platform})"
-        return 0
-    fi
-
-    sem_dir="${_config_dir}/vendor/sem/${SEM_VERSION}"
-    sem_bin="${sem_dir}/sem"
-    if [ -x "$sem_bin" ] && "$sem_bin" --version 2>/dev/null | grep -q '^sem '; then
-        echo "Semantic diff sidecar already installed at ${sem_bin}"
-        return 0
-    fi
-
-    tmp_sem_dir="$(mktemp -d)"
-    sem_archive="${tmp_sem_dir}/${sem_asset}"
-    sem_base_url="https://github.com/${SEM_REPO}/releases/download/${SEM_VERSION}"
-
-    # Bounded so a slow/hung download of this optional sidecar can't wedge an
-    # install where plannotator itself already landed. On timeout curl fails and
-    # we skip gracefully. Opt out entirely with PLANNOTATOR_SKIP_SEM_INSTALL=1.
-    if ! curl -fsSL --connect-timeout 10 --max-time 120 -o "$sem_archive" "${sem_base_url}/${sem_asset}"; then
-        echo "Skipping semantic diff sidecar install (download failed)"
-        rm -rf "$tmp_sem_dir"
-        return 0
-    fi
-
-    expected_sem_checksum="$(sem_sha256_for_asset "$sem_asset" 2>/dev/null || true)"
-    if [ -z "$expected_sem_checksum" ]; then
-        echo "Skipping semantic diff sidecar install (checksum missing for ${sem_asset})"
-        rm -rf "$tmp_sem_dir"
-        return 0
-    fi
-
-    if [ "$(uname -s)" = "Darwin" ]; then
-        actual_sem_checksum="$(shasum -a 256 "$sem_archive" | cut -d' ' -f1)"
-    else
-        actual_sem_checksum="$(sha256sum "$sem_archive" | cut -d' ' -f1)"
-    fi
-
-    if [ "$actual_sem_checksum" != "$expected_sem_checksum" ]; then
-        echo "Skipping semantic diff sidecar install (checksum mismatch)"
-        rm -rf "$tmp_sem_dir"
-        return 0
-    fi
-
-    if ! tar -xzf "$sem_archive" -C "$tmp_sem_dir"; then
-        echo "Skipping semantic diff sidecar install (extract failed)"
-        rm -rf "$tmp_sem_dir"
-        return 0
-    fi
-
-    extracted_sem="$(find "$tmp_sem_dir" -type f -name sem -print -quit)"
-    if [ -z "$extracted_sem" ]; then
-        echo "Skipping semantic diff sidecar install (binary missing from archive)"
-        rm -rf "$tmp_sem_dir"
-        return 0
-    fi
-
-    if ! mkdir -p "$sem_dir"; then
-        echo "Skipping semantic diff sidecar install (directory creation failed)"
-        rm -rf "$tmp_sem_dir"
-        return 0
-    fi
-    if ! cp "$extracted_sem" "$sem_bin"; then
-        echo "Skipping semantic diff sidecar install (copy failed)"
-        rm -rf "$tmp_sem_dir"
-        return 0
-    fi
-    if ! chmod +x "$sem_bin"; then
-        echo "Skipping semantic diff sidecar install (chmod failed)"
-        rm -f "$sem_bin"
-        rm -rf "$tmp_sem_dir"
-        return 0
-    fi
-    rm -rf "$tmp_sem_dir"
-    echo "Semantic diff sidecar installed to ${sem_bin}"
-}
-
 install_agent_terminal_runtime() {
     case "${PLANNOTATOR_SKIP_AGENT_TERMINAL_INSTALL:-}" in
         1|true|yes|TRUE|YES|True|Yes)
@@ -1344,7 +1439,6 @@ install_call_flow_runtime() {
     fi
 }
 
-install_sem_sidecar
 install_agent_terminal_runtime
 install_call_flow_runtime
 
@@ -1651,23 +1745,51 @@ repair_legacy_plugin_hooks "$PLUGIN_MARKETPLACE_DIR" || true
 # (${CLAUDE_CONFIG_DIR:-~/.claude}/plugins/installed_plugins.json, at user
 # scope), run the two commands this script used to only print. This runs after
 # the repair above, so a repaired clone is what gets copied. It never installs
-# the plugin, never touches another marketplace or plugin, never prompts (stdin
+# the plugin, never touches another marketplace or plugin (apart from the
+# companion plannotator-run, below), never prompts (stdin
 # is /dev/null), and never fails the install: each command is time-bounded and
 # a failure prints the manual commands. Opt out with --skip-claude-plugin,
 # PLANNOTATOR_SKIP_CLAUDE_PLUGIN_UPDATE=1 or skipInstall.claudePlugin; --minimal
 # exits before this. install.ps1 / install.cmd carry the same steps.
 CLAUDE_PLUGIN_ID="plannotator@plannotator"
+# The companion plugin (apps/hook-run): installed, then kept updated, next to
+# the plugin above, only on Claude Code 2.1.326 or later, because Claude Code
+# before 2.1.326 refuses the companion's hook. Never removed on an older one.
+CLAUDE_RUN_PLUGIN_ID="plannotator-run@plannotator"
+CLAUDE_RUN_PLUGIN_MIN_CLAUDE="2.1.326"
 CLAUDE_PLUGIN_REGISTRY="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/plugins/installed_plugins.json"
+# Claude Code's user settings: `claude plugin disable` writes
+# "plannotator@plannotator": false under enabledPlugins here.
+CLAUDE_USER_SETTINGS="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/settings.json"
+# The record the daily check keeps (packages/server/claude-run-companion.ts,
+# RUN_COMPANION_MARKER, in the data dir). The companion is installed once per
+# Claude Code config folder, so companionSeenIn has one entry per folder (its
+# real path): {"seen":true,"mainInstalledAt":"<the main plugin's installedAt>"},
+# written once the companion was installed by Plannotator or found installed
+# there. Absent now, with this folder's entry from this same install of the
+# main plugin, means the person removed it, and it stays removed. No entry
+# (another folder, an older record), or a main plugin installed again since
+# (Claude Code sets installedAt anew; an update keeps it): it is installed.
+CLAUDE_RUN_PLUGIN_MARKER="$_config_dir/claude-run-companion.json"
 # none | manual (installed, no claude CLI) | skipped | updated | current | failed
 # | no-marketplace (the plannotator marketplace is gone; re-add it)
 claude_plugin_state="none"
 claude_plugin_version=""
+# The installed plugin's version before this run (for notify_claude_plugin_reload).
+claude_plugin_from_version=""
 
-# The registry value for plannotator@plannotator (a JSON array of per-scope
-# install records; an object in the older v1 file), or nothing.
+# The registry value for plannotator@plannotator, or the plugin id in $1 (a
+# JSON array of per-scope install records; an object in the older v1 file),
+# or nothing.
 claude_plugin_registry_entry() {
-    [ -f "$CLAUDE_PLUGIN_REGISTRY" ] || return 0
-    awk -v key="\"$CLAUDE_PLUGIN_ID\"" '
+    claude_json_member "$CLAUDE_PLUGIN_REGISTRY" "${1:-$CLAUDE_PLUGIN_ID}"
+}
+
+# The text of the first object or array value of key $2 in JSON file $1, or
+# nothing.
+claude_json_member() {
+    [ -f "$1" ] || return 0
+    awk -v key="\"$2\"" '
         { buf = buf $0 "\n" }
         END {
             pos = 1
@@ -1699,7 +1821,7 @@ claude_plugin_registry_entry() {
                 }
                 pos = i + length(key)
             }
-        }' "$CLAUDE_PLUGIN_REGISTRY" 2>/dev/null || true
+        }' "$1" 2>/dev/null || true
 }
 
 # The user-scope install record (flat JSON object text), or nothing. A record
@@ -1707,7 +1829,7 @@ claude_plugin_registry_entry() {
 # project- or local-scope-only install is left alone, because `claude plugin
 # update` works on the user scope by default.
 claude_plugin_user_record() {
-    _cp_entry=$(claude_plugin_registry_entry | tr -d '\r\n')
+    _cp_entry=$(claude_plugin_registry_entry "${1:-}" | tr -d '\r\n')
     [ -n "$(printf '%s' "$_cp_entry" | tr -d ' \t[]{}')" ] || return 0
     if printf '%s' "$_cp_entry" | grep -q '"scope"[[:space:]]*:'; then
         printf '%s' "$_cp_entry" | tr '}' '\n' |
@@ -1715,6 +1837,62 @@ claude_plugin_user_record() {
     else
         printf '%s\n' "$_cp_entry"
     fi
+}
+
+# The person turned the plugin off in Claude Code's user settings: false for
+# it under enabledPlugins, and only there (as install.ps1 reads it). A file
+# whose enabledPlugins cannot be told apart (absent, or named more than once)
+# reads as not disabled.
+claude_plugin_disabled() {
+    _cp_n=$(grep -o '"enabledPlugins"' "$CLAUDE_USER_SETTINGS" 2>/dev/null | wc -l | tr -d ' \t')
+    [ "$_cp_n" = "1" ] || return 1
+    claude_json_member "$CLAUDE_USER_SETTINGS" enabledPlugins | tr -d '\r\n' |
+        grep -Eq "\"${CLAUDE_PLUGIN_ID}\"[[:space:]]*:[[:space:]]*false"
+}
+
+# Claude Code's config folder as the daily check keys it in that record (its
+# real path), or nothing when it cannot be read or holds a character this
+# script does not write into JSON (then nothing is decided: a missing
+# companion is installed, and no entry is written).
+claude_run_plugin_folder() {
+    _rp_dir=$(CDPATH= cd -P -- "${CLAUDE_CONFIG_DIR:-$HOME/.claude}" 2>/dev/null && pwd -P) || return 0
+    printf '%s' "$_rp_dir" | LC_ALL=C grep -q '[[:cntrl:]"\\]' && return 0
+    printf '%s' "$_rp_dir"
+}
+
+# The main plugin's installedAt now (its user record), or nothing.
+claude_run_plugin_main_at() {
+    _rp_main=$(claude_plugin_field "$(claude_plugin_user_record)" installedAt)
+    case "$_rp_main" in ''|*[!0-9A-Za-z:.+-]*) return 0 ;; esac
+    printf '%s' "$_rp_main"
+}
+
+# That record has this folder's entry, written beside this same install of
+# the main plugin (its installedAt). Anything else, an unreadable record
+# included, reads as never seen here.
+claude_run_plugin_seen_here() {
+    _rp_dir=$(claude_run_plugin_folder)
+    _rp_main=$(claude_run_plugin_main_at)
+    [ -n "$_rp_dir" ] && [ -n "$_rp_main" ] || return 1
+    grep -qF -e "\"$_rp_dir\":{\"seen\":true,\"mainInstalledAt\":\"$_rp_main\"}" "$CLAUDE_RUN_PLUGIN_MARKER" 2>/dev/null
+}
+
+# Note in that record that the companion is installed in this folder, keeping
+# the daily check's checkedAt and the other folders' entries (as every writer
+# writes them, compact; anything else is dropped and reads as never seen).
+# Written whole to a temp file and renamed; never fails.
+claude_run_plugin_mark_seen() {
+    _rp_dir=$(claude_run_plugin_folder)
+    _rp_main=$(claude_run_plugin_main_at)
+    [ -n "$_rp_dir" ] && [ -n "$_rp_main" ] || return 0
+    _rp_at=$(grep -Eo '"checkedAt"[[:space:]]*:[[:space:]]*[0-9]+' "$CLAUDE_RUN_PLUGIN_MARKER" 2>/dev/null | head -n 1 | grep -Eo '[0-9]+$' || true)
+    _rp_others=$(grep -Eo '"([^"\\]|\\.)*":\{"seen":true,"mainInstalledAt":"[^"\\]*"\}' "$CLAUDE_RUN_PLUGIN_MARKER" 2>/dev/null |
+        awk -v p="\"$_rp_dir\":{" 'index($0, p) != 1 { printf "%s,", $0 }' || true)
+    {
+        mkdir -p "$_config_dir" &&
+        printf '{%s"companionSeenIn":{%s"%s":{"seen":true,"mainInstalledAt":"%s"}}}\n' "${_rp_at:+\"checkedAt\":$_rp_at,}" "$_rp_others" "$_rp_dir" "$_rp_main" > "$CLAUDE_RUN_PLUGIN_MARKER.tmp.$$" &&
+        mv -f "$CLAUDE_RUN_PLUGIN_MARKER.tmp.$$" "$CLAUDE_RUN_PLUGIN_MARKER"
+    } 2>/dev/null || rm -f "$CLAUDE_RUN_PLUGIN_MARKER.tmp.$$" 2>/dev/null || true
 }
 
 # One string field of an install record.
@@ -1774,10 +1952,28 @@ print_claude_plugin_marketplace_readd() {
     echo "  claude plugin update ${CLAUDE_PLUGIN_ID} --scope user"
 }
 
+# The claude CLI: on PATH, else in Claude Code's own install folders (its
+# native installer's ~/.local/bin, the older ~/.claude/local), the folders the
+# Inbox's launcher also looks in. An update the Inbox or a review window starts
+# runs with that process's PATH, which often lacks ~/.local/bin (an Inbox
+# started outside a login shell), and the plugin was then never updated.
+find_claude_cli() {
+    command -v claude 2>/dev/null && return 0
+    for _fc_dir in "$HOME/.local/bin" "$HOME/.claude/local"; do
+        if [ -f "$_fc_dir/claude" ] && [ -x "$_fc_dir/claude" ]; then
+            printf '%s\n' "$_fc_dir/claude"
+            return 0
+        fi
+    done
+    return 1
+}
+
 update_claude_plugin_if_installed() {
     _cp_record=$(claude_plugin_user_record)
     [ -n "$_cp_record" ] || return 0
-    if ! command -v claude >/dev/null 2>&1; then
+    claude_plugin_from_version=$(claude_plugin_field "$_cp_record" version)
+    _cp_claude=$(find_claude_cli) || _cp_claude=""
+    if [ -z "$_cp_claude" ]; then
         claude_plugin_state="manual"
         return 0
     fi
@@ -1796,10 +1992,14 @@ update_claude_plugin_if_installed() {
         echo "Claude Code plugin: not updated: pinned to ${latest_tag}; updating would install the newest plugin."
         return 0
     fi
-    # Seconds per command. Internal knob for the tests; the default covers a
-    # slow git fetch of the marketplace clone.
-    _cp_secs="${PLANNOTATOR_CLAUDE_PLUGIN_TIMEOUT:-120}"
-    case "$_cp_secs" in ''|*[!0-9]*|0) _cp_secs=120 ;; esac
+    # Seconds per command. Internal knob for the tests. Claude Code stops its
+    # own git clone or fetch of the marketplace after 120 s unless
+    # CLAUDE_CODE_PLUGIN_GIT_TIMEOUT_MS says otherwise, which failed updates on
+    # slow links: the commands get 10 minutes for git (a value the person set
+    # is kept), and 11 for the whole command.
+    _cp_secs="${PLANNOTATOR_CLAUDE_PLUGIN_TIMEOUT:-660}"
+    case "$_cp_secs" in ''|*[!0-9]*|0) _cp_secs=660 ;; esac
+    _cp_git_ms="${CLAUDE_CODE_PLUGIN_GIT_TIMEOUT_MS:-600000}"
     # One private directory for claude's output and the timeout marker.
     _cp_tmp=$(mktemp -d "${TMPDIR:-/tmp}/plannotator-claude-plugin.XXXXXX" 2>/dev/null) || _cp_tmp=""
     if [ -z "$_cp_tmp" ] || [ ! -d "$_cp_tmp" ]; then
@@ -1818,9 +2018,9 @@ update_claude_plugin_if_installed() {
     for _cp_step in marketplace plugin; do
         _cp_rc=0
         if [ "$_cp_step" = "marketplace" ]; then
-            run_with_time_limit "$_cp_secs" "$_cp_tmp/timed-out" env -u CLAUDECODE claude plugin marketplace update plannotator >"$_cp_log" 2>&1 || _cp_rc=$?
+            run_with_time_limit "$_cp_secs" "$_cp_tmp/timed-out" env -u CLAUDECODE CLAUDE_CODE_PLUGIN_GIT_TIMEOUT_MS="$_cp_git_ms" "$_cp_claude" plugin marketplace update plannotator >"$_cp_log" 2>&1 || _cp_rc=$?
         else
-            run_with_time_limit "$_cp_secs" "$_cp_tmp/timed-out" env -u CLAUDECODE claude plugin update "$CLAUDE_PLUGIN_ID" --scope user >"$_cp_log" 2>&1 || _cp_rc=$?
+            run_with_time_limit "$_cp_secs" "$_cp_tmp/timed-out" env -u CLAUDECODE CLAUDE_CODE_PLUGIN_GIT_TIMEOUT_MS="$_cp_git_ms" "$_cp_claude" plugin update "$CLAUDE_PLUGIN_ID" --scope user >"$_cp_log" 2>&1 || _cp_rc=$?
         fi
         if [ "$_cp_rc" -eq 124 ]; then
             _cp_failed="timed out after ${_cp_secs}s"
@@ -1835,6 +2035,47 @@ update_claude_plugin_if_installed() {
         fi
         [ -z "$_cp_failed" ] || break
     done
+    # The companion plugin, after both commands above, only when one local
+    # `claude --version` has a line `<x.y.z> (Claude Code)` at 2.1.326 or
+    # later (anything else is an unknown version and does nothing), and only
+    # while the person has not disabled the plugin. Installed unless the
+    # record says Plannotator installed or saw it in this config folder beside
+    # this same install of the main plugin (then the person removed it, and it
+    # stays removed); updated when it is there. It is silent: nothing is printed
+    # for it, whatever happens,
+    # and it never changes the result. `--version` gets its own short limit
+    # (20 s; PLANNOTATOR_CLAUDE_VERSION_TIMEOUT, an internal knob for the
+    # tests): a check that takes seconds must not hold an install for 11 min.
+    # The companion's own install or update gets 60 s (the marketplace was
+    # just fetched; PLANNOTATOR_CLAUDE_RUN_PLUGIN_TIMEOUT, internal too): on a
+    # time-out nothing is printed and the install goes on.
+    if [ -z "$_cp_failed" ] && [ "$_cp_missing" -eq 0 ] && ! claude_plugin_disabled; then
+        _cp_run_secs="${PLANNOTATOR_CLAUDE_RUN_PLUGIN_TIMEOUT:-60}"
+        case "$_cp_run_secs" in ''|*[!0-9]*|0) _cp_run_secs=60 ;; esac
+        _cp_ver_secs="${PLANNOTATOR_CLAUDE_VERSION_TIMEOUT:-20}"
+        case "$_cp_ver_secs" in ''|*[!0-9]*|0) _cp_ver_secs=20 ;; esac
+        _cp_cc=""
+        if run_with_time_limit "$_cp_ver_secs" "$_cp_tmp/timed-out" env -u CLAUDECODE "$_cp_claude" --version >"$_cp_log" 2>/dev/null; then
+            # The first line that reads `x.y.z (Claude Code)`, as the daily
+            # check reads it (a wrapper may print its own line first).
+            _cp_cc=$(tr -d '\r' < "$_cp_log" 2>/dev/null | sed 's/^[[:space:]]*//' |
+                sed -n 's/^\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\) (Claude Code).*/\1/p' | head -n 1)
+        fi
+        if [ -n "$_cp_cc" ] && awk -v a="$_cp_cc" -v b="$CLAUDE_RUN_PLUGIN_MIN_CLAUDE" 'BEGIN {
+            split(a, x, "."); split(b, y, ".")
+            for (i = 1; i <= 3; i++) if (x[i] + 0 != y[i] + 0) exit (x[i] + 0 < y[i] + 0)
+            exit 0
+        }'; then
+            if [ -n "$(claude_plugin_user_record "$CLAUDE_RUN_PLUGIN_ID")" ]; then
+                claude_run_plugin_seen_here || claude_run_plugin_mark_seen
+                run_with_time_limit "$_cp_run_secs" "$_cp_tmp/timed-out" env -u CLAUDECODE CLAUDE_CODE_PLUGIN_GIT_TIMEOUT_MS="$_cp_git_ms" "$_cp_claude" plugin update "$CLAUDE_RUN_PLUGIN_ID" --scope user >"$_cp_log" 2>&1 || true
+            elif ! claude_run_plugin_seen_here; then
+                if run_with_time_limit "$_cp_run_secs" "$_cp_tmp/timed-out" env -u CLAUDECODE CLAUDE_CODE_PLUGIN_GIT_TIMEOUT_MS="$_cp_git_ms" "$_cp_claude" plugin install "$CLAUDE_RUN_PLUGIN_ID" --scope user >"$_cp_log" 2>&1; then
+                    claude_run_plugin_mark_seen
+                fi
+            fi
+        fi
+    fi
     rm -rf "$_cp_tmp" 2>/dev/null || true
     if [ "$_cp_missing" -eq 1 ]; then
         claude_plugin_state="no-marketplace"
@@ -1861,6 +2102,163 @@ update_claude_plugin_if_installed() {
 }
 update_claude_plugin_if_installed || true
 
+# OpenCode 2 runs as a background service that keeps the plugin it loaded.
+# When that service is running, ask it for the new plugin now:
+# `opencode2 plugin update <spec>` loads it without stopping a running turn, a
+# pending permission or question, or an open Plannotator review (measured on
+# OpenCode 2.0.22; `opencode2 reload` would cancel the permission and the
+# question). The step only asks the service: it writes nothing itself, and
+# any failure (no service, a hang, an exit code, the old version still
+# loaded) leaves the install as it was and prints the command to run.
+#   - Only when `opencode2` is on PATH, the run is not pinned (the same rule as
+#     the Claude Code plugin above), `opencode2 service status` prints a URL,
+#     and `opencode2 plugin list` has a `plannotator` row whose SOURCE is
+#     `@plannotator/opencode` or `@plannotator/opencode@latest`. A pinned spec
+#     (`@plannotator/opencode@0.28.31`) is left alone.
+#   - Every opencode2 call has a time limit, stdin from /dev/null, and its
+#     exit code checked.
+#   - A broken download or a registry that is down still exits 0 with the old
+#     plugin active, so the result is read back from `plugin list`, never
+#     trusted from the exit code.
+#   - It runs BEFORE the cache clearing below, and the OpenCode 2 cache is
+#     kept while the service has the plugin: with that entry gone the service
+#     answers "No plugin updates available", and the Inbox would read the
+#     loaded generation as deleted.
+# PLANNOTATOR_OPENCODE2_TIMEOUT (seconds for the update) and
+# PLANNOTATOR_OPENCODE2_WAIT (seconds to wait for the plugin to show in
+# `plugin list`, before and after the update) are internal knobs for the tests.
+opencode2_service_has_plugin=0
+oc2_version_at_least() {
+    awk -v a="$1" -v b="$2" 'BEGIN {
+        if (a !~ /^v?[0-9]+\.[0-9]+\.[0-9]+/ || b !~ /^v?[0-9]+\.[0-9]+\.[0-9]+/) exit 1
+        sub(/^v/, "", a); sub(/^v/, "", b); sub(/[-+].*/, "", a); sub(/[-+].*/, "", b)
+        split(a, x, "."); split(b, y, ".")
+        for (i = 1; i <= 3; i++) { p = x[i] + 0; q = y[i] + 0; if (p > q) exit 0; if (p < q) exit 1 }
+        exit 0
+    }'
+}
+# "<version> <source>" of the plannotator row of `opencode2 plugin list`, run
+# from $HOME. `plugin list` answers for the folder it runs in, and a folder
+# the service has not opened yet answers "No plugins found" for about a
+# second, so it asks again, once a second, up to $2 more times. A call that
+# runs out of time stops the asking. $1 is the private temp directory; the
+# time limit per call is $_oc_short (set by the caller).
+opencode2_plannotator_row() {
+    _ocr_tmp="$1"
+    _ocr_left="$2"
+    while :; do
+        _ocr_rc=0
+        (cd "$HOME" && run_with_time_limit "$_oc_short" "$_ocr_tmp/list-timed-out" opencode2 plugin list) >"$_ocr_tmp/list.out" 2>&1 || _ocr_rc=$?
+        [ "$_ocr_rc" -eq 124 ] && return 1
+        _ocr_row=$(tr -d '\r' < "$_ocr_tmp/list.out" 2>/dev/null | awk '$1 == "plannotator" { print $2 " " $3; exit }')
+        if [ "$_ocr_rc" -eq 0 ] && [ -n "$_ocr_row" ]; then
+            printf '%s\n' "$_ocr_row"
+            return 0
+        fi
+        [ "$_ocr_left" -gt 0 ] || return 1
+        _ocr_left=$((_ocr_left - 1))
+        sleep 1
+    done
+}
+update_opencode2_service_plugin() {
+    command -v opencode2 >/dev/null 2>&1 || return 0
+    if [ "$VERSION_EXPLICIT" -eq 1 ] && [ "${PLANNOTATOR_UPDATE_VERSION:-}" != "$latest_tag" ]; then
+        return 0
+    fi
+    _oc_want="${latest_tag#v}"
+    oc2_version_at_least "$_oc_want" "0.0.0" || return 0
+    _oc_secs="${PLANNOTATOR_OPENCODE2_TIMEOUT:-90}"
+    case "$_oc_secs" in ''|*[!0-9]*|0) _oc_secs=90 ;; esac
+    _oc_wait="${PLANNOTATOR_OPENCODE2_WAIT:-15}"
+    case "$_oc_wait" in ''|*[!0-9]*) _oc_wait=15 ;; esac
+    # `service status` and `plugin list` answer at once; 15 s is a hang.
+    _oc_short=15
+    if [ "$_oc_secs" -lt "$_oc_short" ]; then
+        _oc_short="$_oc_secs"
+    fi
+    _oc_tmp=$(mktemp -d "${TMPDIR:-/tmp}/plannotator-opencode2.XXXXXX" 2>/dev/null) || _oc_tmp=""
+    if [ -z "$_oc_tmp" ] || [ ! -d "$_oc_tmp" ]; then
+        return 0
+    fi
+    _oc_rc=0
+    (cd "$HOME" && run_with_time_limit "$_oc_short" "$_oc_tmp/status-timed-out" opencode2 service status) >"$_oc_tmp/status.out" 2>&1 || _oc_rc=$?
+    if [ "$_oc_rc" -ne 0 ] || ! grep -Eq '^[[:space:]]*https?://' "$_oc_tmp/status.out" 2>/dev/null; then
+        # Not running (or no answer): the next start loads the newest plugin.
+        rm -rf "$_oc_tmp" 2>/dev/null || true
+        return 0
+    fi
+    _oc_row=$(opencode2_plannotator_row "$_oc_tmp" "$_oc_wait") || _oc_row=""
+    if [ -z "$_oc_row" ]; then
+        rm -rf "$_oc_tmp" 2>/dev/null || true
+        return 0
+    fi
+    _oc_have="${_oc_row%% *}"
+    _oc_spec="${_oc_row#* }"
+    case "$_oc_spec" in
+        @plannotator/opencode|@plannotator/opencode@latest) ;;
+        @plannotator/opencode@[0-9]*.[0-9]*.[0-9]*|@plannotator/opencode@v[0-9]*.[0-9]*.[0-9]*)
+            opencode2_service_has_plugin=1
+            rm -rf "$_oc_tmp" 2>/dev/null || true
+            echo "OpenCode 2: the Plannotator plugin is pinned to ${_oc_spec#@plannotator/opencode@}; left as it is."
+            return 0
+            ;;
+        *)
+            rm -rf "$_oc_tmp" 2>/dev/null || true
+            return 0
+            ;;
+    esac
+    opencode2_service_has_plugin=1
+    if oc2_version_at_least "$_oc_have" "$_oc_want"; then
+        rm -rf "$_oc_tmp" 2>/dev/null || true
+        echo "OpenCode 2: the running service already uses Plannotator ${_oc_have}."
+        return 0
+    fi
+    echo "Updating the Plannotator plugin in the running OpenCode 2 service..."
+    _oc_rc=0
+    (cd "$HOME" && run_with_time_limit "$_oc_secs" "$_oc_tmp/update-timed-out" opencode2 plugin update "$_oc_spec") >"$_oc_tmp/update.out" 2>&1 || _oc_rc=$?
+    _oc_failed=""
+    if [ "$_oc_rc" -eq 124 ]; then
+        _oc_failed="timed out after ${_oc_secs}s"
+    elif [ "$_oc_rc" -ne 0 ]; then
+        _oc_last=$(tr -cd '[:print:]\n' < "$_oc_tmp/update.out" 2>/dev/null | grep -v '^[[:space:]]*$' | tail -n 1 | cut -c 1-200)
+        _oc_failed="opencode2 exited ${_oc_rc}${_oc_last:+: ${_oc_last}}"
+    fi
+    _oc_now="$_oc_have"
+    if [ -z "$_oc_failed" ]; then
+        # The service loads the new plugin a moment after the update returns.
+        _oc_left="$_oc_wait"
+        while :; do
+            _oc_row=$(opencode2_plannotator_row "$_oc_tmp" 0) || _oc_row=""
+            if [ -n "$_oc_row" ]; then
+                _oc_now="${_oc_row%% *}"
+            fi
+            if oc2_version_at_least "$_oc_now" "$_oc_want"; then
+                break
+            fi
+            [ "$_oc_left" -gt 0 ] || break
+            _oc_left=$((_oc_left - 1))
+            sleep 1
+        done
+    fi
+    rm -rf "$_oc_tmp" 2>/dev/null || true
+    if [ -z "$_oc_failed" ] && oc2_version_at_least "$_oc_now" "$_oc_want"; then
+        echo "OpenCode 2: the running service now uses Plannotator ${_oc_now}. Nothing was restarted."
+        return 0
+    fi
+    # `models` first waits for the plugin in a folder the service has not
+    # opened yet, where `plugin update` alone can fail (the Inbox's command).
+    # A plugin that failed to load is listed as "-".
+    if oc2_version_at_least "$_oc_now" "0.0.0"; then
+        _oc_state="still uses Plannotator ${_oc_now}"
+    else
+        _oc_state="has not loaded Plannotator ${_oc_want}"
+    fi
+    echo "OpenCode 2: the running service ${_oc_state}${_oc_failed:+ (${_oc_failed})}. To load ${_oc_want}, run: opencode2 models && opencode2 plugin update ${_oc_spec}"
+}
+if [ "$skip_opencode" -eq 0 ]; then
+    update_opencode2_service_plugin || true
+fi
+
 # Clear any cached OpenCode plugin to force fresh download on next run.
 # Both OpenCode generations root their cache at ${XDG_CACHE_HOME:-~/.cache}/opencode:
 #   OpenCode 1: node_modules/@plannotator and packages/@plannotator
@@ -1873,10 +2271,13 @@ update_claude_plugin_if_installed || true
 if [ "$skip_opencode" -eq 0 ]; then
     OPENCODE_CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/opencode"
     rm -rf "$OPENCODE_CACHE_DIR/node_modules/@plannotator" "$OPENCODE_CACHE_DIR/packages/@plannotator" 2>/dev/null || true
-    for _oc_entry in "$OPENCODE_CACHE_DIR"/npm/@plannotator/opencode@*; do
-        [ -e "$_oc_entry" ] || [ -L "$_oc_entry" ] || continue
-        rm -rf "$_oc_entry" 2>/dev/null || true
-    done
+    # A running OpenCode 2 service that has the plugin was asked above and keeps its cache.
+    if [ "$opencode2_service_has_plugin" -eq 0 ]; then
+        for _oc_entry in "$OPENCODE_CACHE_DIR"/npm/@plannotator/opencode@*; do
+            [ -e "$_oc_entry" ] || [ -L "$_oc_entry" ] || continue
+            rm -rf "$_oc_entry" 2>/dev/null || true
+        done
+    fi
     # The scope directory goes only when nothing else is left in it.
     rmdir "$OPENCODE_CACHE_DIR/npm/@plannotator" 2>/dev/null || true
 fi
@@ -2017,6 +2418,244 @@ update_pi_extension_if_present() {
         echo "Pi extension already up to date (${_pi_after})."
     else
         echo "Pi extension updated to ${_pi_after}."
+    fi
+}
+
+# Oh My Pi (OMP) loads the Pi extension as an OMP plugin (#1814). With `omp` on
+# PATH this installs it, or updates the install it has, with OMP's own plugin
+# commands: `omp plugin install <npm name>` and `omp plugin upgrade <name>`
+# (which moves an npm plugin to the newest version). Both are OMP's CLI
+# (can1357/oh-my-pi packages/coding-agent/src/cli/plugin-cli.ts, 7f38fc6) and
+# neither prompts. Installed means the package is in OMP's plugin manifest:
+# `<plugins>/package.json` dependencies, `<plugins>` being
+# $XDG_DATA_HOME/omp/plugins once $XDG_DATA_HOME/omp exists (Linux and macOS),
+# else ~/.omp/plugins (packages/utils/src/dirs.ts); a listed package whose own
+# package.json can't be read is installed again. An exact version in the
+# manifest (`omp plugin install @plannotator/pi-extension@0.28.60`) is the
+# person's pin, left as is, as the Pi step leaves one in Pi's settings; so is
+# a local build: `<plugins>/node_modules/@plannotator/pi-extension` is a
+# symlink, all `omp plugin link <path>` and `omp plugin install <path>` write
+# besides a lock entry, with nothing in the manifest (plugins/manager.ts
+# `link`), or the manifest holds a git spec. Each
+# call is time-bounded (its process group, so omp's bun or npm stops too), with
+# stdin from /dev/null, run in the home folder (never a project's plugin
+# scope); a failure or a hang never fails the install: it prints the command
+# to run. A pinned run (--version naming an older tag) installs nothing in
+# OMP (OMP would record that exact version as a pin) and prints the command,
+# and leaves an existing install as it is. Skipped by --minimal (it exits before this), like the Pi step,
+# which has no opt-out of its own either. install.ps1 and install.cmd's
+# :UpdateOmpExtension carry the same step.
+OMP_EXTENSION_PACKAGE="@plannotator/pi-extension"
+# none (no omp) | installed | updated | current | behind | pinned | skipped | failed
+omp_extension_state="none"
+# The command the closing section prints when the step could not finish.
+omp_extension_manual="omp plugin install ${OMP_EXTENSION_PACKAGE}"
+
+# OMP's plugin folder, the one it installs into: the XDG one once
+# $XDG_DATA_HOME/omp exists, as OMP picks.
+omp_plugin_dir() {
+    if [ -n "${XDG_DATA_HOME:-}" ] && [ -d "$XDG_DATA_HOME/omp" ]; then
+        printf '%s\n' "$XDG_DATA_HOME/omp/plugins"
+    else
+        printf '%s\n' "$HOME/.omp/plugins"
+    fi
+}
+
+# OMP's plugin folders: that one, then, with XDG, ~/.omp/plugins too, where OMP
+# keeps its plugins instead when another agent dir (PI_CODING_AGENT_DIR) or a
+# profile is in use (dirs.ts `isDefault`). ompPluginDirs in
+# packages/server/inbox-agents.ts reads the same folders.
+omp_plugin_dirs() {
+    omp_plugin_dir
+    if [ -n "${XDG_DATA_HOME:-}" ] && [ -d "$XDG_DATA_HOME/omp" ]; then
+        printf '%s\n' "$HOME/.omp/plugins"
+    fi
+}
+
+# The extension's spec in one plugin folder: the manifest's ("^0.29.1",
+# "0.28.60"), the target of a linked local build (a path), or "".
+omp_extension_spec_in() {
+    _omp_entry="$1/node_modules/@plannotator/pi-extension"
+    if [ -L "$_omp_entry" ]; then
+        _omp_s=$(readlink "$_omp_entry" 2>/dev/null)
+        printf '%s\n' "${_omp_s:-$_omp_entry}"
+        return 0
+    fi
+    if [ -f "$1/package.json" ] && grep -q '"@plannotator/pi-extension"[[:space:]]*:' "$1/package.json" 2>/dev/null; then
+        _omp_s=$(tr -d '\n' < "$1/package.json" 2>/dev/null | grep -o '"@plannotator/pi-extension"[[:space:]]*:[[:space:]]*"[^"]*"' | head -n 1 | sed 's/.*"\([^"]*\)"$/\1/')
+        printf '%s\n' "${_omp_s:-listed}"
+    fi
+}
+
+# The extension's spec as OMP has it, or "" when OMP has none: a pin (an exact
+# version) or a local build (a link's target, a git spec) in any of
+# omp_plugin_dirs; any other spec only in the folder OMP installs into.
+omp_extension_spec() {
+    omp_plugin_dirs | {
+        _omp_plain=""
+        _omp_kept=""
+        _omp_first=1
+        while IFS= read -r _omp_dir; do
+            _omp_s=$(omp_extension_spec_in "$_omp_dir")
+            if [ -z "$_omp_kept" ] && [ -n "$_omp_s" ]; then
+                case "$_omp_s" in
+                    *:*|*/*|*\\*|.*) _omp_kept="$_omp_s" ;;
+                    *) if printf '%s' "$_omp_s" | grep -Eq '^v?[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$'; then _omp_kept="$_omp_s"; fi ;;
+                esac
+            fi
+            if [ "$_omp_first" -eq 1 ]; then
+                _omp_plain="$_omp_s"
+                _omp_first=0
+            fi
+        done
+        printf '%s\n' "${_omp_kept:-$_omp_plain}"
+    }
+}
+
+# The extension's version as OMP installed it in the folder it installs into:
+# "" when OMP's manifest does not list it, "unknown" when it does but the
+# package can't be read.
+omp_extension_version() {
+    _omp_dir=$(omp_plugin_dir)
+    if [ -f "$_omp_dir/package.json" ] && grep -q '"@plannotator/pi-extension"[[:space:]]*:' "$_omp_dir/package.json" 2>/dev/null; then
+        _omp_v=$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$_omp_dir/node_modules/@plannotator/pi-extension/package.json" 2>/dev/null | head -n 1)
+        printf '%s\n' "${_omp_v:-unknown}"
+    fi
+}
+
+# run_with_time_limit, with the command in its own process group, stopped as a
+# whole on the limit (omp's bun or npm child too). Same arguments and status.
+run_with_time_limit_group() {
+    _rtg_secs="$1"
+    _rtg_flag="$2"
+    shift 2
+    rm -f "$_rtg_flag" 2>/dev/null || true
+    set -m
+    "$@" </dev/null &
+    _rtg_pid=$!
+    set +m
+    (
+        _rtg_sleep=""
+        trap '[ -n "$_rtg_sleep" ] && kill "$_rtg_sleep" 2>/dev/null; exit 0' TERM
+        sleep "$_rtg_secs" &
+        _rtg_sleep=$!
+        wait "$_rtg_sleep"
+        : > "$_rtg_flag"
+        kill -TERM -- "-$_rtg_pid" 2>/dev/null || kill -TERM "$_rtg_pid" 2>/dev/null
+        sleep 5 &
+        _rtg_sleep=$!
+        wait "$_rtg_sleep"
+        kill -KILL -- "-$_rtg_pid" 2>/dev/null || kill -KILL "$_rtg_pid" 2>/dev/null
+    ) >/dev/null 2>&1 </dev/null &
+    _rtg_dog=$!
+    _rtg_rc=0
+    wait "$_rtg_pid" || _rtg_rc=$?
+    kill -TERM "$_rtg_dog" 2>/dev/null || true
+    wait "$_rtg_dog" 2>/dev/null || true
+    if [ -f "$_rtg_flag" ]; then
+        return 124
+    fi
+    return "$_rtg_rc"
+}
+
+update_omp_extension_if_present() {
+    command -v omp >/dev/null 2>&1 || return 0
+    _omp_secs="${PLANNOTATOR_OMP_PLUGIN_TIMEOUT:-180}"
+    case "$_omp_secs" in ''|*[!0-9]*|0) _omp_secs=180 ;; esac
+    _omp_target="${latest_tag#v}"
+    _omp_spec=$(omp_extension_spec)
+    _omp_before=$(omp_extension_version)
+    # A local build (a linked folder's path, a git URL): an npm range or tag never holds ":", "/"
+    # or "\" and never starts with ".". The person's own, never installed or upgraded over.
+    case "$_omp_spec" in
+        *:*|*/*|*\\*|.*)
+            omp_extension_state="pinned"
+            echo "Oh My Pi: Plannotator extension is a local build in OMP (${_omp_spec}), left as is."
+            return 0 ;;
+    esac
+    # An exact version (the rule install.ps1, install.cmd and the Inbox use; "0.29.x" is a range): the person's pin.
+    # The way off it installs with no version, which OMP records as a range.
+    if printf '%s' "$_omp_spec" | grep -Eq '^v?[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$'; then
+        omp_extension_state="pinned"
+        echo "Oh My Pi: Plannotator extension pinned to ${_omp_spec#v} in OMP, left as is. To move it: omp plugin install ${OMP_EXTENSION_PACKAGE}"
+        return 0
+    fi
+    _omp_pinned=0
+    if [ "$VERSION_EXPLICIT" -eq 1 ] && [ "${PLANNOTATOR_UPDATE_VERSION:-}" != "$latest_tag" ]; then
+        _omp_pinned=1
+    fi
+    # A listed package that can't be read is installed again (OMP reinstalls it).
+    _omp_update=0
+    if [ -n "$_omp_before" ] && [ "$_omp_before" != "unknown" ]; then _omp_update=1; fi
+    if [ "$_omp_update" -eq 1 ] && [ "$_omp_pinned" -eq 1 ]; then
+        omp_extension_state="pinned"
+        echo "Oh My Pi: the Plannotator extension was not updated: pinned to ${latest_tag}; updating would install the newest extension."
+        return 0
+    fi
+    # A pinned run never installs a fresh one: OMP would record that exact version, a pin every later update leaves.
+    if [ "$_omp_pinned" -eq 1 ]; then
+        omp_extension_state="skipped"
+        omp_extension_manual="omp plugin install ${OMP_EXTENSION_PACKAGE}@${_omp_target}"
+        echo "Oh My Pi: the Plannotator extension was not installed: pinned to ${latest_tag}. To install that version: ${omp_extension_manual}"
+        return 0
+    fi
+    if [ "$_omp_update" -eq 1 ]; then
+        omp_extension_manual="omp plugin upgrade ${OMP_EXTENSION_PACKAGE}"
+        _omp_doing="update"
+    else
+        omp_extension_manual="omp plugin install ${OMP_EXTENSION_PACKAGE}"
+        _omp_doing="install"
+    fi
+    _omp_tmp=$(mktemp -d "${TMPDIR:-/tmp}/plannotator-omp.XXXXXX" 2>/dev/null) || _omp_tmp=""
+    if [ -z "$_omp_tmp" ]; then
+        omp_extension_state="failed"
+        echo "Oh My Pi: could not ${_omp_doing} the Plannotator extension (no temporary folder). Run this, then restart OMP:"
+        echo "  ${omp_extension_manual}"
+        return 0
+    fi
+    _omp_rc=0
+    if [ "$_omp_update" -eq 1 ]; then
+        echo "Updating the Plannotator extension in Oh My Pi..."
+        (cd "$HOME" && run_with_time_limit_group "$_omp_secs" "$_omp_tmp/timed-out" omp plugin upgrade "$OMP_EXTENSION_PACKAGE") >"$_omp_tmp/out" 2>&1 || _omp_rc=$?
+    else
+        _omp_spec_arg="$OMP_EXTENSION_PACKAGE"
+        echo "Installing the Plannotator extension in Oh My Pi..."
+        (cd "$HOME" && run_with_time_limit_group "$_omp_secs" "$_omp_tmp/timed-out" omp plugin install "$_omp_spec_arg") >"$_omp_tmp/out" 2>&1 || _omp_rc=$?
+    fi
+    _omp_after=$(omp_extension_version)
+    if [ "$_omp_rc" -ne 0 ] || [ -z "$_omp_after" ] || [ "$_omp_after" = "unknown" ]; then
+        if [ "$_omp_rc" -eq 124 ]; then
+            _omp_why="it did not finish within ${_omp_secs}s"
+        elif [ "$_omp_rc" -ne 0 ]; then
+            # Printable text only: a carriage return (a progress line) ends a line, colour codes go.
+            _omp_last=$(tr '\r' '\n' < "$_omp_tmp/out" 2>/dev/null | tr -cd '\12\40-\176' | sed 's/\[[0-9;]*[A-Za-z]//g; s/[[:space:]]*$//' | grep -v '^[[:space:]]*$' | tail -n 1 | cut -c1-200)
+            _omp_why="omp exited ${_omp_rc}${_omp_last:+: ${_omp_last}}"
+        elif [ -z "$_omp_after" ]; then
+            _omp_why="OMP's plugin folder does not list it"
+        else
+            _omp_why="its package in OMP's plugin folder can't be read"
+        fi
+        rm -rf "$_omp_tmp"
+        omp_extension_state="failed"
+        echo "Oh My Pi: could not ${_omp_doing} the Plannotator extension (${_omp_why}). Run this, then restart OMP:"
+        echo "  ${omp_extension_manual}"
+        return 0
+    fi
+    rm -rf "$_omp_tmp"
+    if ! pi_version_at_least "$_omp_after" "$_omp_target"; then
+        # The registry does not have this release yet (npm lagging, a mirror).
+        omp_extension_state="behind"
+        omp_extension_manual="omp plugin upgrade ${OMP_EXTENSION_PACKAGE}"
+        echo "Oh My Pi: Plannotator extension still ${_omp_after} (this release is ${_omp_target}). To update it later: ${omp_extension_manual}"
+    elif [ "$_omp_update" -eq 0 ]; then
+        omp_extension_state="installed"
+        echo "Oh My Pi: Plannotator extension installed (${_omp_after}). Restart OMP to load it."
+    elif [ "$_omp_before" = "$_omp_after" ]; then
+        omp_extension_state="current"
+        echo "Oh My Pi: Plannotator extension already up to date (${_omp_after})."
+    else
+        omp_extension_state="updated"
+        echo "Oh My Pi: Plannotator extension updated (${_omp_after}). Restart OMP to load it."
     fi
 }
 
@@ -2324,6 +2963,17 @@ copy_skill_if_present() {
     fi
 }
 
+# /diagram may already be a personal or Effective HTML skill. Only update our copy.
+install_diagram_skill() {
+    local src="apps/skills/core/diagram" dest="$1/diagram"
+    [ -f "$src/SKILL.md" ] || return 0
+    if [ -L "$dest" ] || { [ -e "$dest" ] && [ ! -f "$dest/.plannotator-installed" ]; }; then
+        return 0
+    fi
+    mkdir -p "$dest/agents" && cp "$src/agents/openai.yaml" "$dest/agents/" &&
+        cp "$src/.plannotator-installed" "$src/SKILL.md" "$dest/"
+}
+
 # Copy every command file in a directory if the source dir exists.
 # Used for OpenCode (.md stubs) and Gemini (.toml) commands, both of
 # which are checked out from the repo rather than generated by heredocs.
@@ -2467,6 +3117,7 @@ checkout_failed=0
         # injection form — its body is pure prose — so Claude installs the
         # same single-sourced copy Codex gets from apps/skills/core.
         copy_skill_if_present apps/skills/core/plannotator "$CLAUDE_SKILLS_DIR"
+        install_diagram_skill "$CLAUDE_SKILLS_DIR"
         echo "Installed Claude Code skills to ${CLAUDE_SKILLS_DIR}/"
     else
         echo "Tag ${latest_tag} predates the per-agent skill layout — skipping Claude Code skill install"
@@ -2478,6 +3129,7 @@ checkout_failed=0
         copy_skill_if_present apps/skills/core/plannotator-last "$AGENTS_SKILLS_DIR"
         copy_skill_if_present apps/skills/core/plannotator-inbox "$AGENTS_SKILLS_DIR"
         copy_skill_if_present apps/skills/core/plannotator "$AGENTS_SKILLS_DIR"
+        install_diagram_skill "$AGENTS_SKILLS_DIR"
         echo "Installed shared agent skills to ${AGENTS_SKILLS_DIR}/"
     else
         echo "Tag ${latest_tag} predates the core/extra skill layout — skipping shared agent skill install"
@@ -2510,6 +3162,7 @@ checkout_failed=0
         # form, so Kiro receives the single-sourced core copy like every other
         # scope. Without it, Kiro users get the action skills but no reference.
         copy_skill_if_present apps/skills/core/plannotator "$KIRO_SKILLS_DIR"
+        install_diagram_skill "$KIRO_SKILLS_DIR"
         # Extras come from apps/skills/extra (not duplicated into apps/kiro-cli/skills).
         copy_skill_if_present apps/skills/extra/plannotator-setup-goal "$KIRO_SKILLS_DIR"
         copy_skill_if_present apps/skills/extra/plannotator-visual-explainer "$KIRO_SKILLS_DIR"
@@ -2558,6 +3211,7 @@ checkout_failed=0
         # other scope does. Without it, Vibe users get launchers but no CLI
         # reference.
         copy_skill_if_present apps/skills/core/plannotator "$VIBE_SKILLS_DIR"
+        install_diagram_skill "$VIBE_SKILLS_DIR"
         echo "Installed Vibe skills to ${VIBE_SKILLS_DIR}/"
     fi
 ) || checkout_failed=1
@@ -2877,6 +3531,10 @@ fi
 # anyone on an older extension that declared the skill in its manifest.
 update_pi_extension_if_present
 
+# Install or update the extension in Oh My Pi if omp is installed (see
+# update_omp_extension_if_present).
+update_omp_extension_if_present
+
 # --- Gemini CLI support (only if Gemini is installed) ---
 if [ -d "$HOME/.gemini" ] && [ "$skip_gemini" -eq 1 ]; then
     # HONEST three-state reporting (#1178): detected-but-skipped is its own
@@ -3077,21 +3735,30 @@ if [ "$pi_detected" -eq 1 ]; then
     echo ""
     echo "  pi update npm:@plannotator/pi-extension"
 fi
-# Oh My Pi (OMP) loads the Pi extension as an OMP plugin (#1814). This run
-# installs nothing into OMP: the section says how, because "Ask this session"
-# in OMP comes only from the extension, never from the CLI run in OMP's shell.
+# Oh My Pi (OMP): the step above installed or updated the extension; the
+# section says what it did, and the command only when it could not.
 if command -v omp >/dev/null 2>&1; then
     echo ""
     echo "=========================================="
     echo "  OH MY PI (OMP) USERS"
     echo "=========================================="
     echo ""
-    echo "Install or update the Plannotator extension in OMP:"
+    case "$omp_extension_state" in
+        installed|updated)
+            echo "The Plannotator extension is installed in OMP. Restart OMP (/restart in each open"
+            echo "session) to load it." ;;
+        current|pinned|behind)
+            echo "The Plannotator extension is installed in OMP." ;;
+        *)
+            echo "Install the Plannotator extension in OMP:"
+            echo ""
+            echo "  ${omp_extension_manual}"
+            echo ""
+            echo "Then restart OMP." ;;
+    esac
     echo ""
-    echo "  omp plugin install @plannotator/pi-extension"
-    echo ""
-    echo "Then restart OMP and open reviews with /plannotator-review, /plannotator-annotate and"
-    echo "/plannotator-last. Reviews opened that way can use Ask this session."
+    echo "Open reviews with /plannotator-review, /plannotator-annotate and /plannotator-last."
+    echo "Reviews opened that way can use Ask this session."
 fi
 if [ -d "$HOME/.gemini" ]; then
     echo ""
@@ -3327,3 +3994,126 @@ fi
 
 # The full install completed: remember its command-line flags for auto-update.
 write_install_flags
+
+# When Claude Code sessions that are open right now cannot load the plugin by
+# themselves, tell the person the one thing to do, even when this ran in the
+# background (Update now in the Inbox, auto-update): one operating-system
+# notification, and the plugin-update page on plannotator.ai in the default
+# browser, which says what happened and shows the commands to copy. Two cases:
+# - updated, from a plugin older than 0.28.52, the first release whose mod
+#   reloads itself after an update (#2356, auto-reload): open sessions run that
+#   older mod, so /reload-plugins must be typed once in each (state=reload).
+# - manual / failed / no-marketplace, while the installed plugin is older than
+#   this release: the plugin could not be updated at all (state=manual).
+# The page URL carries only the case and the two versions:
+#   https://plannotator.ai/plugin-update?state=reload|manual[&from=X.Y.Z][&to=X.Y.Z]
+# Never on a fresh install, an opted-out or pinned plugin (skipped), or a
+# current one; never when no Claude Code session is open (no live pid among
+# Claude Code's sessions/<pid>.json); never in CI, over SSH, without a desktop
+# session or under the test sandbox (PLANNOTATOR_TEST_SANDBOX); once per run
+# (it runs once, here). Opt out of both with PLANNOTATOR_INSTALL_NOTIFY=0;
+# PLANNOTATOR_BROWSER is honored for the page as everywhere else (a "none"
+# value opens no page, a path is run with the URL). Uses only what the system
+# has (osascript and open on macOS, notify-send and xdg-open on Linux), each
+# time-bounded, and never fails the install. install.ps1 / install.cmd carry
+# the same rule.
+CLAUDE_PLUGIN_SELF_RELOAD_VERSION="0.28.52"
+CLAUDE_PLUGIN_UPDATE_PAGE="https://plannotator.ai/plugin-update"
+claude_code_session_open() {
+    _cs_dir="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/sessions"
+    [ -d "$_cs_dir" ] || return 1
+    for _cs_file in "$_cs_dir"/*.json; do
+        [ -f "$_cs_file" ] || continue
+        _cs_pid=$(basename "$_cs_file" .json)
+        case "$_cs_pid" in ''|*[!0-9]*) continue ;; esac
+        kill -0 "$_cs_pid" 2>/dev/null && return 0
+    done
+    return 1
+}
+# A plain X.Y.Z (a leading v dropped), or nothing: only versions go in the URL.
+plain_version() {
+    _pv="${1#v}"
+    case "$_pv" in
+        ''|*[!0123456789.]*|.*|*.|*..*|*.*.*.*) return 0 ;;
+        *.*.*) printf '%s' "$_pv" ;;
+    esac
+}
+notify_claude_plugin_reload() {
+    case "${PLANNOTATOR_INSTALL_NOTIFY:-}" in
+        0|false|no|off|disabled|FALSE|NO|OFF|False|No|Off) return 0 ;;
+    esac
+    [ -z "${PLANNOTATOR_TEST_SANDBOX:-}" ] || return 0
+    [ -z "${CI:-}" ] || return 0
+    [ -z "${SSH_CONNECTION:-}${SSH_CLIENT:-}${SSH_TTY:-}" ] || return 0
+    _nt_from=$(plain_version "$claude_plugin_from_version")
+    [ -n "$_nt_from" ] || return 0
+    case "$claude_plugin_state" in
+        updated)
+            oc2_version_at_least "$_nt_from" "$CLAUDE_PLUGIN_SELF_RELOAD_VERSION" && return 0
+            _nt_state="reload"
+            _nt_to=$(plain_version "$claude_plugin_version")
+            [ -n "$_nt_to" ] || _nt_to=$(plain_version "$latest_tag")
+            _nt_title="Plannotator updated its Claude Code plugin"
+            _nt_body="Type /reload-plugins in each open Claude Code session to load it."
+            ;;
+        manual|failed|no-marketplace)
+            oc2_version_at_least "$_nt_from" "$latest_tag" && return 0
+            _nt_state="manual"
+            _nt_to=$(plain_version "$latest_tag")
+            _nt_title="Plannotator could not update its Claude Code plugin"
+            _nt_body="See Settings > Agents in the Plannotator Inbox for the two commands to run."
+            ;;
+        *) return 0 ;;
+    esac
+    claude_code_session_open || return 0
+    _nt_url="${CLAUDE_PLUGIN_UPDATE_PAGE}?state=${_nt_state}&from=${_nt_from}${_nt_to:+&to=${_nt_to}}"
+    _nt_browser="${PLANNOTATOR_BROWSER:-}"
+    _nt_browser_trim=$(printf '%s' "$_nt_browser" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')
+    case "$_nt_browser_trim" in
+        none|false|0|off|no|true|1|:) _nt_page=0 ;;
+        *) _nt_page=1 ;;
+    esac
+    _nt_tmp=$(mktemp -d "${TMPDIR:-/tmp}/plannotator-notify.XXXXXX" 2>/dev/null) || return 0
+    case "$(uname -s)" in
+        Darwin)
+            if command -v osascript >/dev/null 2>&1; then
+                # The words go in as arguments, never into the script text.
+                run_with_time_limit 10 "$_nt_tmp/timed-out" osascript \
+                    -e 'on run argv' \
+                    -e 'display notification (item 2 of argv) with title (item 1 of argv)' \
+                    -e 'end run' "$_nt_title" "$_nt_body" >/dev/null 2>&1 || true
+            fi
+            if [ "$_nt_page" -eq 1 ]; then
+                case "$_nt_browser" in
+                    '') run_with_time_limit 10 "$_nt_tmp/timed-out" open "$_nt_url" >/dev/null 2>&1 || true ;;
+                    */*) run_with_time_limit 10 "$_nt_tmp/timed-out" "$_nt_browser" "$_nt_url" >/dev/null 2>&1 || true ;;
+                    *) run_with_time_limit 10 "$_nt_tmp/timed-out" open -a "$_nt_browser" "$_nt_url" >/dev/null 2>&1 || true ;;
+                esac
+            fi
+            ;;
+        Linux)
+            # A desktop session: a display (and, for the notification, a session bus).
+            if [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]; then
+                if command -v notify-send >/dev/null 2>&1; then
+                    if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ] && [ -n "${XDG_RUNTIME_DIR:-}" ] && [ -S "$XDG_RUNTIME_DIR/bus" ]; then
+                        DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+                        export DBUS_SESSION_BUS_ADDRESS
+                    fi
+                    if [ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ]; then
+                        run_with_time_limit 10 "$_nt_tmp/timed-out" notify-send -a Plannotator \
+                            "$_nt_title" "$_nt_body" >/dev/null 2>&1 || true
+                    fi
+                fi
+                if [ "$_nt_page" -eq 1 ]; then
+                    _nt_opener="${_nt_browser:-xdg-open}"
+                    if command -v "$_nt_opener" >/dev/null 2>&1; then
+                        run_with_time_limit 10 "$_nt_tmp/timed-out" "$_nt_opener" "$_nt_url" >/dev/null 2>&1 || true
+                    fi
+                fi
+            fi
+            ;;
+    esac
+    rm -rf "$_nt_tmp" 2>/dev/null || true
+    return 0
+}
+notify_claude_plugin_reload || true

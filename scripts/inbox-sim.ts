@@ -21,6 +21,7 @@ import { dirname, join, resolve } from 'node:path';
 import { Client } from '@modelcontextprotocol/client';
 import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
 import { INBOX_WAKES_META_KEY } from '../packages/shared/inbox/connection';
+import { refuseRealHome } from '../tests/helpers/inbox-process';
 import { refuseRealDataDir } from '../tests/helpers/real-data-dir';
 
 export interface SimAgentOptions {
@@ -48,6 +49,7 @@ export class SimAgent {
   static async connect(options: SimAgentOptions): Promise<SimAgent> {
     // The shim falls back to the default data dir without one: never let it reach the person's Inbox.
     refuseRealDataDir(options.env.PLANNOTATOR_DATA_DIR, 'SimAgent.connect');
+    refuseRealHome(options.env.HOME, 'SimAgent.connect');
     const client = new Client({ name: `inbox-sim-${options.host}`, version: '1.0.0' });
     const transport = new StdioClientTransport({
       command: options.binary,
@@ -83,15 +85,28 @@ export class SimAgent {
     supersedes?: string[];
     /** Its own action items (`:::action`) of the thread it saw done: `<message id>/<key>` or `<message id>`. */
     done?: string[];
+    answered_in_reply?: { question: string; reply?: string; quote?: string }[];
+    /** Pull requests the thread is responsible for: `owner/repo#123`, `group/project!45` or a URL. */
+    pulls?: string[];
   }, options: { wakes?: boolean } = {}): Promise<Structured> {
     // `wakes`: send as a connection whose session the person's reply wakes
     // would (the mod, Pi, OpenCode 2), so the Inbox may call it ended later.
     return this.call('send_message', { ...input, agent_name: this.name, agent_host: this.host }, options.wakes ? { [INBOX_WAKES_META_KEY]: true } : undefined);
   }
 
+  /** resolve_message: the agent archives the thread; `movedTo`, the thread its questions were asked again in. */
+  resolve(messageId: string, movedTo?: string): Promise<Structured> {
+    return this.call('resolve_message', { message_id: messageId, ...(movedTo ? { moved_to: movedTo } : {}) });
+  }
+
   /** The Board's `card` tool (create, move, say, link, ship, drop, list); a refusal throws with the Inbox's words. */
   card(input: { op: string; project_path?: string; [field: string]: unknown }): Promise<Structured> {
     return this.call('card', { ...input, agent_name: this.name, agent_host: this.host });
+  }
+
+  /** The tools this session was listed at its start (`tools/list`). */
+  async listTools(): Promise<{ name: string }[]> {
+    return (await this.client.listTools()).tools;
   }
 
   /** get_guide_brief: the method, the guide's shape, the diff steps, the rules and a worked example call. */
@@ -217,7 +232,9 @@ async function main(): Promise<void> {
   const billing = scratchProject(src, 'billing-svc');
   const docs = scratchProject(src, 'docs-site');
   // The sandbox gives the Inbox these agents start an empty agent PATH: a window opened on it must not run the person's real `cswap`.
-  const env = { PATH: process.env.PATH ?? '', HOME: process.env.HOME ?? dataDir, PLANNOTATOR_DATA_DIR: dataDir, PLANNOTATOR_TEST_SANDBOX: dataDir };
+  const home = join(dataDir, 'home');
+  mkdirSync(home, { recursive: true });
+  const env = { PATH: process.env.PATH ?? '', HOME: home, PLANNOTATOR_DATA_DIR: dataDir, PLANNOTATOR_TEST_SANDBOX: dataDir };
   const claude = await SimAgent.connect({ binary, env, name: 'Claude Code', host: 'claude-code' });
   const opencode = await SimAgent.connect({ binary, env, name: 'OpenCode', host: 'opencode' });
   const claude2 = await SimAgent.connect({ binary, env, name: 'Claude Code', host: 'claude-code' });
