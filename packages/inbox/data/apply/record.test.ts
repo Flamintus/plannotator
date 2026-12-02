@@ -178,6 +178,8 @@ describe('which records read the thread\'s files apart (a comment, the agent at 
     ['a pick saved', q(37, question('q1', 2, { state: 'picked' })), false],
     ["an agent's reply under a sent comment (the files list it)", { seq: 38, kind: 'comment_reply', id: 'rep', thread_id: T }, true],
     ["another thread's reply under a sent comment", { seq: 39, kind: 'comment_reply', id: 'rep', thread_id: 'msg_OTHER' }, false],
+    ['a comment send, or its state, from this window or another (the files list it)', { seq: 40, kind: 'comment_send', id: 'snd', thread_id: T }, true],
+    ["another thread's comment send", { seq: 41, kind: 'comment_send', id: 'snd', thread_id: 'msg_OTHER' }, false],
   ];
   for (const [name, event, want] of cases) test(name, () => expect(recordMovesFiles(held, event)).toBe(want));
 });
