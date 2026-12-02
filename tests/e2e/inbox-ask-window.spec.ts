@@ -1,6 +1,6 @@
 /**
  * Ask AI's window (approval "inbox-ask-ai-flow", Header 2026-11-02), proved in a
- * real browser against the compiled binary with the setting on. The agents are
+ * real browser against the compiled binary (Ask has no switch). The agents are
  * scripted (tests/helpers/inbox-ask-agent.ts: a real connection and the real
  * pull client, never a real agent CLI). Chats from other agents and days are
  * saved conversations, in the format the Inbox writes.
@@ -12,19 +12,23 @@
  * draft and the thread alone, from the transcript, the header and a press on
  * the header's plain surface, and bare keys stay out of the Inbox; the window
  * stands on a phone, where Enter is a new line and nothing is sent, and Reply
- * in the thread leaves the reply in sight.
+ * in the thread leaves the reply in sight; a minimized chat is the circle in
+ * the window's corner (the owner, 2026-11-20): its 44 px target opens it again
+ * and never takes a click meant for Send or the bin beside it; with floating
+ * drafts on, a thread's Artifacts view shows the circle and the drafts' pile
+ * just above it, spread inside the window at 1440 and 1024 px.
  *
  * Build the binary first (see inbox.spec.ts), then
  * `bunx playwright test -c tests/e2e/playwright.config.ts inbox-ask-window.spec.ts`.
  * 2x PNGs land in PLANNOTATOR_E2E_SHOTS_DIR (default .local/proof/ask-window).
  */
 
-import { expect, test, type Browser, type BrowserContext, type Page } from '@playwright/test';
+import { expect, test, type Browser, type BrowserContext, type Page } from './inbox-test';
 import { spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
-import { writeInboxAsk, type InboxAskConversation } from '../../packages/shared/inbox/ask';
+import { readInboxAsk, writeInboxAsk, type InboxAskConversation } from '../../packages/shared/inbox/ask';
 import { scratchProject } from '../../scripts/inbox-sim';
 import { startScriptedAskAgent, type ScriptedAskAgent } from '../helpers/inbox-ask-agent';
 import { aiSession, postAsk, readAsk, runQuery, type AskAnswer } from '../helpers/inbox-ask-window';
@@ -66,21 +70,25 @@ let world: World;
 
 const minutesAgo = (minutes: number) => new Date(Date.now() - minutes * 60_000).toISOString();
 
-const savedChat = (threadId: string, session: string, host: string, minutes: number, question: string, answer: string | null, seen: boolean): InboxAskConversation => ({
-  v: 1,
-  thread_id: threadId,
-  seen_at: seen ? minutesAgo(minutes) : null,
-  turns: [
-    {
-      id: `saved-${threadId.slice(-12)}`,
-      at: minutesAgo(minutes + 1),
-      session,
-      host,
-      question,
-      ...(answer ? { answer, answered_at: minutesAgo(minutes) } : {}),
-    },
-  ],
-});
+const savedChat = (threadId: string, session: string, host: string, minutes: number, question: string, answer: string | null, seen: boolean): InboxAskConversation => {
+  // One reading of the clock: an answer a millisecond after its seen_at is unread.
+  const answeredAt = minutesAgo(minutes);
+  return {
+    v: 1,
+    thread_id: threadId,
+    seen_at: seen ? answeredAt : null,
+    turns: [
+      {
+        id: `saved-${threadId.slice(-12)}`,
+        at: minutesAgo(minutes + 1),
+        session,
+        host,
+        question,
+        ...(answer ? { answer, answered_at: answeredAt } : {}),
+      },
+    ],
+  };
+};
 
 async function shot(page: Page, name: string, scheme: 'light' | 'dark') {
   await page.emulateMedia({ colorScheme: scheme, reducedMotion: 'reduce' });
@@ -88,7 +96,46 @@ async function shot(page: Page, name: string, scheme: 'light' | 'dark') {
   await page.screenshot({ path: join(shotsDir, `${name}.png`) });
 }
 
-const askIcon = (page = world.page) => page.locator('section.ib-pane [data-ask-open]');
+/** The top bar's Ask icon, gone (the owner, 2026-11-09). */
+const askIcon = (page = world.page) => page.locator('section.ib-pane [data-ask-open], section.ib-pane .ib-phead [aria-label="Ask AI about this thread"]');
+const side = (page = world.page) => page.locator('.annotation-toolbar [data-annotation-side]');
+
+/** Drag over `words` in the thread's messages with the real mouse: the selection bar opens over them. */
+async function selectInThread(page: Page, words: string): Promise<void> {
+  const box = await page.evaluate((needle) => {
+    const root = document.querySelector('section.ib-pane .ib-body');
+    if (!root) return null;
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+      const at = node.textContent?.indexOf(needle) ?? -1;
+      if (at < 0) continue;
+      const range = document.createRange();
+      range.setStart(node, at);
+      range.setEnd(node, at + needle.length);
+      const rects = [...range.getClientRects()];
+      const first = rects[0]!;
+      const last = rects[rects.length - 1]!;
+      return { x1: first.left + 1, y1: first.top + first.height / 2, x2: last.right - 1, y2: last.top + last.height / 2 };
+    }
+    return null;
+  }, words);
+  expect(box, `"${words}" is on screen`).not.toBeNull();
+  await page.mouse.move(box!.x1, box!.y1);
+  await page.mouse.down();
+  await page.mouse.move((box!.x1 + box!.x2) / 2, (box!.y1 + box!.y2) / 2, { steps: 6 });
+  await page.mouse.move(box!.x2, box!.y2, { steps: 6 });
+  await page.mouse.up();
+}
+
+/** Side in the selection bar over `words` starts the thread's chat (no Ask icon in the top bar). */
+async function sideOn(page: Page, words: string): Promise<void> {
+  await expect(async () => {
+    await selectInThread(page, words);
+    await expect(side(page)).toBeVisible({ timeout: 1_000 });
+  }).toPass({ timeout: 15_000 });
+  await side(page).click();
+}
+
 const frame = (page = world.page) => page.locator('[data-chat-window]');
 const agentRow = (page = world.page) => frame(page).locator('[data-message-role="assistant"]:not([data-text-part])');
 const chip = (page = world.page) => frame(page).locator('[data-ask-chip]');
@@ -126,7 +173,6 @@ test.beforeAll(async ({ browser }: { browser: Browser }) => {
     PLANNOTATOR_INBOX_PHONES: '0',
     PLANNOTATOR_UPDATE_CHECK: '0',
     PLANNOTATOR_INBOX_NOTES: '0',
-    PLANNOTATOR_INBOX_ASK_AI: '1',
   };
   const started = spawnSync(builtBinary, ['inbox', '--background'], { env, encoding: 'utf8', timeout: 60_000 });
   expect(started.status, started.stderr).toBe(0);
@@ -203,22 +249,25 @@ test.afterAll(async () => {
   }
 });
 
-test('the icon opens the thread’s chat, and a question gets its answer from the real agent', async () => {
+test('Side opens the thread’s chat (no Ask icon in the top bar), and a question gets its answer from the real agent', async () => {
   const { page, threads, url } = world;
   await page.emulateMedia({ colorScheme: 'light', reducedMotion: 'reduce' });
   await page.goto(`${url}#thread=${threads.push}`);
-  await expect(askIcon()).toBeVisible();
+  await expect(page.locator('section.ib-pane .ib-phead')).toBeVisible();
   await expect(frame()).toHaveCount(0);
-  await askIcon().click();
+  await sideOn(page, 'retry budget');
   await expect(box()).toBeFocused();
-  await expect(askIcon()).toHaveAttribute('aria-pressed', 'true');
+  await expect(box()).toHaveValue('> retry budget\n\n');
+  await expect(askIcon()).toHaveCount(0);
   await expect(frame().locator('xpath=ancestor::section')).toHaveCount(0);
 
   const rect = (await frame().boundingBox())!;
   expect({ width: rect.width, height: rect.height, right: 1440 - rect.x - rect.width, bottom: 900 - rect.y - rect.height }).toEqual({ width: 420, height: 560, right: 16, bottom: 16 });
 
   await expect(chip()).toContainText('Push retry budget');
-  await expect(chip().locator('.ib-mk svg')).toHaveCount(1);
+  // Ask's sparkle and "Ask AI · <thread>" (approval "inbox-reply-floaters"), not the agent's mark.
+  await expect(chip().locator('[data-ask-sparkle]')).toHaveCount(1);
+  await expect(chip()).toContainText('Ask AI · ');
 
   await box().fill(QUESTION);
   await box().press('Enter');
@@ -286,12 +335,12 @@ test('picking a chat moves to its thread and shows that chat', async () => {
 test('Mod+Enter and Escape in the window leave the reply draft and the thread alone', async () => {
   const { page, threads, url } = world;
   await page.goto(`${url}#thread=${threads.keys}`);
-  await expect(askIcon()).toBeVisible();
+  await expect(page.locator('section.ib-pane .ib-phead')).toBeVisible();
   await page.locator('section.ib-pane .ib-pfoot button', { hasText: 'Reply' }).click();
   const reply = page.locator('section.ib-pane textarea');
   await reply.fill('A reply that must stay a draft');
   await expect(page.locator('section.ib-pane .ib-pfoot button', { hasText: 'Send' })).toBeEnabled();
-  await askIcon().click();
+  await sideOn(page, 'what you think');
   await expect(box()).toBeFocused();
   await box().fill('Half a thought');
 
@@ -322,46 +371,184 @@ test('Mod+Enter and Escape in the window leave the reply draft and the thread al
   await expect(box()).toHaveValue('Half a thought');
 });
 
-test('the window stands on a phone, where Enter is a new line', async ({ browser }: { browser: Browser }) => {
+test('no Ask on a phone for now; on the desktop, Side reopens a chat and Reply in the thread joins the draft', async ({ browser }: { browser: Browser }) => {
   const { threads, url } = world;
   const context = await browser.newContext({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 2, isMobile: true, hasTouch: true });
   const phone = await context.newPage();
   try {
+    // The first test's chat, on a phone: no top bar icon and no circle (Ask is off on phones); its selection bar has no Side (packages/inbox/ask/side.test.tsx).
     await phone.goto(`${url}#thread=${threads.push}`);
-    await expect(askIcon(phone)).toBeVisible();
-    await askIcon(phone).tap();
-    await expect(frame(phone)).toBeVisible();
-    const rect = (await frame(phone).boundingBox())!;
-    expect(rect.x).toBe(0);
-    expect(rect.width).toBe(390);
-    expect(rect.height).toBeLessThanOrEqual(844);
-    await expect(box(phone)).toBeInViewport();
-    await box(phone).fill('one');
-    await box(phone).press('Enter');
-    // A send prevents Enter's default, so the new line is there only if Enter did not send.
-    await expect(box(phone)).toHaveValue('one\n');
+    await expect(phone.locator('section.ib-pane .ib-body').first()).toBeVisible();
+    await phone.waitForTimeout(1_500);
+    await expect(askIcon(phone)).toHaveCount(0);
+    await expect(phone.locator('button[data-rf-corner], [data-rf-card="ask"], [data-side-chat-corner]')).toHaveCount(0);
     await phone.screenshot({ path: join(shotsDir, '6-phone-light.png') });
-
-    // After the pictures, so this thread stays out of them: its own session, so its own thread, with a live agent.
-    world.agents.push(startScriptedAskAgent({ port: world.target.port, token: world.token, session: 'ses-phone', project: world.projects.web, reply: () => 'Scripted answer.' }));
-    const noted = await world.send(world.projects.web, 'ses-phone', 'claude-code', 'Claude Code', 'Unanswered on a phone', 'Ask me.');
-    expect(Object.values(threads)).not.toContain(noted);
-    writeInboxAsk(join(world.dataDir, 'inbox'), savedChat(noted, 'ses-phone', 'claude-code', 5, 'What was the plan?', null, false));
-    await phone.goto(`${url}#thread=${noted}`);
-    // A draft first: Reply in the thread must join it, never replace it.
-    await phone.locator('section.ib-pane .ib-pfoot button', { hasText: 'Reply' }).tap();
-    const reply = phone.locator('section.ib-pane textarea');
-    await reply.fill('A draft from the phone');
-    await expect(askIcon(phone)).toBeVisible();
-    await askIcon(phone).tap();
-    // The window fills a phone: it steps aside for the reply.
-    await frame(phone).getByRole('button', { name: 'Reply in the thread' }).tap();
-    await expect(frame(phone)).toHaveCount(0);
-    await expect(reply).toBeVisible();
-    await expect(reply).toHaveValue('A draft from the phone\n\nWhat was the plan?');
   } finally {
     await context.close();
   }
+
+  // Its own session, so its own thread, with a live agent and an unanswered question.
+  world.agents.push(startScriptedAskAgent({ port: world.target.port, token: world.token, session: 'ses-phone', project: world.projects.web, reply: () => 'Scripted answer.' }));
+  const noted = await world.send(world.projects.web, 'ses-phone', 'claude-code', 'Claude Code', 'Unanswered on a phone', 'Ask me.');
+  expect(Object.values(threads)).not.toContain(noted);
+  writeInboxAsk(join(world.dataDir, 'inbox'), savedChat(noted, 'ses-phone', 'claude-code', 5, 'What was the plan?', null, false));
+  // A draft first: Reply in the thread joins it, never replaces it. Side reopens the thread's chat.
+  const { page } = world;
+  await page.goto(`${url}#thread=${noted}`);
+  await page.locator('section.ib-pane .ib-pfoot button', { hasText: 'Reply' }).click();
+  const reply = page.locator('section.ib-pane textarea');
+  await reply.fill('A draft first');
+  await expect(page.locator('button[data-rf-corner], [data-rf-card="ask"]')).toHaveCount(0);
+  await sideOn(page, 'Ask me');
+  await expect(frame()).toContainText('What was the plan?');
+  await frame().getByRole('button', { name: 'Reply in the thread' }).click();
+  await expect(reply).toHaveValue('A draft first\n\nWhat was the plan?');
+});
+
+test('minimized, a chat is a circle in the window corner: a 44 px target that opens it again, and Send and the bin beside it keep their clicks', async () => {
+  const { page, url } = world;
+  await page.setViewportSize({ width: 1440, height: 900 });
+  const corner = await world.send(world.projects.relay, 'ses-corner', 'claude-code', 'Claude Code', 'Corner circle', 'The retry budget is four calls.');
+  writeInboxAsk(join(world.dataDir, 'inbox'), savedChat(corner, 'ses-corner', 'claude-code', 3, 'Does a 429 count?', 'Yes, every non-2xx answer counts.', true));
+  await page.goto(`${url}#thread=${corner}`);
+  await expect(page.locator('section.ib-pane .ib-phead')).toBeVisible();
+  // A thread's chat starts minimized: the circle, named, with the agent's mark, in the window's very corner; the pane beside it is cut.
+  const circle = page.locator('[data-side-chat-corner]');
+  await expect(circle).toBeVisible();
+  await expect(circle).toHaveAccessibleName('Side chat');
+  await expect(circle.locator('.ib-mk svg')).toHaveCount(1);
+  expect(await circle.boundingBox()).toEqual({ x: 1396, y: 856, width: 44, height: 44 });
+  await expect(page.locator('section.ib-pane[data-side-scoop]')).toHaveCount(1);
+  const hitAt = (x: number, y: number) => page.evaluate(([px, py]) => document.elementFromPoint(px!, py!)?.closest('[data-side-chat-corner]') !== null, [x, y]);
+  // The circle's centre, the window's corner, the ground along the bottom edge out to 44 px, the pocket where it meets
+  // the right edge (the pane runs to that edge, so no ground lies along it): the circle's.
+  for (const [x, y] of [[1421, 881], [1439, 899], [1398, 898], [1439, 879]] as const) expect(await hitAt(x, y), `${x},${y}`).toBe(true);
+  // The pane outside the pocket, inside the 44 px box, its right edge included: never the circle's.
+  for (const [x, y] of [[1400, 860], [1400, 886], [1426, 860], [1438, 858]] as const) expect(await hitAt(x, y), `${x},${y}`).toBe(false);
+
+  // A press brings the chat back; its header has the chevron and no ×; the chevron puts it back, focus on the circle.
+  await circle.click();
+  await expect(frame()).toBeVisible();
+  await expect(frame()).toContainText('every non-2xx answer counts');
+  await expect(circle).toHaveCount(0);
+  await expect(frame().getByRole('button', { name: 'Close' })).toHaveCount(0);
+  await frame().getByRole('button', { name: 'Minimize' }).click();
+  await expect(frame()).toHaveCount(0);
+  await expect(circle).toBeFocused();
+
+  // The reply box beside it: Send and the bin are where they always were, and keep every click.
+  await page.locator('section.ib-pane .ib-pfoot button', { hasText: 'Reply' }).click();
+  await page.locator('section.ib-pane textarea').fill('Count it once per Retry-After window.');
+  const send = page.locator('section.ib-pane button', { hasText: 'Send' });
+  await expect(send).toBeEnabled();
+  const bin = page.locator('section.ib-pane [data-reply-discard]');
+  for (const target of [send, bin]) {
+    const b = (await target.boundingBox())!;
+    // Its right edge and its bottom edge (the sides that face the circle), and its centre.
+    for (const [x, y] of [[b.x + b.width - 2, b.y + b.height / 2], [b.x + b.width / 2, b.y + b.height - 2], [b.x + b.width / 2, b.y + b.height / 2]] as const) {
+      expect(await target.evaluate((el, [px, py]) => el.contains(document.elementFromPoint(px!, py!)), [x, y])).toBe(true);
+    }
+  }
+  await send.click();
+  await expect.poll(async () => ((await (await fetch(new URL(`/api/inbox/threads/${corner}`, url))).json()) as { thread: { messages: unknown[] } }).thread.messages.length).toBe(2);
+  await expect(circle).toBeVisible();
+  await shot(page, '7-corner-circle-light', 'light');
+
+  // A right-click on the circle: its menu, one item, and no chat; Close takes the circle and the cut away, the chat stays.
+  await circle.click({ button: 'right' });
+  const circleMenu = page.locator('[data-side-circle-menu]');
+  await expect(circleMenu).toBeVisible();
+  await expect(circleMenu.getByRole('menuitem')).toHaveText(['Close']);
+  await expect(frame()).toHaveCount(0);
+  await circleMenu.getByRole('menuitem', { name: 'Close' }).click();
+  await expect(circle).toHaveCount(0);
+  await expect(page.locator('section.ib-pane[data-side-scoop]')).toHaveCount(0);
+  expect(readInboxAsk(join(world.dataDir, 'inbox'), corner)?.turns.length).toBe(1);
+});
+
+test("with Float reply drafts on, a thread's Artifacts view shows both: the circle in the corner and the drafts' pile just above it, spread inside the window", async () => {
+  const { page, url } = world;
+  await page.setViewportSize({ width: 1440, height: 900 });
+  const floats = (on: boolean) =>
+    page.evaluate(async (value) => (await fetch('/api/inbox/settings', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ float_drafts: { on: value } }) })).ok, on);
+  const withChat = await world.send(world.projects.relay, 'ses-pile', 'claude-code', 'Claude Code', 'Queue drain order', 'The queue drains in order.');
+  writeInboxAsk(join(world.dataDir, 'inbox'), savedChat(withChat, 'ses-pile', 'claude-code', 3, 'Is the order kept on retry?', 'Yes, a retry goes to the back.', true));
+  const drafted = [
+    await world.send(world.projects.web, 'ses-banner', 'pi', 'Pi', 'Banner copy', 'Should the banner say "Saved" or "Done"?'),
+    await world.send(world.projects.billing, 'ses-ledger', 'codex', 'Codex', 'Ledger export', 'CSV or JSON for the export?'),
+  ];
+  expect(await floats(true)).toBe(true);
+  try {
+    await page.goto(`${url}#thread=${drafted[0]}`);
+    await page.reload();
+    // Two drafts typed and left: they float.
+    for (const [i, id] of drafted.entries()) {
+      await page.goto(`${url}#thread=${id}`);
+      await page.locator('section.ib-pane .ib-pfoot button', { hasText: 'Reply' }).click();
+      const words = i === 0 ? 'Say "Saved", it names what happened.' : 'CSV first, JSON when someone asks.';
+      await page.locator('section.ib-pane textarea').fill(words);
+      await expect.poll(async () => ((await (await fetch(new URL(`/api/inbox/threads/${id}/draft`, url))).json()) as { draft: { body: string } | null }).draft?.body ?? '').toBe(words);
+    }
+    // The thread with a minimized chat, in its Artifacts view: no reply foot, so the pile rests in the window's corner.
+    await page.goto(`${url}#thread=${withChat}&artifacts`);
+    await expect(page.locator('section.ib-pane > .ib-pfoot')).toBeHidden();
+    const circle = page.locator('[data-side-chat-corner]');
+    const pile = page.locator('[data-rf-corner][data-rf-spot="corner"]');
+    await expect(pile).toBeVisible();
+    await expect(page.locator('[data-rf-corner] [data-rf-card]')).toHaveCount(2);
+    // Both show: the circle and its cut as everywhere else, the pile straight above the circle, its right edge the circle's.
+    await expect(circle).toBeVisible();
+    expect(await circle.boundingBox()).toEqual({ x: 1396, y: 856, width: 44, height: 44 });
+    await expect(page.locator('section.ib-pane[data-side-scoop]')).toHaveCount(1);
+    const dot = (await circle.locator('.ib-sc-dot').boundingBox())!;
+    await expect.poll(async () => (await pile.boundingBox())!.y).toBe(900 - 52 - 44);
+    const rest = (await pile.boundingBox())!;
+    expect(rest.x + rest.width).toBeCloseTo(dot.x + dot.width, 0);
+    expect(Math.abs(rest.x + rest.width / 2 - (dot.x + dot.width / 2))).toBeLessThanOrEqual(8);
+    expect(rest.y + rest.height).toBeLessThanOrEqual(856);
+    // Each takes its own clicks: the circle's centre is the circle's, the pile's the pile's.
+    expect(await page.evaluate(([x, y]) => document.elementFromPoint(x!, y!)?.closest('[data-side-chat-corner]') !== null, [dot.x + dot.width / 2, dot.y + dot.height / 2])).toBe(true);
+    expect(await page.evaluate(([x, y]) => document.elementFromPoint(x!, y!)?.closest('[data-rf-corner]') !== null, [rest.x + rest.width / 2, rest.y + rest.height / 2])).toBe(true);
+    await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
+    await page.mouse.move(700, 300);
+    await shot(page, '8-pile-above-circle-light', 'light');
+    await shot(page, '8-pile-above-circle-dark', 'dark');
+
+    // Spread (hover), at 1440 and at 1024: every row inside the window and clear of the circle's 44 px box.
+    for (const width of [1440, 1024]) {
+      await page.setViewportSize({ width, height: 900 });
+      await expect.poll(async () => (await circle.boundingBox())?.x).toBe(width - 44);
+      await expect.poll(async () => { const b = (await pile.boundingBox())!; return b.x + b.width; }).toBe(width - 5);
+      await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
+      await pile.hover();
+      await expect(pile).toHaveAttribute('data-spread', '');
+      const cards = page.locator('[data-rf-corner] [data-rf-card]');
+      await expect.poll(async () => (await cards.first().boundingBox())?.width).toBe(288);
+      await page.waitForTimeout(300);
+      for (const b of await cards.evaluateAll((all) => all.map((el) => { const r = el.getBoundingClientRect(); return { left: r.left, right: r.right, top: r.top, bottom: r.bottom }; }))) {
+        expect(b.left).toBeGreaterThanOrEqual(0);
+        expect(b.right).toBeLessThanOrEqual(width);
+        expect(b.top).toBeGreaterThanOrEqual(0);
+        expect(b.bottom).toBeLessThanOrEqual(856);
+      }
+      await expect(circle).toBeVisible();
+      await shot(page, `8-pile-spread-${width}-light`, 'light');
+      await shot(page, `8-pile-spread-${width}-dark`, 'dark');
+      await page.mouse.move(300, 300);
+      await expect(pile).not.toHaveAttribute('data-spread', '');
+    }
+    await page.setViewportSize({ width: 1440, height: 900 });
+
+    // Back to the thread: the pile is level with Send again, beside the circle, as before.
+    await page.goto(`${url}#thread=${withChat}`);
+    await expect(page.locator('[data-rf-corner][data-rf-spot="foot"]')).toBeVisible();
+    await expect(circle).toBeVisible();
+  } finally {
+    expect(await floats(false)).toBe(true);
+  }
+  await page.reload();
+  await expect(page.locator('section.ib-pane .ib-phead')).toBeVisible();
+  await expect(page.locator('[data-rf-corner]')).toHaveCount(0);
 });
 
 test('no page error, and the agent got the surface from the thread', async () => {

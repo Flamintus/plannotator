@@ -13,7 +13,7 @@
  *
  * DOM-gated: runs under DOM_TESTS=1 (happy-dom), from tests/dom-test-list.txt.
  */
-import { afterAll, afterEach, beforeAll, beforeEach, expect, test } from 'bun:test';
+import { afterAll, afterEach, beforeAll, beforeEach, expect, setDefaultTimeout, test } from 'bun:test';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
@@ -24,6 +24,11 @@ import { NO_BROWSER } from '../../tests/helpers/no-browser';
 
 const hasDom = typeof document !== 'undefined';
 const { InboxApp } = (hasDom ? await import('./App') : {}) as typeof import('./App');
+
+// Each test renders the whole window over the real server and takes 1-5 s; on
+// a slow runner one went past Bun's 5 s default, Bun killed this file's Inbox
+// as a dangling process, and every later test failed with ECONNREFUSED.
+setDefaultTimeout(30_000);
 
 const SERVER_SCRIPT = resolve(import.meta.dir, '../../tests/helpers/inbox-dom-server.ts');
 const CHROME_COOKIE = 'plannotator-html-chrome';
@@ -278,7 +283,7 @@ test.skipIf(!hasDom)("Escape's last rung goes back where full screen was opened 
   await openTile('page.html');
   await until(inFullScreen, 'the page full screen');
   expect(choice()).toBeNull();
-  // The pen first (Annotate → Interact), then full screen ends: opened from the thread alone, the file closes.
+  // Full screen ends (the page opens in Interact, so no pen rung): opened from the thread alone, the file closes.
   for (let i = 0; i < 4 && view() !== null; i++) await escapeOnPane();
   await until(() => view() === null, 'the thread as it was, no file beside it');
   expect(window.location.hash).toBe(threadOnly);
@@ -349,7 +354,7 @@ test.skipIf(!hasDom)("the owner's path: the image preview under a message opens 
   expect(window.location.hash).toBe(threadOnly);
 });
 
-test.skipIf(!hasDom)("a file opened full screen over another one beside the thread: × and Escape go back to that one, and ask first about a comment not saved yet", async () => {
+test.skipIf(!hasDom)("a file opened full screen over another one beside the thread: × and Escape go back to that one at once, a comment not saved yet kept for its file", async () => {
   document.cookie = `${VIEW_COOKIE}=side; path=/`;
   await renderThread();
   await openTile('plan.md');
@@ -366,21 +371,10 @@ test.skipIf(!hasDom)("a file opened full screen over another one beside the thre
   });
   const question = () => host!.querySelector<HTMLElement>('[data-step-guard]');
 
-  // Escape's last rung would show plan.md: it asks first, and Keep writing stays on the image with the words.
-  for (let i = 0; i < 4 && question() === null && inFullScreen(); i++) await escapeOnPane();
-  await until(() => question() !== null, 'the question about the comment, after Escape');
-  expect(question()!.querySelector('[data-guard-discard]')!.textContent).toBe('Discard and go to plan.md');
-  await act(async () => question()!.querySelector<HTMLButtonElement>('[data-guard-keep]')!.click());
-  expect(inFullScreen()).toBe(true);
-  expect(view()!.getAttribute('data-attachment-pane')).toBe(world.openIn.ids['shot.png']!);
-  expect(box()!.value).toBe('The total sits too low.');
-
-  // × asks the same; Discard goes on to plan.md beside the thread.
-  await act(async () => host!.querySelector<HTMLButtonElement>('[data-full-view-close]')!.click());
-  await until(() => question() !== null, 'the question about the comment, after ×');
-  expect(inFullScreen()).toBe(true);
-  await act(async () => question()!.querySelector<HTMLButtonElement>('[data-guard-discard]')!.click());
-  await until(() => view()?.getAttribute('data-attachment-pane') === world.openIn.ids['plan.md'] && !inFullScreen(), 'plan.md beside the thread');
+  // Escape's last rung shows plan.md on that press (focus first leaves the comment row): nothing asks.
+  for (let i = 0; i < 4 && inFullScreen(); i++) await escapeOnPane();
+  await until(() => view()?.getAttribute('data-attachment-pane') === world.openIn.ids['plan.md'] && !inFullScreen(), 'plan.md beside the thread, after Escape');
+  expect(question()).toBeNull();
 });
 
 test.skipIf(!hasDom)("a comment card in the reply box opens its file in the view it is in: a one-off view from a tile's ⋯ stays", async () => {

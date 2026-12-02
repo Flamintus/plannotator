@@ -37,18 +37,21 @@ import { INBOX_REPLY_SKILL_AUDIENCE } from "@plannotator/core/skill-reference-bl
 import { checkCurrent, readInboxAttachmentSent } from "@plannotator/shared/inbox/attachments";
 import type { InboxReplyCommand } from "@plannotator/shared/inbox/connection";
 import { InboxError } from "@plannotator/shared/inbox/schema";
-import { builtinSkillContent, composeInboxSkillsBlock, inboxSkillFilter, inboxSkillReferences } from "@plannotator/core/inbox-skills-block";
+import { CANVAS_SKILL, composeInboxSkillsBlock, inboxBuiltinSkillContent } from "@plannotator/core/inbox-skills-compose";
+import { INBOX_BUILTIN_SKILL_ROOT, inboxReviewSkill } from "@plannotator/core/inbox-review";
+import { findSkillReferenceTokens, uniqueSkillReferences } from "@plannotator/core/skill-references";
 import type { InboxStore } from "@plannotator/shared/inbox/store";
-import type { SkillCatalogEntry, SkillExportContent } from "@plannotator/core/skill-references";
+import type { SkillCatalogEntry, SkillExportContent } from "@plannotator/core/skill-references-render";
 import { readFileSync } from "node:fs";
 import { inboxSkillEntries } from "./inbox-skills";
-import { readReferenceSkillContent } from "./review-skill-loader";
+import { listReferenceSkills, readReferenceSkillContent } from "./review-skill-loader";
 
 export interface InboxCommentSendDeliveryContext {
   store: InboxStore;
-  /** The person's Code review and Shape switches: their skills are in the catalog while on. */
+  /** The person's Code review switch: its skills are in the catalog while on. */
   codeReviewOn?: () => boolean;
-  shapeOn?: () => boolean;
+  /** Chapter diagrams: the review skills' texts name a chapter's diagram while on (default on). */
+  diagramsOn?: () => boolean;
   /** The skills a comment may name, and a human-only one's SKILL.md. Default: the global skill folders. */
   skillCatalog?: () => SkillCatalogEntry[];
   skillContent?: (name: string) => SkillExportContent | undefined;
@@ -89,16 +92,19 @@ function skillsBlock(context: InboxCommentSendDeliveryContext, texts: readonly s
   if (written.length === 0) return "";
   let catalog: SkillCatalogEntry[];
   try {
-    catalog = (context.skillCatalog ?? (() => inboxSkillEntries(context.codeReviewOn?.() === true, context.shapeOn?.() === true) as SkillCatalogEntry[]))().filter(inboxSkillFilter(reviewed));
+    // What a comment may match, as the window's composer (ui's inboxSkillFilter, never /canvas here): /review-recheck only once reviewed.
+    catalog = (context.skillCatalog ?? (() => inboxSkillEntries({ codeReview: context.codeReviewOn?.() === true, routines: false }, listReferenceSkills)))().filter(
+      (entry) => entry.root !== INBOX_BUILTIN_SKILL_ROOT || (entry.name !== CANVAS_SKILL.name && (reviewed || inboxReviewSkill(entry.name)?.afterReview !== true)),
+    );
   } catch {
     return "";
   }
-  const refs = inboxSkillReferences(written, catalog);
+  const refs = uniqueSkillReferences(written.flatMap((text) => findSkillReferenceTokens(text, catalog)));
   if (refs.length === 0) return "";
   const read = context.skillContent ?? ((name: string) => readReferenceSkillContent(name) ?? undefined);
   const contents = new Map<string, SkillExportContent>();
   for (const ref of refs.filter((entry) => entry.humanOnly)) {
-    const content = builtinSkillContent(ref) ?? (ref.root === "plannotator" ? undefined : read(ref.name));
+    const content = ref.root === INBOX_BUILTIN_SKILL_ROOT ? inboxBuiltinSkillContent(ref, context.diagramsOn?.() !== false) : read(ref.name);
     if (content) contents.set(ref.name, { content: content.content, truncated: content.truncated, dir: content.dir, path: content.path });
   }
   return composeInboxSkillsBlock(refs, contents, INBOX_REPLY_SKILL_AUDIENCE);
@@ -279,6 +285,11 @@ export function commentSendReadText(context: InboxCommentSendDeliveryContext, id
  * session's newest message in the thread woke, as a reply to it would; to a
  * session it tags when the tag wakes there.
  */
+/** What a delivery of a wake item to `session` goes by: a reply's delivery id (`deliveryIdOf`), or a comment send's own id. */
+export function wakeItemId(store: InboxStore, item: InboxWakeItem, session: string): string {
+  return item.message ? store.deliveryIdOf(item.message, session) : item.id;
+}
+
 export function commentSendWakes(store: InboxStore, item: InboxWakeItem, session: string, host: string): boolean {
   const send = item.sends[0];
   if (!send) return false;
