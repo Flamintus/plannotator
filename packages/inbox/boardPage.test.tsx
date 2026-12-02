@@ -19,6 +19,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import type { InboxAuthor, InboxCardWire, InboxListRow, InboxStepStatus, InboxStepsWire } from '@plannotator/core/inbox-types';
 import type { BoardMove, BoardPageProps } from './board/BoardPage';
 import { sized, tooltipOf, unhover } from './testing/tooltip';
+import { expectFocusOn } from '../../tests/helpers/focus';
 
 const hasDom = typeof document !== 'undefined';
 const { BoardPage } = (hasDom ? await import('./board/BoardPage') : {}) as typeof import('./board/BoardPage');
@@ -456,8 +457,7 @@ test.if(hasDom)('a phone: one stacked list, Done and Cancelled folded at the end
   act(() => ($('[data-board-done-all]') as HTMLButtonElement).click());
   expect(shown()).toBe('shown');
   expect($('[data-board-done-all]')).toBeNull();
-  // Compared with ===: toBe on DOM nodes did not fail here with focus on <body> (review of #2524, D4).
-  expect(document.activeElement === cardEl('crd_tab')!.querySelector('[data-card-open]')).toBe(true);
+  expectFocusOn(cardEl('crd_tab')!.querySelector('[data-card-open]'), 'the card All done showed');
 });
 
 const daysAgo = (days: number) => new Date(Date.now() - days * 86_400_000).toISOString();
@@ -617,81 +617,153 @@ test.if(hasDom)('a card linking only a Jira issue (a link only) draws no lane ma
   expect(asked.flatMap((c) => c.body!.cards as string[])).toEqual(['crd_both']);
 });
 
-// The checklist on the Board (approval "inbox-thread-steps", part 4): "the same pie mark appears on the lane card, with
-// no count"; "the opened card lists the same steps, read-only". It rides on the cards read's `steps` (switch on).
-function checklist(steps: { step: string; status: InboxStepStatus }[], presence: InboxStepsWire['presence'] = 'working', updated = NEW): InboxStepsWire {
-  return { id: 'stp_auto', project_id: 'prj_1', thread_id: 'msg_auto', agent: CLAUDE as Extract<InboxAuthor, { kind: 'agent' }>, updated_at: updated, presence, steps: steps.map((s) => ({ ...s, note: null, at: NEW })) };
+// The checklist lives only in its thread (owner, 2026-11-09: "This feature should have nothing to do with anywhere
+// else in the app"): neither the lane card nor the opened card shows one, even while the cards read carries the
+// thread's lists and the thread's row says a step waits on the person (`steps_waiting`).
+function checklist(steps: { step: string; status: InboxStepStatus }[]): InboxStepsWire {
+  return { id: 'stp_auto', project_id: 'prj_1', thread_id: 'msg_auto', agent: CLAUDE as Extract<InboxAuthor, { kind: 'agent' }>, updated_at: NEW, presence: 'working', steps: steps.map((s) => ({ ...s, note: null, at: NEW })) };
 }
-const AUTO_STEPS = checklist([
-  { step: 'Read the issue', status: 'done' },
-  { step: 'Pick the updater', status: 'waiting' },
-  { step: 'Wire the menu', status: 'doing' },
-]);
 
-test.if(hasDom)('the lane card: a checklist\'s pie, no count, named for the card; none without a list or with the switch off', async () => {
+test.if(hasDom)('a Board card never shows a checklist, on the lane or opened, even while a step waits on the person', async () => {
   scriptFetch();
-  draw({ model: { serverSession: 's', cursor: 1, cards: CARDS, dropped_unseen: 0, seen_seq: LOOK, steps: { msg_auto: [AUTO_STEPS] } } });
-  const auto = cardEl('crd_auto')!;
-  expect(auto.querySelector('.ib-bc-plan [data-steps-pie="1/3"]')).not.toBeNull();
-  expect(auto.querySelector('.ib-bc-plan')!.className).toContain('ib-st-working');
-  expect(auto.textContent).not.toContain('1/3');
-  expect(auto.querySelector('[data-card-open]')!.getAttribute('aria-label')).toEndWith('. Checklist: 1 of 3 steps done');
-  expect($$('.ib-bc-plan')).toHaveLength(1);
-  act(() => root?.unmount());
-  root = null;
-  document.body.innerHTML = '';
-  // Switch off: the read has no `steps`, so no card wears one.
-  draw();
-  expect($$('.ib-bc-plan')).toHaveLength(0);
+  const steps = { msg_auto: [checklist([{ step: 'Read the issue', status: 'done' }, { step: 'Pick the updater', status: 'waiting' }, { step: 'Wire the menu', status: 'doing' }])] };
+  const waitingRow = (id: string) => (id === 'msg_auto' ? ({ thread_id: 'msg_auto', subject: 'Auto-update', project: { id: 'prj_1', name: 'web' }, steps_waiting: true } as unknown as InboxListRow) : null);
+  draw({ rowOf: waitingRow, model: { serverSession: 's', cursor: 1, cards: CARDS, dropped_unseen: 0, seen_seq: LOOK, steps }, openCard: 'crd_auto' });
+  await settle();
+  const lane = cardEl('crd_auto')!;
+  const panel = $('[data-card-panel="crd_auto"]')!;
+  expect(panel).not.toBeNull();
+  for (const el of [lane, panel]) {
+    expect(el.querySelector('[data-step-mark], [data-card-steps], [data-card-checklist], [data-steps-head], [class*="ib-stg"]')).toBeNull();
+    expect(el.textContent).not.toMatch(/checklist|Pick the updater|1\/3/i);
+  }
+  expect(lane.querySelector('[data-card-open]')!.getAttribute('aria-label')).not.toMatch(/checklist|waiting on you/i);
 });
 
-/** The card agent's session in the live sessions read (the opened card's head reads it working, or idle). */
-const LIVE_CLAUDE = (busy: boolean) => [{ project: { id: 'prj_1', name: 'web', root: '/Users/ada/src/web' }, sessions: [{ session: 'ses_claude', host: 'claude-code', started_at: OLD, last_seen_at: NEW, busy, idle_since: busy ? null : NEW, last_thread: null }] }];
+// One Board across linked machines: a linked machine's card on this Board.
+const SELF_ID = `ibx_01K${'0'.repeat(22)}S`;
+const MINI = `ibx_01K${'0'.repeat(22)}M`;
 
-test.if(hasDom)('the opened card: the checklist read only, "Checklist 1/3" and its rows; "Waiting on you ›" opens the list\'s thread', async () => {
-  scriptFetch(LIVE_CLAUDE(true));
-  const threads: string[] = [];
-  draw({
-    model: { serverSession: 's', cursor: 1, cards: CARDS, dropped_unseen: 0, seen_seq: LOOK, steps: { msg_auto: [AUTO_STEPS] } },
-    openCard: 'crd_auto',
-    onOpenThread: (_card, thread) => threads.push(thread),
+test.if(hasDom)("a linked machine's card: its project names the machine, bold by that machine's look, opened and moved there; a held move is no failure", async () => {
+  const { rememberMachine, resetMachineRoutes, setSelfMachine } = await import('./inboxUrl');
+  const { machinesModel } = await import('./machines');
+  setSelfMachine(SELF_ID);
+  restorers.push(() => resetMachineRoutes());
+  const own = card('crd_own', { title: 'Release notes', column: 'todo', heard_seq: 50 });
+  const far = card('crd_far', { title: 'Refund webhook', column: 'in_progress', project_id: 'prj_far', heard_seq: 50, machine: MINI });
+  rememberMachine([far.id, far.project_id], MINI);
+  scriptFetch();
+  const drawn = draw({
+    model: { serverSession: 's', cursor: 1, cards: [own, far], dropped_unseen: 0, seen_seq: LOOK },
+    machineLooks: { [MINI]: 100 },
+    projects: [
+      { id: 'prj_1', key: 'web', name: 'web', root: '/Users/ada/src/web', created_at: OLD, threads: 1, unread: 0 },
+      { id: 'prj_far', key: 'web', name: 'web', root: '/srv/web', created_at: OLD, threads: 1, unread: 0, machine: MINI },
+    ] as BoardPageProps['projects'],
+    machines: machinesModel([
+      { id: SELF_ID, name: 'Studio', self: true, state: 'online', since: OLD, reason: null, version: '1', address: null, both_ways: true, waiting: 0 },
+      { id: MINI, name: 'Mac-mini', self: false, state: 'online', since: OLD, reason: null, version: '1', address: null, both_ways: true, waiting: 0, marks: ['cards'] },
+    ] as Parameters<typeof machinesModel>[0]),
+    onMove: async (target, move) => {
+      drawn.moves.push({ id: target.id, move });
+      return 'held';
+    },
   });
   await settle();
-  const list = $('[data-card-panel="crd_auto"] [data-card-checklist]')!;
-  expect(list.querySelector('h3.ib-st-lbl')!.textContent).toBe('Checklist');
-  expect(list.querySelector('[data-steps-head]')!.textContent).toBe('Checklist1/3');
-  expect([...list.querySelectorAll<HTMLElement>('.ib-st-row')].map((r) => r.dataset.stepStatus)).toEqual(['done', 'waiting', 'doing']);
-  // Read only: the one control is the waiting row's way to the thread.
-  expect([...list.querySelectorAll('button')].map((b) => b.hasAttribute('data-steps-waiting'))).toEqual([true]);
-  await act(async () => list.querySelector<HTMLButtonElement>('[data-steps-waiting]')!.click());
-  expect(threads).toEqual(['msg_auto']);
-  act(() => root?.unmount());
-  root = null;
-  document.body.innerHTML = '';
-  draw({ openCard: 'crd_auto' });
+  // Its machine the quiet way a list row has it; this Inbox's own card as before.
+  expect(cardEl('crd_far')!.textContent).toContain('web · Mac-mini');
+  expect(cardEl('crd_own')!.textContent).not.toContain('Mac-mini');
+  // Heard at 50: unread by this Inbox's look (10), read by Mac-mini's own (100).
+  expect(cardEl('crd_own')!.hasAttribute('data-unread')).toBe(true);
+  expect(cardEl('crd_far')!.hasAttribute('data-unread')).toBe(false);
+
+  // Opened: its history and its agents are read on Mac-mini, through the forward.
+  drawn.rerender({ openCard: 'crd_far' });
   await settle();
-  expect($('[data-card-panel="crd_auto"]')).not.toBeNull();
-  expect($('[data-card-checklist]')).toBeNull();
+  const paths = calls.map((c) => `${c.method} ${c.path}`);
+  expect(paths).toContain(`GET /api/inbox/m/${MINI}/cards/crd_far`);
+  expect(paths).toContain(`GET /api/inbox/m/${MINI}/sessions`);
+  expect(paths).not.toContain('GET /api/inbox/cards/crd_far');
+
+  // Mac-mini asleep: Mark done waits for it, and the Board says no failure.
+  act(() => $('[data-card-panel="crd_far"]')!.querySelector<HTMLButtonElement>('[data-card-ship]')!.click());
+  await settle();
+  expect(drawn.moves).toEqual([{ id: 'crd_far', move: { op: 'move', column: 'done' } }]);
+  expect($('.ib-bfail')).toBeNull();
 });
 
-// The review of #2572: a session the Board reads ended (not live) while its list's presence still says working (no
-// polling connection) showed "○ ended" over a turning mark. The opened card's checklist says what its head says.
-test.if(hasDom)('the opened card: once its head reads the agent ended, that agent\'s list reads ended too (dashed mark, "as of"); another session\'s does not', async () => {
-  const other = { ...checklist([{ step: 'Write the notes', status: 'doing' }], 'working', OLD), id: 'stp_other', agent: { kind: 'agent', host: 'codex', session: 'ses_codex', name: 'Codex' } as Extract<InboxAuthor, { kind: 'agent' }> };
-  const panel = async (sessions: unknown[]) => {
-    scriptFetch(sessions);
-    draw({ model: { serverSession: 's', cursor: 1, cards: CARDS, dropped_unseen: 0, seen_seq: LOOK, steps: { msg_auto: [AUTO_STEPS, other] } }, openCard: 'crd_auto' });
-    await settle();
-    const card = $('[data-card-panel="crd_auto"]')!;
-    const group = (session: string) => card.querySelector<HTMLElement>(`[data-card-checklist] [data-steps-group="${session}"]`)!;
-    const seen = { head: card.querySelector('[data-agent-state]')?.getAttribute('data-agent-state'), claude: group('ses_claude').dataset.presence, codex: group('ses_codex').dataset.presence, asOf: !!group('ses_claude').querySelector('.ib-st-asof') };
-    act(() => root?.unmount());
-    root = null;
-    document.body.innerHTML = '';
-    return seen;
+/**
+ * New card's tries (issue #4153): the Inbox answers each create in turn from `answers` (a status and its error; then
+ * the card). A refusal made nothing, so the next Add sends what the dialog says now; a try whose answer may have
+ * made the card is replayed under its key.
+ */
+async function newCardTries(answers: { status: number; error: string }[]) {
+  const original = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = new URL(String(input), 'http://127.0.0.1:1');
+    const method = init?.method ?? 'GET';
+    const body = typeof init?.body === 'string' ? (JSON.parse(init.body) as Record<string, unknown>) : null;
+    calls.push({ method, path: url.pathname, body });
+    if (url.pathname === '/api/inbox/sessions') return json({ serverSession: 's', home: '/Users/ada', projects: [] });
+    if (url.pathname === '/api/inbox/board/intro') return json({ show: false });
+    if (url.pathname === '/api/inbox/cards' && method === 'POST') {
+      const refused = answers.shift();
+      if (refused) return json({ code: 'validation_error', error: refused.error }, refused.status);
+      return json({ card: card('crd_new', { title: String(body?.title), agent: null, notes: null, refs: [] }) });
+    }
+    if (url.pathname === '/api/inbox/cards/crd_new' && method === 'POST') return json({ card: card('crd_new', { title: String(body?.title), agent: null, notes: null }) });
+    return json({ error: 'not scripted' }, 404);
+  }) as typeof fetch;
+  restorers.push(() => {
+    globalThis.fetch = original;
+  });
+  const drawn = draw();
+  await settle();
+  act(() => $('[data-board-new]')!.click());
+  await settle();
+  const type = async (selector: string, value: string) => {
+    const field = $(selector) as HTMLInputElement;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(field, value);
+      field.dispatchEvent(new Event('input', { bubbles: true }));
+    });
   };
-  // Not in the live sessions: the head says ended, and so does its own list.
-  expect(await panel([])).toEqual({ head: 'ended', claude: 'ended', codex: 'working', asOf: true });
-  // Live: the list reads as served.
-  expect(await panel(LIVE_CLAUDE(false))).toEqual({ head: 'idle', claude: 'working', codex: 'working', asOf: false });
+  const add = async () => {
+    await act(async () => $$('[data-new-card-add]').at(-1)!.click());
+    await settle();
+  };
+  const creates = () => calls.filter((c) => c.path === '/api/inbox/cards' && c.method === 'POST').map((c) => c.body!);
+  return { drawn, type, add, creates };
+}
+
+const BAD_LINK = 'Not a link to an issue or PR: "harbor#".';
+
+test.if(hasDom)('New card refused for a bad link: with the link taken out, Add makes the card without it', async () => {
+  const { drawn, type, add, creates } = await newCardTries([{ status: 400, error: BAD_LINK }]);
+  await type('[data-new-card-title]', 'Check refs');
+  await type('[data-new-card-links]', 'harbor#');
+  await add();
+  expect($('[data-new-card-error]')!.textContent).toBe(BAD_LINK);
+  await type('[data-new-card-links]', '');
+  await add();
+  expect(creates().map((c) => [c.title, c.refs])).toEqual([['Check refs', ['harbor#']], ['Check refs', []]]);
+  expect($('[data-new-card-error]')).toBeNull();
+  expect(drawn.changed).toBe(1);
+  expect($('[data-board-live]')!.textContent).toBe('Added “Check refs” to Backlog.');
+});
+
+test.if(hasDom)('New card: a lost answer (a 503) is replayed under its key; that replay refused, the fixed link goes next', async () => {
+  const { drawn, type, add, creates } = await newCardTries([{ status: 503, error: 'The Inbox is busy.' }, { status: 400, error: BAD_LINK }]);
+  await type('[data-new-card-title]', 'Check refs');
+  await type('[data-new-card-links]', 'harbor#');
+  await add();
+  // The first try may have made the card: the next Add replays it as it was, even with the link taken out.
+  await type('[data-new-card-links]', '');
+  await add();
+  expect($('[data-new-card-error]')!.textContent).toBe(BAD_LINK);
+  await add();
+  const [first, replay, fixed] = creates();
+  expect(replay).toEqual(first!);
+  expect(fixed).toMatchObject({ title: 'Check refs', refs: [] });
+  expect(drawn.changed).toBe(1);
 });

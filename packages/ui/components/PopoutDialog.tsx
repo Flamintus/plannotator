@@ -1,5 +1,6 @@
 import React, { useCallback } from 'react';
 import { Dialog } from '@base-ui/react/dialog';
+import { getPageMarks, holdPageMark } from '../utils/pageMarks';
 
 export const ANNOTATION_SELECTORS = [
   '.annotation-toolbar',
@@ -12,10 +13,28 @@ export const ANNOTATION_SELECTORS = [
   '[data-clipboard-fallback="true"]',
 ];
 
+/**
+ * With `pageMarks` on (utils/pageMarks), the dialog marks `<body data-pn-popout>` while it is in the page: what
+ * theme.css's `body:has([data-popout="true"])` matches, for a host that keys on the mark instead. A diagram's popout
+ * (`[data-diagram-popout]`) also marks `<body data-pn-diagram-popout>`: what inbox.css's
+ * `body:has([data-diagram-popout])` matches.
+ */
+const markPopoutOpen = (el: HTMLElement | null) => {
+  if (!el) return undefined;
+  const body = el.ownerDocument.body;
+  const releases = [holdPageMark(body, 'data-pn-popout')];
+  if (el.hasAttribute('data-diagram-popout')) releases.push(holdPageMark(body, 'data-pn-diagram-popout'));
+  return () => {
+    for (const release of releases) release();
+  };
+};
+
 interface PopoutDialogProps {
   open: boolean;
   onClose: () => void;
   title: string;
+  /** A related host window (e.g. an Ask chat) that can be used while this popout stays open. */
+  relatedSurface?: string;
   container?: HTMLElement | null;
   className?: string;
   children: React.ReactNode;
@@ -27,6 +46,7 @@ export const PopoutDialog: React.FC<PopoutDialogProps> = ({
   open,
   onClose,
   title,
+  relatedSurface,
   container,
   className,
   children,
@@ -59,7 +79,7 @@ export const PopoutDialog: React.FC<PopoutDialogProps> = ({
         ];
         if (
           candidates.some(
-            (el) => el instanceof Element && ANNOTATION_SELECTORS.some((sel) => el.closest(sel)),
+            (el) => el instanceof Element && (ANNOTATION_SELECTORS.some((sel) => el.closest(sel)) || (relatedSurface && el.closest(relatedSurface))),
           )
         ) {
           eventDetails.cancel();
@@ -68,7 +88,7 @@ export const PopoutDialog: React.FC<PopoutDialogProps> = ({
       }
       onClose();
     },
-    [onClose],
+    [onClose, relatedSurface],
   );
 
   return (
@@ -85,6 +105,7 @@ export const PopoutDialog: React.FC<PopoutDialogProps> = ({
         <Dialog.Popup
           className={`fixed left-1/2 top-1/2 z-50 -translate-x-1/2 -translate-y-1/2 bg-background border border-border rounded-xl shadow-2xl flex flex-col overflow-hidden ${className ?? 'w-[calc(100vw-4rem)] max-w-[min(calc(100vw-4rem),1500px)] max-h-[calc(100vh-4rem)]'}`}
           data-popout="true"
+          ref={getPageMarks() ? markPopoutOpen : undefined}
           initialFocus={false}
           {...dataAttributes}
         >

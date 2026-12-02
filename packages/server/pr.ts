@@ -6,6 +6,8 @@
  */
 
 import { childEnv } from "@plannotator/shared/child-env";
+import { refRunnerKill } from "@plannotator/shared/ref-cards";
+import { loadConfig, resolveForgejoToken } from "@plannotator/shared/config";
 import type {
   PRRef,
   PRMetadata,
@@ -52,20 +54,32 @@ export type { GithubPRMetadata } from "@plannotator/shared/pr-types";
 
 const bunCommandRuntime: PRRuntime = {
   async runCommand(cmd, args, options) {
+    const signal = options?.signal;
+    // With a signal, its own process group (POSIX), so an abort also ends what the command started.
+    const group = !!signal && process.platform !== "win32";
     const proc = Bun.spawn([cmd, ...args], {
       // The live env, plus (never replacing it) another gh account's token (#2157).
       env: childEnv(options?.env),
       stdout: "pipe",
       stderr: "pipe",
+      detached: group,
+      windowsHide: true,
     });
+    const stop = () => refRunnerKill((sig) => (group ? process.kill(-proc.pid, sig) : proc.kill(sig)));
+    if (signal?.aborted) stop();
+    else signal?.addEventListener("abort", stop, { once: true });
 
-    const [stdout, stderr, exitCode] = await Promise.all([
-      new Response(proc.stdout).text(),
-      new Response(proc.stderr).text(),
-      proc.exited,
-    ]);
+    try {
+      const [stdout, stderr, exitCode] = await Promise.all([
+        new Response(proc.stdout).text(),
+        new Response(proc.stderr).text(),
+        proc.exited,
+      ]);
 
-    return { stdout, stderr, exitCode };
+      return { stdout, stderr, exitCode };
+    } finally {
+      signal?.removeEventListener("abort", stop);
+    }
   },
 
   async runCommandWithInput(cmd, args, input, options) {
@@ -74,6 +88,7 @@ const bunCommandRuntime: PRRuntime = {
       stdout: "pipe",
       stderr: "pipe",
       stdin: "pipe",
+      windowsHide: true,
     });
 
     proc.stdin.write(input);
@@ -101,6 +116,8 @@ const runtime: PRRuntime = {
     if (!active.runCommandWithInput) return Promise.reject(new Error(`${cmd}: this runtime takes no input`));
     return active.runCommandWithInput(cmd, args, input, options);
   },
+  // The Forgejo token configured for exactly this origin; artifact fetches send it to that origin only.
+  forgejoToken: (origin) => resolveForgejoToken(loadConfig(), origin),
 };
 
 /**
