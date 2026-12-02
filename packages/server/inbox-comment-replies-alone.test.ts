@@ -189,7 +189,8 @@ test("on: with neither a body nor replies, or with what goes with a message, the
   expect(await refused({ reply_to: message_id, ...SESSION })).toEqual([true, "validation_error"]);
   // A blank body is none.
   expect(await refused({ body: "  ", reply_to: message_id, ...SESSION })).toEqual([true, "validation_error"]);
-  for (const extra of [{ attachments: ["notes.md"], project_path: project }, { supersedes: [message_id] }, { done: [message_id] }]) {
+  // Upstream's send fields that go with a message too: a PR to link, the thread's Priority, a question answered in the reply.
+  for (const extra of [{ attachments: ["notes.md"], project_path: project }, { supersedes: [message_id] }, { done: [message_id] }, { pulls: ["#12"] }, { priority: true }, { answered_in_reply: [{ question: "q-1" }] }]) {
     const result = await raw(client, alone([{ comment_id: "c-1", text: "Done." }], extra));
     expect([result.isError, result.content[0]!.text.startsWith(`validation_error: ${Object.keys(extra)[0]}:`)]).toEqual([true, true]);
   }
