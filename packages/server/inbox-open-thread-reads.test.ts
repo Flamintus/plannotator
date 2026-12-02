@@ -222,7 +222,7 @@ describe("every write that changes the open thread reads it; another thread's wr
     const reply = (comment: string) => () => s.store.replyToComment(comment, { text: "Done.", from: agent("ses_open"), message_id: s.open.id });
     const own = await write(s, reply("c-open"), "thread");
     expect(own.records.map((r) => [r.kind, (r as { thread_id?: string }).thread_id])).toEqual([["comment_reply", s.open.thread_id]]);
-    await write(s, reply("c-other"), "files");
+    await write(s, reply("c-other"), "none");
   });
 
   test("a question record names its message's thread", async () => {

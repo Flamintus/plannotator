@@ -54,7 +54,7 @@ describe('which records read the open thread again', () => {
 
   test("an agent's reply under one of the open thread's comments reads it (its files list the reply); another thread's does not", () => {
     expect(readFor([commentReply(OPEN)])).toBe('thread');
-    expect(readFor([commentReply(OTHER)])).toBe('files');
+    expect(readFor([commentReply(OTHER)])).toBe('none');
   });
 
   test("another thread's message, question and annotation do not", () => {
