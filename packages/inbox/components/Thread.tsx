@@ -5066,8 +5066,9 @@ export function ThreadPane({ inReviews = false, reviewView = null, onInReviews, 
                     fileRefs: !!onOpenNamedFile && fileRefsHere,
                     // The comment threads on an agent's message, under the blocks they are on (SentComments.tsx).
                     sentThreads: isAgent ? (sentComments.byMessage.get(message.id) ?? null) : null,
-                    sentTree: sentComments.tree,
-                    sentView: sentComments.view,
+                    // Only a message with threads reads their tree and view: an arrival renews the tree, and must not draw every other body.
+                    sentTree: isAgent && sentComments.byMessage.has(message.id) ? sentComments.tree : null,
+                    sentView: isAgent && sentComments.byMessage.has(message.id) ? sentComments.view : null,
                     acts,
                   }}
                   draw={drawMessageBody}
