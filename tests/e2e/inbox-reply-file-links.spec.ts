@@ -13,7 +13,7 @@
  * Build the binary first (see inbox.spec.ts), then `bun run test:e2e:inbox`.
  */
 
-import { expect, test } from '@playwright/test';
+import { expect, test } from './inbox-test';
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
@@ -36,6 +36,7 @@ test('each file the sent reply commented on opens from its heading; a drawing sh
   const env = {
     PATH: process.env.PATH ?? '',
     HOME: root,
+    PLANNOTATOR_RELAY_URL: 'http://127.0.0.1:9',
     PLANNOTATOR_DATA_DIR: dataDir,
     PLANNOTATOR_BROWSER: NO_BROWSER,
     PLANNOTATOR_INBOX_CONNECT: '0',
@@ -90,7 +91,7 @@ test('each file the sent reply commented on opens from its heading; a drawing sh
     const page = await context.newPage();
     await page.goto(`${url}/#thread=${sent.thread_id}`);
     await expect(page.locator('.ib-pfoot [data-draft-foot], .ib-pfoot').first()).toBeVisible();
-    await page.locator('.ib-pfoot').getByRole('button', { name: /^(Reply|Edit draft)/ }).first().click();
+    await page.locator('.ib-pfoot').getByRole('button', { name: /^Reply$|Edit draft$/ }).first().click();
     await page.getByRole('textbox', { name: 'Reply to Claude Code' }).fill('Notes on the files below.');
     await page.locator('.ib-pfoot').getByRole('button', { name: 'Send' }).click();
     const reply = await agent.nextReply(sent.thread_id, 40);

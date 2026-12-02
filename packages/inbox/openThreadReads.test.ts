@@ -13,7 +13,7 @@
 import { describe, expect, test } from 'bun:test';
 import { INBOX_REPO_TTL_MS, type InboxListRow } from '@plannotator/core/inbox-types';
 import type { InboxEvent } from './api';
-import { listsThread, newRecordBatch, noteRecord, openThreadRead, type OpenThreadState } from './openThreadReads';
+import { listsThread, newRecordBatch, noteOwnRecord, noteRecord, openThreadRead, type OpenThreadState } from './openThreadReads';
 
 const OPEN = 'msg_OPEN';
 const OTHER = 'msg_OTHER';
@@ -39,9 +39,9 @@ const settledOpen = (over: Partial<OpenThreadState> = {}): OpenThreadState => ({
   ...over,
 });
 
-const readFor = (events: (InboxEvent | null)[], open = settledOpen()) => {
+const readFor = (events: (InboxEvent | null)[], open = settledOpen(), applied = false) => {
   const batch = newRecordBatch();
-  for (const event of events) noteRecord(batch, event);
+  for (const event of events) noteRecord(batch, event, applied);
   return openThreadRead(batch, open);
 };
 
@@ -58,9 +58,9 @@ describe('which records read the open thread again', () => {
   });
 
   test("another thread's message, question and annotation do not", () => {
-    expect(readFor([message(OTHER)])).toBe('files');
-    expect(readFor([question(OTHER)])).toBe('files');
-    expect(readFor([annotation(OTHER)])).toBe('files');
+    expect(readFor([message(OTHER)])).toBe('none');
+    expect(readFor([question(OTHER)])).toBe('none');
+    expect(readFor([annotation(OTHER)])).toBe('none');
   });
 
   test('any project record reads it: a rename, a combine or a new project can change its header', () => {
@@ -85,7 +85,7 @@ describe('which records read the open thread again', () => {
     const batch = newRecordBatch();
     noteRecord(batch, message(OPEN));
     expect(openThreadRead(batch, settledOpen())).toBe('thread');
-    expect(openThreadRead(newRecordBatch(), settledOpen())).toBe('files');
+    expect(openThreadRead(newRecordBatch(), settledOpen())).toBe('none');
   });
 });
 
@@ -111,12 +111,44 @@ describe('an open thread whose view does not come from records alone is read on 
 
   test("its last read is older than the repo's freshness: a changed git origin reaches its links, as when every record read it", () => {
     expect(readFor(another, settledOpen({ loadedAt: 0, now: INBOX_REPO_TTL_MS + 1 }))).toBe('thread');
-    expect(readFor(another, settledOpen({ loadedAt: 0, now: INBOX_REPO_TTL_MS }))).toBe('files');
+    expect(readFor(another, settledOpen({ loadedAt: 0, now: INBOX_REPO_TTL_MS }))).toBe('none');
   });
 
   test("its project's repo not known yet (the server resolves it off the record path)", () => {
     expect(readFor(another, settledOpen({ loaded: { thread_id: OPEN, project: { repo: null } } }))).toBe('thread');
     expect(readFor(another, settledOpen({ loaded: { thread_id: OPEN, project: {} } }))).toBe('thread');
+  });
+
+  test('a project the server resolved to no git origin needs no read: its repo will not come with one', () => {
+    expect(readFor(another, settledOpen({ loaded: { thread_id: OPEN, project: { repo: null, repo_known: true } } }))).toBe('none');
+  });
+});
+
+describe('records the cache applied to the open thread: no read of it, its files when they can have moved', () => {
+  const later = { seq: 9, kind: 'message', id: OPEN, first: false, message: { id: OPEN, thread_id: OPEN } } as unknown as InboxEvent;
+  const applied = (events: [InboxEvent, boolean][], open = settledOpen()) => {
+    const batch = newRecordBatch();
+    for (const [event, files] of events) noteRecord(batch, event, true, files);
+    return openThreadRead(batch, open);
+  };
+
+  test("one that can have moved them (data/apply/record.ts recordMovesFiles): the files and waiting comments are read (the foot's count, a file gone)", () => {
+    expect(applied([[annotation(OPEN), true]])).toBe('files');
+    expect(applied([[later, false], [message(OPEN), true]])).toBe('files');
+  });
+
+  test('none that can: nothing of the open thread is read; nor for records of another thread', () => {
+    expect(applied([[later, false], [question(OPEN), false]])).toBe('none');
+    expect(applied([[annotation(OTHER), true]])).toBe('none');
+  });
+
+  test('a launched thread is read on every record: its run line ("Starting Pi again…") moves with no record', () => {
+    const launched = settledOpen({ loaded: { thread_id: OPEN, project: { repo: null, repo_known: true }, messages: [{ launch: { id: 'lch_1' } }] } });
+    expect(applied([[later, false]], launched)).toBe('thread');
+    expect(readFor([message(OTHER)], launched)).toBe('thread');
+    // A reply that started (or resumed) the session carries the launch, not the root: its line moves the same way.
+    const replyLaunched = settledOpen({ loaded: { thread_id: OPEN, project: { repo: null, repo_known: true }, messages: [{}, { launch: { id: 'lch_2' } }] } });
+    expect(applied([[later, false]], replyLaunched)).toBe('thread');
   });
 });
 
@@ -132,5 +164,37 @@ describe('listsThread: whether the list read has the open thread', () => {
   test('gone from the list (deleted elsewhere, archived), or no list read: not listed, so it is read again', () => {
     expect(listsThread(list([row(OTHER)]), OPEN)).toBe(false);
     expect(listsThread(null, OPEN)).toBe(false);
+  });
+});
+
+describe("the echo of this window's own question save", () => {
+  // The failure this guards: each key typed in a question's "Other…" field saves, and the save's record read the
+  // open thread and its files again (with the list, the decisions and the drafts), though the pane had drawn the
+  // save's answer already: several reads and whole-window renders per key.
+  const ownFor = (threadId: string, events: (InboxEvent | null)[] = [], open = settledOpen()) => {
+    const batch = newRecordBatch();
+    noteOwnRecord(batch, threadId);
+    for (const event of events) noteRecord(batch, event);
+    return openThreadRead(batch, open);
+  };
+
+  test('alone, it reads neither the open thread nor its files', () => {
+    expect(ownFor(OPEN)).toBe('none');
+  });
+
+  test('with any other record of the open thread, or one no one placed, the thread is read as before', () => {
+    expect(ownFor(OPEN, [message(OPEN)])).toBe('thread');
+    expect(ownFor(OPEN, [question(OPEN)])).toBe('thread');
+    expect(ownFor(OPEN, [null])).toBe('thread');
+    expect(ownFor(OPEN, [project])).toBe('thread');
+  });
+
+  test("with another thread's record, nothing of the open thread is read", () => {
+    expect(ownFor(OPEN, [message(OTHER)])).toBe('none');
+  });
+
+  test("a thread whose row only its read brings (not in the list), or another machine's, is read as before", () => {
+    expect(ownFor(OPEN, [], settledOpen({ listed: false }))).toBe('thread');
+    expect(ownFor(OPEN, [], settledOpen({ remote: true }))).toBe('thread');
   });
 });

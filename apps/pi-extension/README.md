@@ -31,7 +31,7 @@ pi -e npm:@plannotator/pi-extension
 pi update --extensions
 ```
 
-This updates your installed Pi packages, Plannotator included. `pi update npm:@plannotator/pi-extension` updates only Plannotator, and `pi update --all` updates Pi and every package. A plain `pi update` updates only Pi itself, not Plannotator. Then type `/reload` in each open Pi session to load the new version (Oh My Pi: `omp plugin upgrade @plannotator/pi-extension`, then `/restart`). With the Inbox tool on, a session says so once when the version on disk differs from the one it runs, and the Inbox's Settings → Agents lists it. A version pinned in Pi's settings (`npm:@plannotator/pi-extension@0.28.20`) is skipped by `pi update`: run `pi install npm:@plannotator/pi-extension` to move it to the latest.
+This updates your installed Pi packages, Plannotator included. `pi update npm:@plannotator/pi-extension` updates only Plannotator, and `pi update --all` updates Pi and every package. A plain `pi update` updates only Pi itself, not Plannotator. On Pi 0.84.2 or newer, each open Pi session then reloads itself to load the new version, once it is idle: no response running, no dialog or Plannotator review open, nothing typed for 15 seconds and an empty editor. It shows `Plannotator updated to X. Pi reloaded while idle.` To turn this off, set `PLANNOTATOR_AUTO_RELOAD=0` or `{ "autoReload": false }` in `~/.plannotator/config.json`; then, and on an older Pi, the session tells you once to type `/reload` (Oh My Pi: `omp plugin upgrade @plannotator/pi-extension`, then `/restart`; Oh My Pi never restarts by itself). With the Inbox tool on, a session says so once when the version on disk differs from the one it runs, and the Inbox's Settings → Agents lists it. A version pinned in Pi's settings (`npm:@plannotator/pi-extension@0.28.20`) is skipped by `pi update`: run `pi install npm:@plannotator/pi-extension` to move it to the latest.
 
 ## Pi version and project trust
 
@@ -70,14 +70,20 @@ also detects and removes the extension through Pi.
 ## Oh My Pi (OMP)
 
 [Oh My Pi](https://omp.sh) loads Pi extensions as OMP plugins, so this
-extension runs in OMP too. Install it, then restart OMP:
+extension runs in OMP too. The Plannotator installer installs it in OMP when
+it finds `omp`, and updates it on each update; `plannotator inbox` does too if
+it is still missing. Type `/restart` in each open OMP session to load it. By
+hand, the same is:
 
 ```bash
 omp plugin install @plannotator/pi-extension
 ```
 
 Update with `omp plugin upgrade @plannotator/pi-extension`, then type
-`/restart` in each open OMP session to load the new version. Remove with
+`/restart` in each open OMP session to load the new version. A version you
+pinned (`omp plugin install @plannotator/pi-extension@0.28.60`) is left as
+it is by the installer and the Inbox, and so is a local build (`link:`,
+`file:`, a path or git). Remove with
 `omp plugin uninstall @plannotator/pi-extension`.
 
 Open reviews with the extension's commands: `/plannotator-review`,
@@ -97,6 +103,12 @@ one short line each in its system prompt (about 50 tokens for this one), and
 loads the full description only when the agent reads it, so the agent finds it
 as `xd://plannotator`. To keep it out, set `PLANNOTATOR_AGENT_TOOL=0` or
 `{ "agentTool": false }` in `~/.plannotator/config.json`, then restart OMP.
+
+The extension's `plannotator_inbox` tool, which sends to your
+[Plannotator Inbox](https://plannotator.ai/docs/reference/inbox/) and lets your
+reply there wake the session, is also **on by default in OMP** (off on Pi). It
+reads the same switch as Pi: `PLANNOTATOR_INBOX_TOOL=0` or
+`{ "inboxTool": { "pi": false } }` keeps it out.
 
 Start plan mode with `omp --plan` or `/plannotator-plan-mode`. With the
 extension loaded, `--plan` starts Plannotator's plan mode instead of choosing a
@@ -251,8 +263,11 @@ Use these inside `instructions` strings. They render once, when the phase is ent
 - The resolved list is then turned on *alongside* whatever tools are already active in the session, so Plannotator still preserves tools provided by other extensions, and on phase exit it turns off only the tools it added.
 - `plannotator_submit_plan` is always enabled during planning even if your `activeTools` omits it — the planning instructions tell the model to call it, so the phase cannot complete without it.
 - Execution progress remains dynamic (`[DONE:n]` + checklist tracking), even if `statusLabel` is set.
+- On Pi, if you pick a model yourself while plan mode is on, Plannotator keeps it: approval does not replace it with `phases.executing.model`, and ending the plan or turning plan mode off does not switch you back. It is saved with the session, so it survives resume. A `/tree` jump back to a point in the same plan from before your pick forgets the pick on that branch, as before: from then on Plannotator restores what was saved there. A jump out of plan mode keeps it. Pi does not tell an extension's model switch apart from yours, so a model another extension switches to during plan mode counts as your pick too.
+- oh-my-pi does not tell extensions when you pick a model, so there Plannotator still restores your pre-plan model.
+- Thinking level is not tracked this way: at approval you get `phases.executing.thinking` if it is set, otherwise your pre-plan level, and your pre-plan level comes back when plan mode ends. If you change nothing, your pre-plan model and thinking level come back when plan mode ends.
 - `executionMode` defaults to `automatic`, preserving the existing approval-to-execution flow.
-- In `external` mode, approval restores the pre-planning model, thinking level, and active tools before emitting the handoff event.
+- In `external` mode, approval restores the pre-planning model (or the one you picked, as above), thinking level, and active tools before emitting the handoff event.
 
 #### Example files
 
@@ -265,7 +280,7 @@ Use these inside `instructions` strings. They render once, when the phase is ent
 Run `/plannotator-review` to open your current VCS changes in the code review UI. Annotate specific lines, switch between the modes supported by the detected Git, GitButler, or JJ provider, and submit feedback that gets sent to the agent. Pass `--git` or `--gitbutler` to force that provider; GitButler requires `but` 0.21.0 or newer on `PATH`. Pass `--patch-file <path>` to review a static caller-supplied unified diff without a repository.
 ### Ask this session
 
-In plan review, code review, annotate and `/plannotator-last`, Ask AI is answered by your Pi session ("Ask this session"). It is the only Ask AI option there, so there is no provider picker. Your question shows in Pi's chat. If the agent is busy, choose **Ask when it finishes** or **Interrupt and ask now**. In remote mode you pick a separate provider instead. Review agents, Code Tour and Guided Review still run their own models.
+In plan review, code review, annotate and `/plannotator-last`, Ask AI is answered by your Pi session ("Ask this session"). It is the only Ask AI option there, so there is no provider picker. Your question shows in Pi's chat. If the agent is busy, choose **Ask when it finishes** or **Interrupt and ask now**. In remote mode you pick a separate provider instead. Review agents and Guided Review still run their own models.
 
 ### Shared Plannotator event API
 
