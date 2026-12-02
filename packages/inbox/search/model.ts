@@ -8,6 +8,7 @@
 import type { ComposeAction } from '../compose/model';
 import {
   INBOX_SEARCH_GROUPS,
+  inboxSearchRanges,
   type InboxSearchFrom,
   type InboxSearchGroupId,
   type InboxSearchRow,
@@ -30,25 +31,10 @@ export type SearchOption =
   // Compose's actions (the "Actions" group): "New message…" and "Message <host> in <project>".
   | { kind: 'action'; action: ComposeAction }
   | { kind: 'more'; group: InboxSearchGroupId; total: number; shown: number }
-  | { kind: 'recent-q'; q: string }
-  // Shape's boards (approval "shape-inbox-placement": the "Shape" group, a small preview, the title, "project · …").
-  | { kind: 'shape'; shape: SearchShape };
-
-/** A board the search found by its title or project. */
-export interface SearchShape {
-  id: string;
-  title: string;
-  project: string;
-  /** The right-hand words: "no thread", or when it changed. */
-  meta: string;
-  /** The window's hash that opens it. */
-  hash: string;
-  picture: import('@plannotator/core/shape').ShapeDrawnView | null;
-  refs: readonly import('@plannotator/core/shape').ShapeRef[];
-}
+  | { kind: 'recent-q'; q: string };
 
 export interface SearchGroupView {
-  id: InboxSearchGroupId | 'recent' | 'recent-searches' | 'actions' | 'shapes';
+  id: InboxSearchGroupId | 'recent' | 'recent-searches' | 'actions';
   heading: string;
   /** The group's total when it holds more than it shows (the heading's quiet count). */
   total: number | null;
@@ -59,11 +45,16 @@ export interface SearchFilters {
   project: string | null;
   status: InboxSearchStatus | null;
   from: InboxSearchFrom | null;
+  /**
+   * The Tag chip (approval "inbox-thread-tags", step 2: a filter, never results): every machine's id of each picked
+   * tag (searchTags.ts), so the server finds its own threads in the tag whatever id the window lists it by.
+   */
+  tags: readonly string[];
 }
 
-export const NO_FILTERS: SearchFilters = { project: null, status: null, from: null };
+export const NO_FILTERS: SearchFilters = { project: null, status: null, from: null, tags: [] };
 
-export const filtersSet = (filters: SearchFilters): boolean => Boolean(filters.project || filters.status || filters.from);
+export const filtersSet = (filters: SearchFilters): boolean => Boolean(filters.project || filters.status || filters.from || filters.tags.length > 0);
 
 /** The rows "Show 50 more" adds at a time, and the most one group shows before it. */
 export const SEARCH_PAGE = 50;
@@ -139,9 +130,9 @@ export const FROM_OPTIONS: readonly { value: InboxSearchFrom | null; label: stri
   { value: 'me', label: 'Me' },
 ];
 
-/** What a set chip reads: "in plannotator", "Archived", "From me". */
-export function chipText(kind: keyof SearchFilters, filters: SearchFilters, projectName: (id: string) => string): string {
-  if (kind === 'project') return filters.project ? `in ${projectName(filters.project)}` : 'All projects';
+/** What a set chip reads: "Only in plannotator" (a picked project says so), "Archived", "From me". The Tag chip's: searchTags.ts. */
+export function chipText(kind: 'project' | 'status' | 'from', filters: SearchFilters, projectName: (id: string) => string): string {
+  if (kind === 'project') return filters.project ? `Only in ${projectName(filters.project)}` : 'All projects';
   if (kind === 'status') return STATUS_OPTIONS.find((o) => o.value === filters.status)?.label ?? 'Any status';
   return filters.from === 'me' ? 'From me' : filters.from === 'agent' ? 'From agents' : 'From anyone';
 }
@@ -168,12 +159,13 @@ export function projectNames(projects: readonly { id: string; name: string; root
 }
 
 /** "Searched only plannotator, Archived", or with a picked type "Searched only files in plannotator": the scope a "No matches" names. */
-export function scopeWords(filters: SearchFilters, projectName: (id: string) => string, type: InboxSearchGroupId | null = null): string[] {
+export function scopeWords(filters: SearchFilters, projectName: (id: string) => string, type: InboxSearchGroupId | null = null, tagWords: string | null = null): string[] {
   const out: string[] = [];
   if (type) out.push(filters.project ? `${GROUP_LABELS[type].noun} in ${projectName(filters.project)}` : GROUP_LABELS[type].noun);
   else if (filters.project) out.push(projectName(filters.project));
   if (filters.status) out.push(STATUS_OPTIONS.find((o) => o.value === filters.status)!.label);
   if (filters.from) out.push(filters.from === 'me' ? 'From me' : 'From agents');
+  if (tagWords) out.push(tagWords);
   return out;
 }
 
@@ -229,6 +221,33 @@ export function markedRuns(text: string, marks: readonly [number, number][]): { 
   }
   if (at < text.length) out.push({ text: text.slice(at), mark: false });
   return out;
+}
+
+/**
+ * The query's words in a field the answer carries no marks for, as
+ * [start, length]: the server's own rule for `title_marks`
+ * (@plannotator/core/inbox-search, the last term as a prefix), over the
+ * answer's `terms`. The window calls it only for a field the row's own
+ * document indexes (a thread row's name and project, a message row's agent, a
+ * file row's folder, a project row's folder), so it marks what the index
+ * matched, never a word the row was not found by.
+ */
+export function termMarks(text: string, terms: readonly string[]): [number, number][] {
+  return inboxSearchRanges(text, terms).map(([start, end]) => [start, end - start]);
+}
+
+/**
+ * A thread row's project marks: the words of the name the index holds
+ * (`indexed`, the row's `project.name`), placed on the name this window shows
+ * (`shown`: a renamed project's own name, or "api · work") only where the shown
+ * name holds the indexed one. A project shown as "Cloud app" but found as
+ * "plannotator" gets no mark; "api · work" marks "api", never "work".
+ */
+export function projectMarks(shown: string, indexed: string, terms: readonly string[]): [number, number][] {
+  if (terms.length === 0 || !indexed) return [];
+  const at = shown.indexOf(indexed);
+  if (at < 0) return [];
+  return termMarks(indexed, terms).map(([start, length]) => [at + start, length]);
 }
 
 /** Text as compared for "the row already shows it": a cut's "…" dropped, whitespace as one space, case folded. */

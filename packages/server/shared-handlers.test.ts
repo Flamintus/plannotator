@@ -6,11 +6,13 @@ import {
   handleFavicon,
   handleSaveNotes,
   handleServerReady,
+  handleUsageCount,
   SESSION_READY_LINE_PREFIX,
+  USAGE_COUNT_MAX_BODY_BYTES,
   writeServerReadyMetadata,
 } from "./shared-handlers";
 import { saveConfig } from "./config";
-import { CLASSIC_FAVICON_SVG, FAVICON_PNG_BYTES } from "@plannotator/shared/favicon";
+import { FACE_FAVICON_PNG_BYTES, FAVICON_ICO_BYTES, FAVICON_PNG_BYTES, YELLOW_FAVICON_ICO_BYTES, YELLOW_FAVICON_PNG_BYTES } from "@plannotator/shared/favicon";
 
 function saveNotesRequest(body: unknown): Request {
   return new Request("http://localhost/api/save-notes", {
@@ -425,21 +427,44 @@ describe("handleFavicon", () => {
     rmSync(tempDir, { recursive: true, force: true });
   });
 
-  test("serves the production PNG when no style is persisted", async () => {
+  test("serves the Glass PNG when no style is persisted", async () => {
     const response = handleFavicon();
     expect(response.headers.get("content-type")).toBe("image/png");
     const bytes = new Uint8Array(await response.arrayBuffer());
     expect(bytes).toEqual(FAVICON_PNG_BYTES);
   });
 
-  test("serves the classic SVG, correctly typed, when the style is classic", async () => {
-    saveConfig({ favicon: "classic" });
-    const response = handleFavicon();
-    // The whole point of reading config here: without the right content type the
-    // browser has nothing to go on, since the entry HTML's <link> declares none.
-    // An image/png header over SVG bytes would be the pre-fix flash again.
-    expect(response.headers.get("content-type")).toBe("image/svg+xml");
-    expect(await response.text()).toBe(CLASSIC_FAVICON_SVG);
+  test("serves each persisted style's own PNG: glass, yellow, totman (Face); classic (the removed P) the default", async () => {
+    for (const [style, expected] of [
+      ["glass", FAVICON_PNG_BYTES],
+      ["yellow", YELLOW_FAVICON_PNG_BYTES],
+      ["totman", FACE_FAVICON_PNG_BYTES],
+      ["classic", FAVICON_PNG_BYTES],
+    ] as const) {
+      saveConfig({ favicon: style as never });
+      const response = handleFavicon();
+      // The entry HTML's <link> declares no type, so the header is all the browser has.
+      expect(response.headers.get("content-type"), style).toBe("image/png");
+      expect(new Uint8Array(await response.arrayBuffer()), style).toEqual(expected);
+    }
+  });
+
+  test("/favicon.ico, what every page links: Glass's and Yellow's multi-size .ico, Face its PNG", async () => {
+    const glass = handleFavicon("/favicon.ico");
+    expect(glass.headers.get("content-type")).toBe("image/x-icon");
+    expect(glass.headers.get("cache-control")).toBe("no-cache");
+    expect(new Uint8Array(await glass.arrayBuffer())).toEqual(FAVICON_ICO_BYTES);
+    for (const [style, expected] of [
+      ["glass", FAVICON_ICO_BYTES],
+      ["yellow", YELLOW_FAVICON_ICO_BYTES],
+      ["totman", FACE_FAVICON_PNG_BYTES],
+      ["classic", FAVICON_ICO_BYTES],
+    ] as const) {
+      saveConfig({ favicon: style as never });
+      const response = handleFavicon("/favicon.ico");
+      expect(response.headers.get("content-type"), style).toBe(style === "totman" ? "image/png" : "image/x-icon");
+      expect(new Uint8Array(await response.arrayBuffer()), style).toEqual(expected);
+    }
   });
 
   test("ignores an unknown persisted style and falls back to the PNG", async () => {
@@ -452,7 +477,52 @@ describe("handleFavicon", () => {
   // on the next session after a switch.
   test("does not let either payload be cached under the shared URL", () => {
     expect(handleFavicon().headers.get("cache-control")).toBe("no-cache");
-    saveConfig({ favicon: "classic" });
+    saveConfig({ favicon: "totman" });
     expect(handleFavicon().headers.get("cache-control")).toBe("no-cache");
+  });
+});
+
+describe("handleUsageCount (the toolbar's usage counts)", () => {
+  const URL_ = "http://127.0.0.1:4321/api/usage-count";
+  /** A POST whose body records whether the handler read it. */
+  function countRequest(headers: Record<string, string>, text = JSON.stringify({ counts: { comment: 1 } })) {
+    const seen = { read: false };
+    const body = new ReadableStream({
+      pull(controller) {
+        seen.read = true;
+        controller.enqueue(new TextEncoder().encode(text));
+        controller.close();
+      },
+    }, { highWaterMark: 0 });
+    const req = new Request(URL_, { method: "POST", headers: { "content-type": "application/json", ...headers }, body, duplex: "half" } as RequestInit);
+    return { req, seen };
+  }
+
+  test("another site's POST is refused (403) before its body is read", async () => {
+    const { req, seen } = countRequest({ origin: "https://evil.example", "sec-fetch-site": "cross-site" });
+    const res = await handleUsageCount(req, new URL(URL_), "plan");
+    expect(res!.status).toBe(403);
+    expect(seen.read).toBe(false);
+  });
+
+  test("the page's own POST is read and answered 204; a body over the cap is not read; junk never throws", async () => {
+    const own = countRequest({ origin: "http://127.0.0.1:4321", "sec-fetch-site": "same-origin" });
+    expect((await handleUsageCount(own.req, new URL(URL_), "plan"))!.status).toBe(204);
+    expect(own.seen.read).toBe(true);
+    const big = countRequest({ "content-length": String(USAGE_COUNT_MAX_BODY_BYTES + 1) }, "x".repeat(USAGE_COUNT_MAX_BODY_BYTES + 1));
+    expect((await handleUsageCount(big.req, new URL(URL_), "review"))!.status).toBe(204);
+    expect(big.seen.read).toBe(false);
+    const junk = countRequest({}, "{not json");
+    expect((await handleUsageCount(junk.req, new URL(URL_), "annotate"))!.status).toBe(204);
+    expect(await handleUsageCount(new Request("http://127.0.0.1:4321/api/other", { method: "POST" }), new URL("http://127.0.0.1:4321/api/other"), "plan")).toBeNull();
+  });
+
+  test("a body with no Content-Length (chunked) is read only up to the cap, then refused: an endless one is never held whole", async () => {
+    let pulled = 0;
+    const endless = new ReadableStream<Uint8Array>({ pull: (c) => void (pulled++, c.enqueue(new Uint8Array(1024).fill(32))) }, { highWaterMark: 0 });
+    const req = new Request(URL_, { method: "POST", headers: { "content-type": "application/json", origin: "http://127.0.0.1:4321", "sec-fetch-site": "same-origin" }, body: endless, duplex: "half" } as RequestInit);
+    req.headers.delete("content-length");
+    expect((await handleUsageCount(req, new URL(URL_), "plan"))!.status).toBe(204);
+    expect(pulled).toBeLessThanOrEqual(Math.ceil(USAGE_COUNT_MAX_BODY_BYTES / 1024) + 2);
   });
 });

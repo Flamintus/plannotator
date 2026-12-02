@@ -50,6 +50,25 @@ import type { InboxAuthor } from "./inbox-types";
  */
 export const INBOX_CARD_ACTION_ON: boolean = true;
 
+export const INBOX_CARD_PRIORITIES = ["urgent", "high", "medium", "low"] as const;
+
+export type InboxCardPriority = (typeof INBOX_CARD_PRIORITIES)[number];
+
+export const INBOX_CARD_PRIORITY_LABELS: Readonly<Record<InboxCardPriority, string>> = {
+  urgent: "Urgent",
+  high: "High",
+  medium: "Medium",
+  low: "Low",
+};
+
+export function isInboxCardPriority(value: unknown): value is InboxCardPriority {
+  return typeof value === "string" && (INBOX_CARD_PRIORITIES as readonly string[]).includes(value);
+}
+
+export function inboxCardPriorityOf(card: { priority?: unknown }): InboxCardPriority | null {
+  return isInboxCardPriority(card.priority) ? card.priority : null;
+}
+
 /** Every column a card can be in, in the Board's order. */
 export const INBOX_CARD_COLUMNS = ["backlog", "todo", "in_progress", "in_review", "done", "dropped"] as const;
 
@@ -116,6 +135,44 @@ export const INBOX_BOARD_REQUEST_OPEN = "<plannotator-board-request>";
 export const INBOX_BOARD_REQUEST_CLOSE = "</plannotator-board-request>";
 
 /**
+ * When an agent puts a card in an initiative (the owner, q-a9c87ac3,
+ * 2026-11-04: "only if it's a true initiative that's going to span a lot of
+ * work… Not everything requires an initiative… use smart judgment, don't
+ * overthink it"). Fixed text: the card tool's `initiative` field, `plannotator
+ * card --help`, `plannotator inbox --help`, the Board request, the Board's
+ * prompt and the plannotator skill carry it whole, so they cannot drift.
+ * Words approved by the owner (q-f1ff983a, msg_01M6MCACRRYAJJ3PNS25BH4AZ7,
+ * with "Not all cards need an initiative:" for the draft's opening). Change
+ * them here only (the skill, being markdown, pastes the rule;
+ * plannotator-skill-reference.test.ts checks it still does).
+ */
+export const INBOX_CARD_INITIATIVE_RULE =
+  "Not all cards need an initiative: put a card in one only when it is part of an extensive effort that spans several cards or PRs, and reuse an initiative that fits (list shows them) instead of making a near-duplicate. Use good judgement; don't overthink it.";
+
+/**
+ * Clearing initiatives out. The owner, 2026-11-04: "Only on like a board --help
+ * or a hook nudge when agents create initiatives ... Try not to bloat main
+ * instruction or main tool description." So it is in `plannotator card --help`
+ * and, per call, in the answer to a call that just made an initiative
+ * (inboxCardInitiativeMadeNudge), and nowhere the rule goes.
+ */
+export const INBOX_CARD_INITIATIVE_CLEAR_OUT = "When an initiative's work is done, delete it (`initiative_delete`); its cards stay.";
+
+/** The line an agent's call gets when it just made an initiative; joining one gets none. */
+export function inboxCardInitiativeMadeNudge(name: string): string {
+  return `Made initiative ${JSON.stringify(name)}. When its work is done, delete it (initiative_delete); its cards stay.`;
+}
+
+/** The line an agent's call gets when the person's tag on the thread is what put the card in this initiative. */
+export function inboxCardInitiativeTaggedNote(name: string): string {
+  return `In ${JSON.stringify(name)}: the person tagged this thread.`;
+}
+
+/** What the `initiative` field takes, before the rule. */
+export const INBOX_CARD_INITIATIVE_FIELD =
+  'The card\'s initiative, by name: an existing one (case and spaces ignored) or a new one; "" takes the card out.';
+
+/**
  * What an agent receives after the words of a message the person sent with
  * compose's Board chip on: the agent makes the card or cards itself, for
  * what was asked (owner, 2026-10-27: "create board card(s) depending on the
@@ -128,15 +185,15 @@ export const INBOX_BOARD_REQUEST_CLOSE = "</plannotator-board-request>";
 export function inboxBoardRequestBlock(threadId: string): string {
   return [
     INBOX_BOARD_REQUEST_OPEN,
-    `The person turned on Board tracking for this thread (thread_id ${threadId}). If no Board card links it yet (card op list, asked_by anyone, shows them), create card(s) for the work they asked for and link each to it; if one does, keep that one current instead of making another. How: your Inbox card tool, or \`plannotator card --help\`.`,
+    `The person turned on Board tracking for this thread (thread_id ${threadId}). If no Board card links it yet (card op list, asked_by anyone, shows them), create card(s) for the work they asked for and link each to it; if one does, keep that one current instead of making another. ${INBOX_CARD_INITIATIVE_RULE} How: your Inbox card tool, or \`plannotator card --help\`.`,
     INBOX_BOARD_REQUEST_CLOSE,
   ].join("\n");
 }
 
 /** The longest one-line `say` or `you`, in characters. */
 export const INBOX_CARD_LINE_MAX = 280;
-/** The longest drop reason, in characters. */
-export const INBOX_CARD_REASON_MAX = 500;
+/** The longest drop reason, in characters: any length (500 through core 0.25.27, for no stated reason). */
+export const INBOX_CARD_REASON_MAX = Number.POSITIVE_INFINITY;
 /** The most threads, and the most PRs, one card links. */
 export const INBOX_CARD_LINKS_MAX = 50;
 /** The longest create `idempotency_key`, in characters (trimmed). */
@@ -269,8 +326,8 @@ export interface InboxCard {
   /** An agent's create is idempotent on it, per project. */
   idempotency_key: string | null;
   /**
-   * The person's notes (step 2): free text, line breaks kept, at most
-   * INBOX_CARD_NOTES_MAX characters. When the card is sent to an agent the
+   * The person's notes (step 2): free text, line breaks kept, any length.
+   * When the card is sent to an agent the
    * notes are the message. Null on a card written before notes existed.
    */
   notes: string | null;
@@ -310,12 +367,15 @@ export interface InboxCard {
    */
   done_prs?: string[] | null;
   /**
-   * The Board initiative the person put the card in (approval
-   * "board-initiatives"): an `ini_` id, or null for none. Absent on a line
-   * written before initiatives (readInboxCard reads it as null). Only the
-   * person sets it; a deleted initiative reads as none on the wire.
+   * The Board initiative the card is in (approval "board-initiatives"): an
+   * `ini_` id, or null for none. Absent on a line written before initiatives
+   * (readInboxCard reads it as null). The person sets it by id; an agent by
+   * name or id (the card tool's `initiative`). The last one to set it wins. A
+   * deleted initiative reads as none on the wire.
    */
   initiative?: string | null;
+  priority?: InboxCardPriority | null;
+  priority_at?: string | null;
 }
 
 /** An automatic ship: when, and the URLs of the PRs that had all merged. */
@@ -512,8 +572,8 @@ export interface InboxCardSent {
   thread_id: string;
 }
 
-/** The longest card notes, in characters. */
-export const INBOX_CARD_NOTES_MAX = 4000;
+/** The longest card notes, in characters: any length (4,000 through core 0.25.27, for no stated reason). Kept so an importer still builds. */
+export const INBOX_CARD_NOTES_MAX = Number.POSITIVE_INFINITY;
 
 /**
  * A stored card with the fields added since step 1 filled in (`notes`, `sent`,
@@ -529,7 +589,7 @@ export function readInboxCard(card: InboxCard): InboxCard {
 /**
  * Notes as the store keeps them: line breaks kept (CRLF made LF), trimmed,
  * empty is none. Refused when not a string, holding a control or bidi
- * character other than a line break or tab, or over INBOX_CARD_NOTES_MAX.
+ * character other than a line break or tab.
  */
 export function normalizeInboxCardNotes(value: unknown): { notes: string | null } | { error: string } {
   if (value === null || value === undefined) return { notes: null };
@@ -538,7 +598,6 @@ export function normalizeInboxCardNotes(value: unknown): { notes: string | null 
   if (/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f؜‎‏‪-‮⁦-⁩]/.test(text)) return { error: "notes: no control or bidi characters." };
   const trimmed = text.trim();
   if (!trimmed) return { notes: null };
-  if ([...trimmed].length > INBOX_CARD_NOTES_MAX) return { error: `notes: at most ${INBOX_CARD_NOTES_MAX} characters.` };
   return { notes: trimmed };
 }
 
@@ -558,10 +617,13 @@ export type InboxCardHistoryEntry =
   | { at: string; by: InboxAuthor; kind: "you"; text: string }
   | { at: string; by: InboxAuthor; kind: "linked_thread"; thread_id: string }
   | { at: string; by: InboxAuthor; kind: "linked_ref"; ref: string; ref_kind: string }
+  /** A link the person removed from the card. */
+  | { at: string; by: InboxAuthor; kind: "unlinked_ref"; ref: string; ref_kind: string }
   | { at: string; by: InboxAuthor; kind: "renamed"; title: string }
   | { at: string; by: InboxAuthor; kind: "notes" }
   /** Put in an initiative (its `ini_` id; the window names it), or taken out of one (null). */
   | { at: string; by: InboxAuthor; kind: "initiative"; initiative: string | null }
+  | { at: string; by: InboxAuthor; kind: "priority"; priority: InboxCardPriority | null }
   | { at: string; by: InboxAuthor; kind: "sent"; to: InboxAuthor; thread_id: string; /** Sent into a thread the card already linked (Start), not a new one. */ existing_thread: boolean };
 
 /**
@@ -590,10 +652,13 @@ export function inboxCardHistory(snapshots: readonly InboxCard[]): InboxCardHist
       for (const thread of card.threads) if (!before.threads.includes(thread)) out.push({ at, by, kind: "linked_thread", thread_id: thread });
     }
     const known = inboxCardRefsOf(before);
-    for (const ref of inboxCardRefsOf(card)) if (!known.some((k) => k.url === ref.url)) out.push({ at, by, kind: "linked_ref", ref: ref.ref, ref_kind: ref.kind });
+    const now = inboxCardRefsOf(card);
+    for (const ref of now) if (!known.some((k) => k.url === ref.url)) out.push({ at, by, kind: "linked_ref", ref: ref.ref, ref_kind: ref.kind });
+    for (const ref of known) if (!now.some((k) => k.url === ref.url)) out.push({ at, by, kind: "unlinked_ref", ref: ref.ref, ref_kind: ref.kind });
     if (card.title !== before.title) out.push({ at, by, kind: "renamed", title: card.title });
     if ((card.notes ?? null) !== (before.notes ?? null)) out.push({ at, by, kind: "notes" });
     if ((card.initiative ?? null) !== (before.initiative ?? null)) out.push({ at, by, kind: "initiative", initiative: card.initiative ?? null });
+    if ((card.priority ?? null) !== (before.priority ?? null)) out.push({ at: card.priority_at ?? at, by: card.priority_at ? { kind: "person" } : by, kind: "priority", priority: card.priority ?? null });
     if (card.column !== before.column) {
       if (card.column === "dropped") out.push({ at, by, kind: "dropped", reason: card.dropped?.reason ?? null });
       else if (card.column === "done" && card.auto_shipped && card.auto_shipped.at !== before.auto_shipped?.at) {
@@ -613,9 +678,10 @@ export function inboxCardHistory(snapshots: readonly InboxCard[]): InboxCardHist
  * A card as every reader gets it: the record, its `threads` only those that
  * still exist, and `heard_seq` (additive): the store seq of the line that
  * last wrote to it (a line that only marks a drop seen is not a write), so
- * the Board tells news by seq, never by clock.
+ * the Board tells news by seq, never by clock. `machine` (the merged Board
+ * only): a linked machine's card, the `ibx_` id of that machine; absent on this Inbox's own.
  */
-export type InboxCardWire = InboxCard & { heard_seq?: number };
+export type InboxCardWire = InboxCard & { heard_seq?: number; machine?: string };
 
 /**
  * Whether `next` differs from `prev` only in what the person saw (a drop's
@@ -624,6 +690,11 @@ export type InboxCardWire = InboxCard & { heard_seq?: number };
 export function isInboxCardSeenOnlyChange(prev: InboxCard, next: InboxCard): boolean {
   if (!prev.dropped || !next.dropped || prev.dropped.seen_at === next.dropped.seen_at) return false;
   return JSON.stringify({ ...next, dropped: { ...next.dropped, seen_at: prev.dropped.seen_at } }) === JSON.stringify(prev);
+}
+
+export function isInboxCardPriorityOnlyChange(prev: InboxCard, next: InboxCard): boolean {
+  if ((prev.priority ?? null) === (next.priority ?? null)) return false;
+  return JSON.stringify({ ...next, priority: prev.priority, priority_at: prev.priority_at }) === JSON.stringify(prev);
 }
 
 /** An agent's drop the person has not seen yet. */
@@ -683,4 +754,45 @@ export function normalizeInboxCardText(value: unknown, field: string, max: numbe
   if (!text) return { error: `${field}: empty.` };
   if ([...text].length > max) return { error: `${field}: at most ${max} characters (one line).` };
   return { text };
+}
+
+/**
+ * What a card sent to an agent says (owner's amendment: its notes are the
+ * agent's message; the title when there are none), with one line naming the
+ * card so the agent finds it in `card list` and moves it as the work goes.
+ */
+export function inboxCardMessageBody(title: string, notes: string | null, cardId: string | null): string {
+  const text = notes?.trim() ? notes.trim() : title;
+  const which = cardId ? `, card ${cardId}` : "";
+  return `${text}\n\n(This is “${title}” on my Board${which}. It is yours now: move it there as the work goes.)`;
+}
+
+/** "Where is this?": the message "Ask for an update" sends to the card's agent. */
+export function inboxCardAskBody(card: { id: string; title: string }): string {
+  return `Where is “${card.title}”? (Board card ${card.id}) Move the card, or say where it stands with the card action.`;
+}
+
+/** Start (a Backlog or Todo card that has an agent): the short message telling it to begin, with the card's title and notes. */
+export function inboxCardStartBody(card: { id: string; title: string; notes: string | null }): string {
+  const notes = card.notes?.trim() ? `\n\n${card.notes.trim()}` : "";
+  return `Please start on “${card.title}” (Board card ${card.id}).${notes}\n\nMove the card as the work goes.`;
+}
+
+// A card's title is one line (normalizeInboxCardText), so each shape's title ends where its line does.
+const CARD_SENT = /^([\s\S]*)\n\n\(This is “([^\n]*)” on my Board(?:, card [A-Za-z0-9_-]+)?\. It is yours now: move it there as the work goes\.\)$/;
+const CARD_ASK = /^Where is “[^\n]*”\? \(Board card [A-Za-z0-9_-]+\) Move the card, or say where it stands with the card action\.$/;
+const CARD_START = /^Please start on “[^\n]*” \(Board card [A-Za-z0-9_-]+\)\.(?:\n\n([\s\S]*))?\n\nMove the card as the work goes\.$/;
+
+/**
+ * Of a person's message the Board wrote from a card (the three above), the card's notes in it: the person's own words
+ * (only the person writes a card's notes), '' when it carries none. The title, which an agent may have set, is never
+ * among them. Null for any other message.
+ */
+export function inboxCardMessageNotes(body: string): string | null {
+  const text = body.trim();
+  const sent = CARD_SENT.exec(text);
+  if (sent) return sent[1] === sent[2] ? "" : sent[1]!;
+  if (CARD_ASK.test(text)) return "";
+  const start = CARD_START.exec(text);
+  return start ? (start[1] ?? "") : null;
 }

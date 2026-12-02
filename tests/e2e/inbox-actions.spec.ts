@@ -33,7 +33,7 @@
  * checks that nothing of the person's landed before the Send.
  */
 
-import { devices, expect, test, webkit, type Browser, type BrowserContext, type Page } from '@playwright/test';
+import { devices, expect, test, webkit, type Browser, type BrowserContext, type Page } from './inbox-test';
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, rmSync } from 'node:fs';
 import { join, resolve } from 'node:path';
@@ -150,7 +150,7 @@ test.beforeAll(async ({ browser }: { browser: Browser }) => {
   mkdirSync(proofDir, { recursive: true });
   const root = inboxScratch('plannotator-inbox-actions-e2e-');
   const dataDir = join(root, 'data');
-  const env = { PATH: process.env.PATH ?? '', HOME: root, PLANNOTATOR_DATA_DIR: dataDir, PLANNOTATOR_BROWSER: NO_BROWSER, NO_BROWSER, PLANNOTATOR_INBOX_CONNECT: '0' };
+  const env = { PATH: process.env.PATH ?? '', HOME: root, PLANNOTATOR_RELAY_URL: 'http://127.0.0.1:9', PLANNOTATOR_DATA_DIR: dataDir, PLANNOTATOR_BROWSER: NO_BROWSER, NO_BROWSER, PLANNOTATOR_INBOX_CONNECT: '0' };
   const started = spawnSync(binary, ['inbox', '--background'], { env, encoding: 'utf8', timeout: 60_000 });
   expect(started.status, started.stderr).toBe(0);
   const url = started.stdout.trim();
@@ -201,15 +201,18 @@ test('the list: no new section; the action item sits in Stopped on you and its r
   const { page, threads } = world;
   await page.goto(world.url);
   const stopped = page.locator('section[aria-label="Stopped on you"], .ib-group').filter({ hasText: 'Stopped on you' }).first();
-  await expect(stopped).toContainText('Approve the production deploy on Vercel');
-  // The open action items' pill and the open questions' count (approval "inbox-row-action-icon"), named in words.
+  // The row's grey line is the message's first words (approval "inbox-row-latest-preview"); the action item is in its pill.
+  await expect(row(page, threads.vercel)).toContainText('Release 4.2 is built and every check passed.');
+  await expect(stopped.locator(`[data-thread-id="${threads.vercel}"]`)).toHaveCount(1);
+  // The open action items' pill and the open questions' count (approval "inbox-row-action-icon"), named in words: a
+  // blocked row's marks say its state first (approval "inbox-question-mark", #2929).
   for (const [id, actions, questions] of [[threads.vercel, 1, 0], [threads.npm, 1, 1], [threads.staging, 3, 0]] as const) {
     await expect(row(page, id).locator('[data-action-count]')).toHaveAttribute('data-action-count', String(actions));
     await expect(row(page, id).locator('.ib-qn')).toHaveCount(questions);
   }
-  await expect(row(page, threads.vercel)).toHaveAccessibleName(/1 action to do/);
-  await expect(row(page, threads.npm)).toHaveAccessibleName(/1 action to do 1 question/);
-  await expect(row(page, threads.staging)).toHaveAccessibleName(/3 actions to do/);
+  await expect(row(page, threads.vercel)).toHaveAccessibleName(/Stopped on you: 1 action item/);
+  await expect(row(page, threads.npm)).toHaveAccessibleName(/1 action item.*1 question/);
+  await expect(row(page, threads.staging)).toHaveAccessibleName(/3 action items/);
   // No "Action item" section band, page or strip.
   await expect(page.getByText('Action item', { exact: true })).toHaveCount(0);
   await shot(page, '01-list');
@@ -256,10 +259,12 @@ test('adjacent action items are one checklist, one row open at a time; prose bet
   await expect(first.locator('[data-action-badge]')).toHaveText('Holds up 2');
   const rows = first.locator('[data-action-card]');
   const toggle = (i: number) => rows.nth(i).locator('[data-action-toggle]');
+  // A click on the task's words opens its row (the words sit over the toggle so they can be selected).
+  const task = (i: number) => rows.nth(i).locator('[data-action-task]');
   await expect(toggle(0)).toHaveAttribute('aria-expanded', 'true');
   await expect(toggle(1)).toHaveAttribute('aria-expanded', 'false');
   // One open at a time.
-  await toggle(1).click();
+  await task(1).click();
   await expect(toggle(1)).toHaveAttribute('aria-expanded', 'true');
   await expect(toggle(0)).toHaveAttribute('aria-expanded', 'false');
   const open = rows.nth(1);
@@ -272,7 +277,7 @@ test('adjacent action items are one checklist, one row open at a time; prose bet
   const fit = await cmd.evaluate((el) => ({ scroll: el.scrollWidth, client: el.clientWidth, lines: Math.round(el.getBoundingClientRect().height / parseFloat(getComputedStyle(el).lineHeight)) }));
   expect(fit.scroll).toBeLessThanOrEqual(fit.client);
   expect(fit.lines).toBeGreaterThan(1);
-  await toggle(0).click();
+  await task(0).click();
   await shot(page, '03b-checklist');
 });
 
@@ -336,7 +341,7 @@ test('Send carries the Done and its note with the answer: one first line, the se
   expect(body.indexOf('## Answers to your questions')).toBeLessThan(body.indexOf('## Action items you asked for'));
   const card = pane.locator('[data-action-card]');
   await expect(card).toHaveAttribute('data-action-state', 'done', { timeout: 20_000 });
-  await card.locator('[data-action-toggle]').click();
+  await card.locator('[data-action-task]').click();
   await expect(card.locator('[data-action-settled]')).toContainText('Sent to Claude Code with your reply.');
   const sent = pane.locator('[data-reply-actions="sent"]');
   await expect(sent).toContainText('You did 1 action item');
@@ -453,7 +458,10 @@ test('phone (WebKit, iPhone 15): the checklist, 44 px targets', async () => {
     await expect(note).toBeVisible();
     expect((await note.boundingBox())!.height).toBeGreaterThanOrEqual(44);
     expect(await note.evaluate((el) => getComputedStyle(el).fontSize)).toBe('16px');
-    await expect(page.locator('section.ib-pane [data-foot-status] [data-draft-foot]')).toContainText('1 done');
+    // A phone's foot draws no status (approval "reply-bar-pairs"): Edit draft counts it and names it.
+    const draft = page.locator('section.ib-pane .ib-pfoot [data-edit-draft]');
+    await expect(draft).toHaveAccessibleName(/^Draft 1: 1 done\. Edit draft$/);
+    await expect(draft.locator('[data-draft-count]')).toHaveText('1');
     await shot(page, '10b-phone-in-draft');
     await context.close();
   } finally {

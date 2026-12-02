@@ -27,6 +27,7 @@ import { startReviewServer as startBunReviewServer } from "./review";
 import { startReviewServer as startPiReviewServer } from "../../apps/pi-extension/server";
 import { getVcsContext, runVcsDiff } from "./vcs";
 import { MAX_REPO_FILE_BYTES } from "@plannotator/shared/repo-files";
+import { useScratchJjConfig } from "../../tests/helpers/jj-scratch-config";
 
 const MINIMAL_HTML = "<html><body>Plannotator</body></html>";
 
@@ -284,6 +285,25 @@ for (const [runtime, startServer] of [
       }
     }, 30_000);
 
+    test("lazy filters find matching descendants in unopened folders", async () => {
+      const repo = buildRepo();
+      const { server, files, payload } = await start(repo, "uncommitted", { repoFilesLazyThreshold: 3 });
+      try {
+        const filter = "&include=**%2F*.%7Bmd%2Cts%7D&exclude=**%2Futil.ts%2CREADME.md";
+        const root = await files(filter);
+        expect(root.body.entries).toEqual([
+          { name: "notes", path: "notes", type: "dir", files: 1 },
+          { name: "src", path: "src", type: "dir", files: 1 },
+        ]);
+        expect((await files(filter + "&dir=src")).body.entries?.map((entry) => entry.path)).toEqual(["src/app.ts"]);
+        const response = await fetch(`${server.url}/api/repo-files/search?snapshot=${encodeURIComponent(payload.snapshotId)}&q=README`);
+        expect((await response.json()).matches?.map((entry: { path: string }) => entry.path)).toContain("README.md");
+        expect((await files()).body.entries?.some((entry) => entry.path === "README.md")).toBe(true);
+      } finally {
+        server.stop();
+      }
+    }, 30_000);
+
     test("Go to File searches the listing on the server: listed paths only, best first", async () => {
       const repo = buildRepo();
       const { server, payload } = await start(repo, "uncommitted", { repoFilesLazyThreshold: 3 });
@@ -510,11 +530,12 @@ for (const [runtime, startServer] of [
 // provider code both runtimes vendor), so one runtime is enough here.
 describe("All files in a jj workspace", () => {
   const hasJj = Bun.which("jj") !== null;
+  const jjConfig = useScratchJjConfig();
   test.skipIf(!hasJj)("jj-current lists @, jj-last lists @-", async () => {
     const { listVcsFiles } = await import("./vcs");
     const repo = makeTempDir("plannotator-repo-files-jj-");
     const jj = (args: string[]) => {
-      const result = spawnSync("jj", args, { cwd: repo, encoding: "utf-8", env: { ...process.env, JJ_CONFIG: "" } });
+      const result = spawnSync("jj", args, { cwd: repo, encoding: "utf-8", env: jjConfig.env({ JJ_CONFIG: "" }) });
       if (result.status !== 0) throw new Error(result.stderr);
       return result.stdout;
     };

@@ -14,12 +14,14 @@
  */
 
 import {
+  INBOX_ANTIGRAVITY_LINK_COMMAND,
   inboxAutoSendInMinutes,
   inboxDeliveryState,
   wholeMinutes,
   type InboxDeliverNowBy,
   inboxEngineTooOldForSendNow,
   inboxLoadedPredatesSendNow,
+  isInboxT3WaitReason,
   type InboxDeliveryReason,
   type InboxDeliveryState,
   type InboxReloadRuntime,
@@ -33,6 +35,9 @@ export interface RecipientConnection {
   send_now: boolean;
   /** It runs an older Plannotator plugin than a restart loads (packages/server/inbox-restart.ts). Absent from an older Inbox. */
   outdated?: InboxSessionOutdated | null;
+  /** Claude Code holds this session's replies until the person types there (absent: no). The line says "Stopped". */
+  held?: boolean;
+  inbox_off?: boolean;
   /** Claude Code's version as its poll said (absent or null: unknown). */
   engine?: string | null;
   /** `cd <folder> && claude --resume <id>`, when the Inbox knows the folder. Absent from an older Inbox. */
@@ -51,6 +56,10 @@ export interface RecipientConnection {
    * Absent from an older Inbox and when none.
    */
   uncertain?: string[];
+  handed?: string[];
+  polls?: boolean;
+  /** An agy CLI conversation not handed over yet: the command its agent runs once. The line says so, with Copy. Absent: none. */
+  link_command?: string;
 }
 
 /** Whether an item may not have reached the session it was handed to (`connection.uncertain`). */
@@ -58,12 +67,27 @@ export function uncertainItem(connection: RecipientConnection | null | undefined
   return connection?.uncertain?.includes(itemId) === true;
 }
 
-/** The wait inputs of `deliveryLine` for one item: the server's clock while it waits, its own record after the mark. */
+export function handedItem(connection: RecipientConnection | null | undefined, itemId: string): boolean {
+  return connection?.handed?.includes(itemId) === true;
+}
+
+/**
+ * The wait inputs of `deliveryLine` for one item: the server's clock while it waits, its own record after the mark,
+ * and whether the T3 wake says why it cannot put it in now (`t3_wait`, on a reply not delivered or taken back).
+ */
 export function waitInputs(
   connection: RecipientConnection | null | undefined,
   itemId: string,
-  item: { wait_started_at?: string | null; deliver_now_by?: InboxDeliverNowBy | null; deliver_now_at?: string | null; into_turn?: boolean | null },
-): Pick<DeliveryLineInput, 'waitingSince' | 'autoSince' | 'nowBy' | 'nowAt' | 'intoTurn'> {
+  item: {
+    wait_started_at?: string | null;
+    deliver_now_by?: InboxDeliverNowBy | null;
+    deliver_now_at?: string | null;
+    into_turn?: boolean | null;
+    t3_wait?: unknown;
+    delivery?: unknown;
+    taken_back_at?: string | null;
+  },
+): Pick<DeliveryLineInput, 'waitingSince' | 'autoSince' | 'nowBy' | 'nowAt' | 'intoTurn' | 'waitsOnT3'> {
   const clock = connection?.waits?.[itemId];
   return {
     waitingSince: clock?.since ?? item.wait_started_at ?? null,
@@ -71,6 +95,7 @@ export function waitInputs(
     nowBy: item.deliver_now_by ?? null,
     nowAt: item.deliver_now_at ?? null,
     intoTurn: item.into_turn ?? null,
+    waitsOnT3: !item.delivery && !item.taken_back_at && isInboxT3WaitReason(item.t3_wait),
   };
 }
 
@@ -151,8 +176,11 @@ export interface DeliveryLine {
   text: string;
   /** The asking session ended: a clock, not a check. */
   ended?: boolean;
+  /** Its session's connection took it and stopped while delivering it: that session never gets it, so it may move. */
+  stuck?: boolean;
   /** Offer Send now: the session works and its connection can take the reply mid-turn. */
   sendNow?: boolean;
+  inboxOff?: boolean;
   /**
    * It waits on a busy session (approval "inbox-busy-agent-reply"): since
    * when, whether it can go in now (`steerable`), and when it goes in by
@@ -164,6 +192,27 @@ export interface DeliveryLine {
   autoAfterMin?: number;
   /** Marked to go in by itself, but it went in when the turn ended (the session's own Ask question held it). */
   turnEnded?: boolean;
+  /** A command the line ends with, drawn as code with Copy (`link`: the agy hand-over). `text` then ends before it. */
+  command?: string;
+}
+
+/**
+ * The line for an agy CLI conversation that has not handed its agent API over (`link`), before its command.
+ * Proposed words: the owner approves them word for word.
+ */
+export function inboxAntigravityLinkText(name: string): string {
+  return `Saved for ${name}. To wake it, ask the agent to run:`;
+}
+
+/** The line's Copy for that command: its name and what it says once copied. Proposed words. */
+export const INBOX_LINK_COMMAND_COPY = { label: 'Copy the command for the agent', announcement: 'Command copied.' } as const;
+
+/**
+ * A delivery line as one plain sentence, its command inline: for a place that cannot draw code with Copy (a 👍's
+ * one-line summary, the list row's tooltip). Never a sentence that ends in "run:" with nothing after it.
+ */
+export function deliveryLinePlainText(line: Pick<DeliveryLine, 'text' | 'command'>): string {
+  return line.command ? `${line.text} ${line.command}` : line.text;
 }
 
 /** The parts of the "Undelivered" band at `now`: "Undelivered 3 min", and what happens next. */
@@ -231,8 +280,15 @@ export interface DeliveryLineInput {
   connection: RecipientConnection | null | undefined;
   /** The asking session ended (a reply), with the asker's name for the line. */
   askerEnded?: { name: string } | null;
+  /** Delivered, but what settled it was another agent's read: that agent's name ("Read by Claude Code, 6:25 PM"). */
+  readBy?: string | null;
   /** A message addressed to a session that stopped before it took it (compose). */
   undelivered?: { host: string } | null;
+  /** Its session's connection took it and stopped while delivering it (the sessions route's `asker.stuck`). */
+  stuck?: boolean;
+  handed?: boolean;
+  /** The T3 wake says why it cannot put it in now (`t3_wait`): queued, whatever the connection's last poll says. */
+  waitsOnT3?: boolean;
   /** When it began to wait on the busy session (the server's clock): the line says how long. */
   waitingSince?: string | null;
   /** When the clock toward going in by itself started (the server's); null: it does not go in by itself yet. */
@@ -254,6 +310,9 @@ export function deliveryLine(input: DeliveryLineInput): DeliveryLine {
   const decision = inboxDeliveryState({
     delivered: !!input.deliveredAt,
     undelivered: !!input.undelivered,
+    stuck: !!input.stuck,
+    handed: !!input.handed,
+    waitsOnT3: !!input.waitsOnT3,
     askerEnded: !!input.askerEnded,
     wakes: input.wakes,
     sendingNow: input.sendingNow,
@@ -268,6 +327,7 @@ export function deliveryLine(input: DeliveryLineInput): DeliveryLine {
   const text = deliveryText(decision.reason, {
     name,
     at: input.deliveredAt,
+    readBy: input.readBy,
     time: input.time,
     undeliveredHost: input.undelivered?.host ?? name,
     endedName: input.askerEnded?.name ?? name,
@@ -276,10 +336,14 @@ export function deliveryLine(input: DeliveryLineInput): DeliveryLine {
     turnEnded: decision.turnEnded,
     now: input.now,
   });
+  const command = decision.reason === 'link' ? input.connection?.link_command : undefined;
   return {
     state: decision.state,
-    text,
+    text: command ? inboxAntigravityLinkText(name) : text,
+    ...(command ? { command } : {}),
     ...(decision.reason === 'ended' ? { ended: true } : {}),
+    ...(decision.reason === 'stuck' ? { stuck: true } : {}),
+    ...(decision.reason === 'inbox_off' ? { inboxOff: true } : {}),
     ...(decision.reason === 'working' ? { sendNow: decision.sendNow } : {}),
     ...(decision.wait ? { wait: decision.wait } : {}),
     ...(decision.autoAfterMin !== undefined && decision.reason === 'delivered' ? { autoAfterMin: decision.autoAfterMin } : {}),
@@ -295,6 +359,8 @@ export function deliveryText(
     at: string | null;
     time: (iso: string) => string;
     undeliveredHost: string;
+    /** Delivered by another agent's read: its name. */
+    readBy?: string | null;
     endedName: string;
     /** It waits on a busy session (approval "inbox-busy-agent-reply"): "Undelivered 3 min · …". */
     wait?: DeliveryLine['wait'];
@@ -308,14 +374,18 @@ export function deliveryText(
   const { name } = words;
   switch (reason) {
     case 'delivered': {
+      // Honest about a reply no connection wakes: another agent read it, which is not the agent it was for taking it.
+      if (words.readBy && words.at) return `Read by ${words.readBy}, ${words.time(words.at)}`;
       const base = words.at ? `Delivered to ${name}, ${words.time(words.at)}` : `Delivered to ${name}`;
       if (words.autoAfterMin !== undefined) return `${base} · ${autoAfterText(words.autoAfterMin)}`;
       return words.turnEnded ? `${base} · ${TURN_ENDED_TEXT}` : base;
     }
     case 'undelivered':
       return `Not delivered. That ${words.undeliveredHost} session stopped before it took this. If it is resumed, it still gets it.`;
+    case 'stuck':
+      return `Not delivered. ${name} stopped while it was taking this, so it may not have it.`;
     case 'ended':
-      return `Saved for ${words.endedName}. The session that asked has ended, so it waits here until an agent reads this thread.`;
+      return `Saved for ${words.endedName}. That session has ended; it gets this only if it's resumed.`;
     case 'reads':
       return `Saved for ${name}. It sees it when it next reads this thread.`;
     case 'sending_now':
@@ -333,6 +403,14 @@ export function deliveryText(
       return `Queued for ${name}; it gets this as its next turn.`;
     case 'ack_pending':
       return `Goes to ${name} in a few seconds`;
+    case 'stopped':
+      return INBOX_STOPPED_REPLY_TEXT;
+    case 'inbox_off':
+      return INBOX_OFF_REPLY_TEXT;
+    case 'handed':
+      return `Handed to ${name}; it takes this at its next step.`;
+    case 'link':
+      return deliveryLinePlainText({ text: inboxAntigravityLinkText(name), command: INBOX_ANTIGRAVITY_LINK_COMMAND });
   }
 }
 
@@ -349,6 +427,17 @@ export function reaskRowLine(name: string, checkedAt: string | null, wakes: bool
   if (checkedAt) return `Asked ${name} to re-ask; waiting for its message.`;
   return wakes === true ? `Re-ask queued for ${name}; it gets this as its next turn.` : `Re-ask saved for ${name}. It sees it when it next reads this thread.`;
 }
+
+/**
+ * A reply Claude Code refused because the person stopped that session: it
+ * goes in once they type there (approval "inbox-stopped-reply", the owner's
+ * exact words).
+ */
+export const INBOX_STOPPED_REPLY_TEXT = 'Stopped: goes in when you type in that session';
+
+export const INBOX_OFF_REPLY_TEXT = "Inbox off in that session: goes in when it's turned back on";
+
+export const INBOX_OFF_LABEL = 'Inbox off';
 
 /** An item the Inbox marked to go in by itself that waited for the turn to end (its own Ask question held it). */
 export const TURN_ENDED_TEXT = 'went in when its turn ended';
