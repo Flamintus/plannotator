@@ -1,4 +1,6 @@
+import type { DiagramRenderKind } from '@plannotator/core/annotatable';
 import type { Block, Annotation, CodeAnnotation, EditorAnnotation, ImageAttachment } from '../types';
+import { attachedLines } from './attachedLines';
 import { planDenyFeedback } from '@plannotator/core/feedback-templates';
 import { resolveReplyParents } from '@plannotator/core/annotation-threads';
 import { diagramAnchorLocationLine, parseDiagramAnchor } from '@plannotator/core/diagram-anchor';
@@ -25,6 +27,23 @@ import {
   type TagCloseIndex,
 } from '@plannotator/core/markdown-structure';
 import { skillReferenceExportBlock } from './skillReferences';
+import { FOOTNOTE_DEF_RE, FOOTNOTE_INDENTED_RE, footnoteKey, referencedDefinitionLabels } from './footnotes';
+
+/**
+ * Whether line `j` opens a block that spans lines on its own (a fence,
+ * display math with its close, a directive, a raw HTML block, a quote or a
+ * table run). A footnote's indented continuation stops before such a line,
+ * so the line is drawn exactly where it was before footnotes were drawn, and
+ * `findQuestionBlocks` (core), which knows nothing of footnotes, still sees
+ * every fence, directive and HTML block this parser sees.
+ */
+function opensMultiLineBlock(lines: string[], j: number, htmlCloseCache: Map<string, TagCloseIndex>): boolean {
+  const t = lines[j].trim();
+  if (t.startsWith('```') || t.startsWith('>') || t.startsWith('|') || DIRECTIVE_OPEN_RE.test(t)) return true;
+  const math = t.startsWith('$$') ? '$$' : t.startsWith('\\[') ? '\\[' : null;
+  if (math && scanDisplayMath(lines, j, math)) return true;
+  return htmlBlockEndAt(lines, j, htmlCloseCache) !== -1;
+}
 
 // The structural helpers moved to `@plannotator/core/markdown-structure` so
 // `findQuestionBlocks` (core) splits a document exactly as this parser does.
@@ -326,13 +345,13 @@ export interface ParseMarkdownOptions {
  * block itself, so the export's `(lines a–b)` label names the file's real
  * span.
  */
-export const diagramDocumentBlocks = (text: string, kind: 'mermaid' | 'graphviz'): Block[] => [
+export const diagramDocumentBlocks = (text: string, kind: DiagramRenderKind): Block[] => [
   {
     id: 'block-0',
     type: 'code',
     content: text,
     // `dot` is what isGraphvizLanguage reads for the Graphviz engine.
-    language: kind === 'graphviz' ? 'dot' : 'mermaid',
+    language: kind === 'graphviz' ? 'dot' : kind,
     order: 1,
     startLine: 1,
     // A trailing newline ends the last line, it does not start another.
@@ -375,6 +394,57 @@ export const codeDocumentBlocks = (text: string, language: string | undefined): 
  * but for this demo, we want predictable text-anchoring.
  */
 export const parseMarkdownToBlocks = (markdown: string, options?: ParseMarkdownOptions): Block[] => {
+  const blocks = parseBlocks(markdown, options, null);
+  // GFM footnotes (utils/footnotes.ts): a `[^label]:` line is a note only when
+  // the document also cites `[^label]` outside code. Any other document (most
+  // of them, and every one written before footnotes were drawn) is the parse
+  // above, unchanged.
+  const notes = referencedDefinitionLabels(blocks);
+  if (!notes) return blocks;
+  return keepBlockIds(blocks, parseBlocks(markdown, options, notes));
+};
+
+/**
+ * Give the parse with notes the block ids the parse without them had. Ids
+ * are positional (`block-N`), and comments, ticked checkboxes and attached
+ * files' line labels are stored by them, so every block that is not a note
+ * keeps the id it had before footnotes were drawn: it starts on the same
+ * line as a block of the plain parse. A note that started a paragraph there
+ * takes that paragraph's id; a note that interrupts a paragraph or follows
+ * another note gets an id derived from the block before it
+ * (`block-4-fn1`, `block-4-fn2`), which takes no number from the count. A
+ * block the plain parse had inside a note's lines (an indented paragraph)
+ * leaves its number unused.
+ */
+function keepBlockIds(plain: Block[], withNotes: Block[]): Block[] {
+  // Blocks by start line, in order: display math closing mid-line
+  // (`$$x$$ more`) starts two blocks on one line, matched in turn.
+  const byLine = new Map<number, Block[]>();
+  for (const block of plain) {
+    const onLine = byLine.get(block.startLine);
+    if (onLine) onLine.push(block);
+    else byLine.set(block.startLine, [block]);
+  }
+  let prev: Block | null = null;
+  let derived = 0;
+  for (const block of withNotes) {
+    const same = byLine.get(block.startLine)?.shift();
+    if (same) {
+      block.id = same.id;
+      block.order = same.order;
+      prev = same;
+      derived = 0;
+    } else {
+      derived++;
+      block.id = `${prev ? prev.id : 'block'}-fn${derived}`;
+      block.order = prev ? prev.order : 0;
+    }
+  }
+  return withNotes;
+}
+
+/** The block splitter. `notes`: the footnote labels (`footnoteKey`) that are notes in this document, or null for none. */
+const parseBlocks = (markdown: string, options: ParseMarkdownOptions | undefined, notes: ReadonlySet<string> | null): Block[] => {
   const { content: rawContent, contentStartLine } =
     options?.frontmatter === false
       ? { content: markdown, contentStartLine: 1 }
@@ -399,7 +469,25 @@ export const parseMarkdownToBlocks = (markdown: string, options?: ParseMarkdownO
   let lastLineWasBlank = false;
   let bufferBlankRun = 0;
 
+  // An open footnote definition (`notes` only): its lines as written.
+  let note: { label: string; startLine: number; lines: string[] } | null = null;
+  const closeNote = () => {
+    if (!note) return;
+    blocks.push({
+      id: `block-${currentId++}`,
+      type: 'paragraph',
+      content: note.lines.map((l) => l.trimEnd()).join('\n'),
+      footnoteLabel: note.label,
+      order: currentId,
+      startLine: note.startLine,
+    });
+    note = null;
+  };
+
+  // Every block start below flushes first, which also ends an open note: the
+  // one rule for where a note's lazy text stops is this loop's own.
   const flush = () => {
+    closeNote();
     if (buffer.length > 0) {
       const content = buffer.join('\n');
       blocks.push({
@@ -421,6 +509,26 @@ export const parseMarkdownToBlocks = (markdown: string, options?: ParseMarkdownO
     const currentLineNum = i + contentStartLine;
     const prevLineWasBlank = lastLineWasBlank;
     lastLineWasBlank = false;
+
+    // An open footnote holds lines indented four spaces (or a tab), and after
+    // a blank line only those: blank lines followed by one stay in the note
+    // (a second paragraph, a list); a blank line followed by anything else
+    // ends it. A line that opens a multi-line block never joins a note.
+    if (note) {
+      if (trimmed === '') {
+        let k = i + 1;
+        while (k < lines.length && lines[k].trim() === '') k++;
+        if (k < lines.length && FOOTNOTE_INDENTED_RE.test(lines[k]) && !opensMultiLineBlock(lines, k, htmlCloseCache)) {
+          note.lines.push(...lines.slice(i, k));
+          i = k - 1;
+          continue;
+        }
+        closeNote();
+      } else if (FOOTNOTE_INDENTED_RE.test(line) && !opensMultiLineBlock(lines, i, htmlCloseCache)) {
+        note.lines.push(line);
+        continue;
+      }
+    }
 
     // Headings: one to six `#` followed by a space or the end of the line
     // (CommonMark ATX). `#123 fixed`, `#hashtag` and `#!/bin/sh` are text,
@@ -508,10 +616,11 @@ export const parseMarkdownToBlocks = (markdown: string, options?: ParseMarkdownO
     // the one quote, while the quote stays a single annotatable block with a
     // single `data-block-id`.
     //
-    // GitHub alerts (`> [!KIND]` as the run's first line) are unchanged: the
-    // marker line tags the block, and the body is every later line fully
-    // `>`-stripped and trimmed, empty leading lines skipped, exactly as the
-    // line-by-line merge produced it. AlertBlock renders it.
+    // GitHub alerts (`> [!KIND]` as the run's first line): the marker line tags
+    // the block, and the body is every later line with its `>` marker and one
+    // following space or tab removed and trailing whitespace trimmed, as a
+    // quote's content is (so a fence nested under a list item keeps its
+    // indentation), empty leading lines skipped. AlertBlock renders it.
     if (trimmed.startsWith('>')) {
       flush();
       let runEnd = i;
@@ -524,7 +633,7 @@ export const parseMarkdownToBlocks = (markdown: string, options?: ParseMarkdownO
         .match(/^\[!(NOTE|TIP|WARNING|CAUTION|IMPORTANT)\]\s*$/i);
       if (alertMatch) {
         const body = run.slice(1).reduce((acc, raw) => {
-          const stripped = raw.trim().replace(/^>\s*/, '');
+          const stripped = raw.replace(/^\s*>[ \t]?/, '').trimEnd();
           return acc ? acc + '\n' + stripped : stripped;
         }, '');
         blocks.push({
@@ -686,6 +795,7 @@ export const parseMarkdownToBlocks = (markdown: string, options?: ParseMarkdownO
     // Tight (no blank line): 1+ whitespace, joined with \n (same paragraph).
     // Loose (after blank line): 2+ spaces, joined with \n\n (new paragraph within the item).
     if (
+      !note &&
       buffer.length === 0 &&
       blocks.length > 0 &&
       blocks[blocks.length - 1].type === 'list-item' &&
@@ -694,6 +804,29 @@ export const parseMarkdownToBlocks = (markdown: string, options?: ParseMarkdownO
       const sep = prevLineWasBlank ? '\n\n' : '\n';
       blocks[blocks.length - 1].content += sep + trimmed;
       continue;
+    }
+
+    // GFM footnote definition (`[^label]: …`) of a note this document cites:
+    // one block holding the definition as written, with its lazy lines (any
+    // line the loop would add to a paragraph) and its indented lines (above).
+    // Like a heading, it may interrupt a paragraph.
+    const footnoteDef = notes && (line.startsWith('[^') || line.startsWith(' ')) ? FOOTNOTE_DEF_RE.exec(line) : null;
+    if (footnoteDef && notes!.has(footnoteKey(footnoteDef[1]))) {
+      flush();
+      note = { label: footnoteDef[1], startLine: currentLineNum, lines: [line] };
+      continue;
+    }
+    // Any other line the loop would add to a paragraph is the note's lazy
+    // text, except a `[^x]:` line nobody cites: that ends the note and stays
+    // an ordinary paragraph where it is written (its text never moves to the
+    // notes list). It was part of the note's paragraph before, so it has no
+    // id of its own there: `keepBlockIds` derives one (`block-k-fn2`).
+    if (note) {
+      if (!FOOTNOTE_DEF_RE.test(line)) {
+        note.lines.push(line);
+        continue;
+      }
+      closeNote();
     }
 
     // Accumulate paragraph text
@@ -806,8 +939,9 @@ const COMMENT_ID_RE = /^[A-Za-z0-9_.:-]{1,200}$/;
 export const commentIdSuffix = (id: unknown): string =>
   typeof id === 'string' && COMMENT_ID_RE.test(id) ? ` (id ${id})` : '';
 
-/** Compute the end line of a block from its content and type. */
-const blockEndLine = (block: Block): number => {
+/** Compute the end line of a block from its content and type.
+ *  Same span exported annotations print as `(line N)` / `(lines A–B)`. */
+export const blockEndLine = (block: Block): number => {
   if (block.sourceLineCount && block.sourceLineCount > 0) {
     return block.startLine + block.sourceLineCount - 1;
   }
@@ -818,6 +952,15 @@ const blockEndLine = (block: Block): number => {
   if (block.alertKind) return block.startLine + contentLines;
   return block.startLine + contentLines - 1;
 };
+
+/** Quiet gutter label for one rendered block: `42` or `42–45`. Null when
+ *  the block has no document id (inner quote/callout pieces) or no line. */
+export function formatBlockSourceLineLabel(block: Pick<Block, 'id' | 'startLine' | 'sourceLineCount' | 'type' | 'content' | 'alertKind'>): string | null {
+  if (!block.id) return null;
+  if (typeof block.startLine !== 'number' || block.startLine < 1) return null;
+  const end = blockEndLine(block as Block);
+  return end <= block.startLine ? String(block.startLine) : `${block.startLine}–${end}`;
+}
 
 /** Resolve the source-line label for a single annotation.
  *  Returns null for global comments, diff-view annotations, or missing blocks. */
@@ -845,6 +988,15 @@ const commentHeadingLine = (ann: any): string => {
   const element = elementSubject(ann);
   return element ? `Feedback on ${element}` : `Feedback on: "${ann.originalText}"`;
 };
+
+/** A quick label's tip, the instruction the agent gets with the label, as
+ *  the feedback export quotes it under the label's heading (`> <tip>`); empty
+ *  for a label without a tip and for every other annotation. The export and
+ *  the Inbox's message comments both write a label's tip through this, so
+ *  the agent reads one format (#2626); Ask's one-line drafts carry the same
+ *  tip text after the label. */
+export const quickLabelTipLine = (ann: any): string =>
+  ann?.isQuickLabel && ann.quickLabelTip ? `> ${ann.quickLabelTip}\n` : '';
 
 /** `the <nav> element — "Primary"` for a text-less pinpoint whose quote is
  *  the bridge's placeholder; null for every other annotation. */
@@ -942,7 +1094,7 @@ export const elementContextExportBlock = (ann: any, opts: ElementContextExportOp
  *  labeled with the semantic hover label plus a short excerpt so the agent
  *  reading the feedback sees every referenced element. Emits nothing for
  *  single-target annotations, keeping their output byte-identical. */
-const additionalTargetsExportBlock = (ann: any): string => {
+export const additionalTargetsExportBlock = (ann: any): string => {
   const targets = ann?.htmlAdditionalTargets;
   if (!Array.isArray(targets) || targets.length === 0) return '';
   // Leading blank line: the preceding comment line is a `> blockquote`, and
@@ -1039,6 +1191,13 @@ export const elementIdentityForAskAI = (targets: readonly AskAIElementTarget[] |
 };
 
 /**
+ * A comment's words as the export quotes them. A comment that is only a
+ * picture has none: no empty `> ` line, its pictures follow the heading.
+ */
+const commentQuoteLine = (text: unknown): string =>
+  typeof text === 'string' && text.trim() !== '' ? `> ${text}\n` : '';
+
+/**
  * One annotation rendered as a standalone feedback entry (no number, no
  * document heading), for hosts that surface a single annotation to an agent.
  * The body is the same shape the full export emits for the entry, including
@@ -1059,16 +1218,16 @@ export const exportAnnotationEntry = (ann: any, opts: ElementContextExportOption
       output += `Remove this\n\`\`\`\n${ann.originalText}\n\`\`\`\n`;
       break;
     case 'GLOBAL_COMMENT':
-      output += `General feedback\n> ${ann.text}\n`;
+      output += `General feedback\n${commentQuoteLine(ann.text)}`;
       break;
     default:
       if (ann?.isQuickLabel) {
         output += `[${ann.text}] ${commentHeadingLine(ann)}\n`;
         const region = imageRegionOf(ann);
         if (region) output += imageRegionExportLines(region);
-        if (ann.quickLabelTip) output += `> ${ann.quickLabelTip}\n`;
+        output += quickLabelTipLine(ann);
       } else {
-        output += `${commentHeadingLine(ann)}\n${diagramLocationExportLine(ann)}> ${ann?.text ?? ''}\n`;
+        output += `${commentHeadingLine(ann)}\n${diagramLocationExportLine(ann)}${commentQuoteLine(ann?.text)}`;
       }
   }
   const resolvedOpts: ElementContextExportOptions = {
@@ -1077,12 +1236,7 @@ export const exportAnnotationEntry = (ann: any, opts: ElementContextExportOption
   };
   output += elementContextExportBlock(ann, resolvedOpts);
   output += additionalTargetsExportBlock(ann);
-  if (Array.isArray(ann?.images) && ann.images.length > 0) {
-    output += `**Attached images:**\n`;
-    ann.images.forEach((img: ImageAttachment) => {
-      output += `- [${img.name}] \`${img.path}\`\n`;
-    });
-  }
+  if (Array.isArray(ann?.images)) output += attachedLines(ann.images);
   return output;
 };
 
@@ -1426,19 +1580,17 @@ const renderAnnotationEntries = (
         if (ann.isQuickLabel) {
           output += `[${ann.text}] ${commentHeadingLine(ann)}${id}\n`;
           output += diagramLocationExportLine(ann);
-          if (ann.quickLabelTip) {
-            output += `> ${ann.quickLabelTip}\n`;
-          }
+          output += quickLabelTipLine(ann);
         } else {
           output += `${commentHeadingLine(ann)}${id}\n`;
           output += diagramLocationExportLine(ann);
-          output += `> ${ann.text}\n`;
+          output += commentQuoteLine(ann.text);
         }
         break;
 
       case 'GLOBAL_COMMENT':
         output += `General feedback about the ${subject}${id}\n`;
-        output += `> ${ann.text}\n`;
+        output += commentQuoteLine(ann.text);
         break;
     }
 
@@ -1457,12 +1609,7 @@ const renderAnnotationEntries = (
     }
 
     // Add attached images for this annotation
-    if (ann.images && ann.images.length > 0) {
-      output += `**Attached images:**\n`;
-      ann.images.forEach((img: ImageAttachment) => {
-        output += `- [${img.name}] \`${img.path}\`\n`;
-      });
-    }
+    output += attachedLines(ann.images);
 
     // Threaded replies nest under the entry they answer.
     if (hasReplies) {
@@ -1545,6 +1692,12 @@ export interface LinkedDocAnnotationEntry {
 export interface LinkedDocExportHeading {
   title: string;
   intro: string;
+  /**
+   * What each section is, in "I've reviewed this <subject>" and a global
+   * comment's "General feedback about the <subject>". Absent: "document"
+   * (today's output, byte for byte). The Inbox's live sites pass "site".
+   */
+  subject?: string;
 }
 
 export const LINKED_DOC_EXPORT_HEADING: LinkedDocExportHeading = {
@@ -1598,10 +1751,10 @@ export const exportLinkedDocAnnotations = (
     const sortedAnns = sortAnnotationsInDocumentOrder(annotations, docBlocks);
 
     if (annotations.length > 0 || answers.length === 0) {
-      output += `I've reviewed this document and have ${annotations.length} piece${annotations.length !== 1 ? 's' : ''} of feedback:\n\n`;
+      output += `I've reviewed this ${heading.subject ?? 'document'} and have ${annotations.length} piece${annotations.length !== 1 ? 's' : ''} of feedback:\n\n`;
     }
 
-    output += renderAnnotationEntries(sortedAnns, docBlocks, { subject: 'document', level: 3, injectedSkills, commentIds: opts.commentIds });
+    output += renderAnnotationEntries(sortedAnns, docBlocks, { subject: heading.subject ?? 'document', level: 3, injectedSkills, commentIds: opts.commentIds });
     output += labelSummaryBlock(sortedAnns, 3);
   }
 
@@ -1665,12 +1818,7 @@ export const exportCodeFileAnnotations = (
     }
     // External (tool-sourced) comments list skills but never inject.
     output += skillReferenceExportBlock(ann.text, injectedSkills, { external: !!ann.source });
-    if (ann.images && ann.images.length > 0) {
-      output += `**Attached images:**\n`;
-      ann.images.forEach((img) => {
-        output += `- [${img.name}] \`${img.path}\`\n`;
-      });
-    }
+    output += attachedLines(ann.images);
     output += '\n';
   });
 
@@ -1761,8 +1909,10 @@ export const formatDraftAnnotationsForAsk = (input: DraftAnnotationsForAsk): str
       const target = region
         ? `a region of the image ${quote(region.src)} [${safeInline(imageRegionLocationLines(region).replace('\n', '; '), 300)}]`
         : anchor ? `${subject} [${safeInline(diagramAnchorLocationLine(anchor), 300)}]` : subject;
+      // A label's tip is its instruction to the agent: it takes the place a
+      // comment's words take, on the draft's one line (#2626).
       body = ann.isQuickLabel
-        ? `label ${quote(ann.text)} on ${target}`
+        ? `label ${quote(ann.text)} on ${target}${ann.quickLabelTip ? ` — ${text(ann.quickLabelTip)}` : ''}`
         : `comment on ${target} — ${text(ann.text)}`;
     }
     lines.push(`${head} ${body}${from}${images(ann.images)}`);

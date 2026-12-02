@@ -28,6 +28,7 @@ import {
   composeOpening,
   statusLine,
   subjectPreview,
+  startStatusLine,
 } from './compose/model';
 
 const session = (id: string, host: string, extra: Partial<InboxComposeProject['sessions'][number]> = {}) => ({
@@ -143,6 +144,13 @@ describe('the palette\'s Actions', () => {
     expect(composeActions('', targets, 'ses-gone').map(actionLabel)).toEqual(['New message…']);
   });
 
+  test('with Code review off, a word about reviews still offers New message…, as if there were no reviews at all', () => {
+    for (const query of ['new review', 'send review', 'new pull']) {
+      expect(composeActions(query, targets, null, false).map((action) => action.kind)).toEqual(['new']);
+      expect(composeActions(query, targets, null, true).map((action) => action.kind)).toContain('review');
+    }
+  });
+
   test('typed words: the action words offer New message…; a host or project names the sessions; other words offer nothing', () => {
     expect(composeActions('new', targets, null).map(actionLabel)).toEqual(['New message…']);
     expect(composeActions('idea', targets, null).map(actionLabel)).toEqual(['New message…']);
@@ -215,5 +223,22 @@ describe('the subject preview and the thread name', () => {
     expect(suggestThreadName('can you fix the paste bug in the reply box')).toBe('Paste bug');
     expect(suggestThreadName('', ['relay-retry-budget.md'])).toBe('Relay retry budget');
     expect(suggestThreadName('What do you think?')).toBe('');
+  });
+});
+
+describe("launch: a start's status line (UX screen 13)", () => {
+  const launch = {
+    agents: [{ agent: 'claude-code' as const, name: 'Claude Code' }],
+    projects: [
+      { id: 'prj_a', name: 'workspaces-cli', root: '/u/workspaces-cli', exists: true },
+      { id: 'prj_b', name: 'plannotator', root: '/u/plannotator/plannotator', exists: true },
+      { id: 'prj_c', name: 'billing-svc', root: '/u/work/billing-svc', exists: false },
+    ],
+  };
+
+  test('a start says nothing beside Send, unless its folder is gone (screen 13)', () => {
+    const start = { agent: 'claude-code' as const, name: 'Claude Code', project: launch.projects[1]! };
+    expect(startStatusLine(start)).toBe('');
+    expect(startStatusLine({ ...start, project: launch.projects[2]! })).not.toBe('');
   });
 });

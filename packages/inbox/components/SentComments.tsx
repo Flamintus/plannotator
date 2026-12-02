@@ -366,6 +366,9 @@ export function useSentComments(input: {
     replies,
     resolved,
     tree,
+    view,
+    /** The boxes drawn on each message (sent comments, and drafts with comment sends): what `slotsFor` draws from. */
+    boxesByMessage,
     commentMessages,
     openMessages,
     slotsFor,
@@ -405,13 +408,14 @@ export function useSentFileComments(input: {
   isCode: boolean;
   /** The file's text as shown, and a key that changes with each read of it. */
   view: { text: string; key: string } | null;
-  setUnanchored: (ids: ReadonlySet<string>) => void;
+  /** The pane's Unanchored set takes what one reporter tried and could not place (unanchoredSet.ts). */
+  report: (found: UnanchoredReport) => void;
   /** No Resolve or Reopen (the pane takes no comments). */
   readOnly: boolean;
   /** Paint comments on the file shown (the viewer's `applySharedAnnotations`; it skips one already painted). */
   repaint: (annotations: Annotation[]) => void;
 }) {
-  const { sent, drafts, path, version, isCode, view, setUnanchored, readOnly, repaint } = input;
+  const { sent, drafts, path, version, isCode, view, report, readOnly, repaint } = input;
   const sentRecords = sent?.records;
   const fileRecords = useMemo(
     () => [...drafts, ...(sentRecords ?? NO_RECORDS)].filter((r) => r.path === path && r.version === version),
@@ -553,7 +557,7 @@ export function useSentFileComments(input: {
   const reportUnanchored = useCallback(
     (attempted: readonly string[], ids: Iterable<string>) => {
       const lost = new Set(ids);
-      setUnanchored(lost);
+      report({ attempted, unanchored: [...lost] });
       const { sent: now, sentIds: ofSent, viewKey } = latest.current;
       if (!now) return;
       if (reported.current.key !== viewKey) reported.current = { key: viewKey, ids: new Set() };
@@ -562,7 +566,7 @@ export function useSentFileComments(input: {
       for (const id of fresh) reported.current.ids.add(id);
       now.onUnanchoredReport({ attempted: fresh, unanchored: fresh.filter((id) => lost.has(id)) });
     },
-    [setUnanchored],
+    [report],
   );
 
   /** The person's Reply on a card here: under the card's comment or sub-thread (a reply's own: one list per comment); a failed save keeps the box's words. */

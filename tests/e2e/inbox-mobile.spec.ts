@@ -19,7 +19,7 @@
  * .local/proof/mobile/.
  */
 
-import { chromium, devices, expect, test, webkit, type Browser, type BrowserContext, type Page } from '@playwright/test';
+import { chromium, devices, expect, test, webkit, type Browser, type BrowserContext, type Page } from './inbox-test';
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { join, resolve } from 'node:path';
@@ -93,7 +93,7 @@ test.beforeAll(async () => {
   mkdirSync(join(billing, 'docs'));
   writeFileSync(join(billing, 'docs', 'retry-policy.md'), '# Retry policy\n\nFailed refunds are retried with exponential backoff, five times at most.\n');
   writeFileSync(join(billing, 'docs', 'on-call.md'), '# On-call\n\nThe on-call is paged once per refund, not once per attempt.\n');
-  // One agent session per thread: a session's unnamed messages join its own thread.
+  // One agent session per thread.
   const agents: SimAgent[] = [];
   const agent = async (name: string, host: string) => {
     const made = await SimAgent.connect({ binary, env, name, host });
@@ -396,8 +396,16 @@ for (const phone of [
       expect(await box.evaluate((el) => parseFloat(getComputedStyle(el).fontSize))).toBeGreaterThanOrEqual(16);
       await shot(page, '5-reply');
       expect(await sideways(page)).toEqual([]);
-      expect(await smallTargets(page, '.ib-pfoot .ib-btn')).toEqual([]);
-      await pane.locator('.ib-pfoot').getByRole('button', { name: 'Cancel' }).click();
+      // The box's Send is a round 36 px arrow that takes a 44 px tap (approval "inbox-phone-composer-picker"), still
+      // named "Send"; every other action in the foot is 44 px as drawn.
+      expect(await smallTargets(page, '.ib-pfoot .ib-btn:not([data-reply-send])')).toEqual([]);
+      const send = pane.locator('.ib-rbox [data-reply-send]');
+      await expect(send).toHaveAccessibleName('Send');
+      expect(await send.evaluate((el) => [el.getBoundingClientRect().width, el.getBoundingClientRect().height])).toEqual([36, 36]);
+      const sendHit = await shortHitAreas(page, '.ib-rbox [data-reply-send]');
+      expect(sendHit.measured).toBe(1);
+      expect(sendHit.short).toEqual([]);
+      await pane.locator('.ib-pfoot [data-reply-close]').click();
 
       // Back: the list, and the address of the list (the history is the stack it looks like).
       await back.click();
@@ -577,13 +585,13 @@ for (const phone of [
       await page.goto(`${world.url}#thread=${world.threads.stopped}`);
       const pane = page.locator('section.ib-pane');
       await expect(pane.getByRole('heading', { name: /Stripe 409/ })).toBeVisible();
-      // One of the two questions picked: on a phone the reply box's foot line ("1 question open") opens a sheet that
-      // offers Skip it for the other (approvals "inbox-explicit-skip", "inbox-reply-foot-phone").
+      // One of the two questions picked: on a phone the reply box's summary line ("1 question open", over its row) opens a
+      // sheet that offers Skip it for the other (approvals "inbox-explicit-skip", "inbox-reply-foot-phone", "inbox-reply-box").
       await pane.getByText('Retry with the same idempotency key').click();
       await pane.locator('.ib-pfoot').getByRole('button', { name: 'Edit draft' }).click();
-      const line = pane.locator('.ib-rfoot [data-foot-summary]');
+      const line = pane.locator('.ib-rbox [data-reply-line] [data-foot-summary]');
       await expect(line).toHaveText('1 question open');
-      const lineHit = await shortHitAreas(page, '.ib-rfoot [data-foot-summary]');
+      const lineHit = await shortHitAreas(page, '.ib-rbox [data-reply-line] [data-foot-summary]');
       expect(lineHit.measured).toBe(1);
       expect(lineHit.short).toEqual([]);
       await line.click();
@@ -594,7 +602,7 @@ for (const phone of [
       await sheet.getByRole('button', { name: 'Skip it' }).click();
       await expect(sheet.getByRole('button', { name: 'Keep open' })).toBeVisible();
       await sheet.getByRole('button', { name: 'Close' }).click();
-      await pane.locator('.ib-pfoot').getByRole('button', { name: 'Cancel' }).click();
+      await pane.locator('.ib-pfoot [data-reply-close]').click();
 
       // An open file: ui's toolstrip and the viewer's Global comment and Copy file.
       await page.goto(`${world.url}#thread=${world.threads.attach}`);
@@ -634,13 +642,37 @@ for (const phone of [
       await expect(pane.getByRole('heading', { name: /Install page/ })).toBeVisible();
       // A phone's Mark read leads the ⋯ sheet (approval "inbox-thread-header"); the bar has no read button.
       await expect(pane.locator('.ib-phead [data-mark-read]')).toHaveCount(0);
-      // Read is the body's read line (its Move back puts the thread back); the sheet has no pressed Read.
-      const readLine = pane.locator('[data-read-line]');
+      // A thread marked read draws no bar of its own (the owner, 2026-12-01): whether it stands read is the Inbox's
+      // own list row, and the way back is the ⋯ sheet's Mark unread (no Move back item).
+      const isRead = () =>
+        page.evaluate(async (id) => {
+          const model = (await (await fetch('/api/inbox/threads?archived=exclude&snoozed=exclude')).json()) as { sections: { threads: { thread_id: string; read_at?: string | null }[] }[] };
+          return model.sections.some((s) => s.threads.some((t) => t.thread_id === id && (t.read_at ?? null) !== null));
+        }, world.threads.holding);
       const markRead = async () => {
         await pane.locator('[data-thread-more]').click();
         await page.locator('[data-thread-menu] [data-thread-read-item]').click();
       };
-      const moveBack = () => readLine.locator('[data-move-back]').click();
+      // Mark unread ends the read and closes the open thread, as a mail app's does; the thread is opened again for
+      // the next step. The window closes it once its own reads after the write are back (App.tsx `markUnread`), which
+      // can be after the server's list already says unread: opened again before that close, the close would take it.
+      const backToTop = async () => {
+        await pane.locator('[data-thread-more]').click();
+        await expect(page.locator('[data-thread-menu]')).not.toContainText('Move back');
+        await page.locator('[data-thread-menu] [data-thread-unread-item]').click();
+        await expect(pane).toHaveCount(0);
+        await expect.poll(isRead).toBe(false);
+        await page.goto(`${world.url}#thread=${world.threads.holding}`);
+        await expect(pane.getByRole('heading', { name: /Install page/ })).toBeVisible();
+      };
+      // Undo is done once the live region says "Moved back." (Undo's toast is gone by then). The row
+      // alone proves nothing: an event's list read can show it moved back before the Undo ends, whose late close
+      // would then take the next Mark read's toast.
+      const live = page.locator('[data-inbox-live]');
+      const movedBack = async () => {
+        await expect.poll(isRead).toBe(false);
+        await expect(live).toHaveText('Moved back.');
+      };
       await markRead();
       const toast = page.locator('[data-inbox-toast]');
       await expect(toast).toBeVisible();
@@ -681,13 +713,14 @@ for (const phone of [
       expect(undoTarget).toBeGreaterThanOrEqual(44);
       expect(closeTarget).toEqual({ drawn: 24, target: 44 });
       expect(toastBox!.y + toastBox!.height).toBeLessThanOrEqual(footBox!.y);
-      // The thread's banner says the rest; Undo puts it back.
-      await expect(pane.locator('[data-read-line]')).toBeVisible();
+      // Read, with no bar in the thread; Undo puts it back.
+      await expect.poll(isRead).toBe(true);
+      await expect(pane).not.toContainText('It stays out of the top');
       await toast.getByRole('button', { name: 'Undo' }).click();
-      await expect(readLine).toHaveCount(0);
+      await movedBack();
 
       // With the reply box open the foot is much taller: the toast still sits above it.
-      await pane.locator('.ib-pfoot').getByRole('button', { name: /^(Reply|Edit draft)$/ }).click();
+      await pane.locator('.ib-pfoot').getByRole('button', { name: /^Reply$|Edit draft$/ }).click();
       await expect(pane.locator('.ib-pfoot textarea')).toBeVisible();
       await markRead();
       await expect(toast).toBeVisible();
@@ -696,24 +729,34 @@ for (const phone of [
       expect(tallToast!.y + tallToast!.height).toBeLessThanOrEqual(tallFoot!.y);
       await shot(page, '14b-toast-reply-open');
       await toast.getByRole('button', { name: 'Undo' }).click();
-      await expect(readLine).toHaveCount(0);
+      await movedBack();
 
       // Undo and the × are 8 px apart and their 44 px targets meet in the middle: a tap 2 px past the Undo pill
       // is still Undo (the thread moves back); one 6 px past it is the × (the toast goes, the thread stays read).
       const tapPast = async (px: number) => {
         await markRead();
-        await expect(readLine).toBeVisible();
+        await expect.poll(isRead).toBe(true);
         await expect(toast).toBeVisible();
+        // A raw tap does not wait for the toast to hold still, as a click does. The toast comes up over the foot as it
+        // was; the foot then loses the reply box's line for the question Mark read closed, and the toast drops to 8 px
+        // above it, which can be after the read lands. Tap where it rests.
+        const gap = () =>
+          page.evaluate(() => {
+            const foot = document.querySelector('section.ib-pane .ib-pfoot')!.getBoundingClientRect();
+            const box = document.querySelector('[data-inbox-toast]')!.getBoundingClientRect();
+            return Math.round(foot.top - box.bottom);
+          });
+        await expect.poll(gap).toBeGreaterThanOrEqual(0);
+        await expect.poll(gap).toBeLessThanOrEqual(12);
         const undoBox = (await toast.locator('[data-toast-undo]').boundingBox())!;
         await page.touchscreen.tap(undoBox.x + undoBox.width + px, undoBox.y + undoBox.height / 2);
       };
       await tapPast(2);
-      await expect(readLine).toHaveCount(0);
+      await movedBack();
       await tapPast(6);
       await expect(toast).toHaveCount(0);
-      await expect(readLine).toBeVisible();
-      await moveBack();
-      await expect(readLine).toHaveCount(0);
+      await expect.poll(isRead).toBe(true);
+      await backToTop();
 
       // Swipe it away with a finger (touch pointer events): a short drag springs back, one past 40% of its
       // width dismisses it, and its Undo goes with it (the thread stays read).
@@ -740,7 +783,7 @@ for (const phone of [
           return mid;
         }, distance);
       await markRead();
-      await expect(readLine).toBeVisible();
+      await expect.poll(isRead).toBe(true);
       await expect(toast).toBeVisible();
       const short = await swipe(60);
       expect(short.translate).toBe('60px');
@@ -752,11 +795,10 @@ for (const phone of [
       await swipe(Math.round(width * 0.55));
       await expect(toast).toHaveCount(0);
       await expect(page.locator('[data-toast-ghost]')).toHaveCount(0);
-      await expect(readLine).toBeVisible();
+      await expect.poll(isRead).toBe(true);
       // Back for the tests after this one.
       await page.emulateMedia({ reducedMotion: 'reduce' });
-      await moveBack();
-      await expect(readLine).toHaveCount(0);
+      await backToTop();
     });
 
     test('Settings fits the window', async () => {
@@ -838,19 +880,20 @@ for (const narrow of [
         await expect(page.locator('.ib-listcol')).toBeHidden();
         const [paneBox, mainBox] = await Promise.all([pane.boundingBox(), page.locator('.ib-main').boundingBox()]);
         expect(paneBox!.width).toBeGreaterThanOrEqual(480);
-        // The whole room the list had: .ib-main less its two 8 px gutters (the panes float on the ground).
-        expect(Math.abs(paneBox!.width - (mainBox!.width - 16))).toBeLessThan(2);
+        // The whole room the list had: .ib-main less its 4 px left gutter (the panes float on the ground; the last
+        // pane runs to the window's right edge).
+        expect(Math.abs(paneBox!.width - (mainBox!.width - 4))).toBeLessThan(2);
         await page.screenshot({ path: join(proofDir, `${tag}-2-thread.png`) });
         expect(await sideways(page)).toEqual([]);
         expect(await overlaps(page, '.ib-fline.ib-is-open', '.ib-mk, .ib-fl-nm, .ib-fl-meta, .ib-fl-tm')).toEqual([]);
         expect(await overlaps(page, '.ib-phead', '.ib-pback, .ib-readbtn, .ib-phsubj, .ib-ptool')).toEqual([]);
         expect(await cardFits(page)).toEqual([]);
-        // A pick: the foot gains "Draft · 1 pick" and the skip chip, and wraps rather than running past the pane.
+        // A pick: the foot gains Send and "Draft · 1 pick", and wraps rather than running past the pane.
         await pane.getByText('Retry with the same idempotency key').click();
-        await expect(pane.locator('.ib-pfoot .ib-skipchip')).toBeVisible();
+        await expect(pane.locator('.ib-pfoot [data-foot-status] [data-draft-foot]')).toBeVisible();
         const foot = await pane.locator('.ib-pfoot').evaluate((el) => {
           const box = el.getBoundingClientRect();
-          return [...el.querySelectorAll('button, .ib-skipchip')].filter((b) => b.getBoundingClientRect().width > 0).map((b) => b.getBoundingClientRect().right - box.right).filter((past) => past > 1);
+          return [...el.querySelectorAll('button, [data-foot-status]')].filter((b) => b.getBoundingClientRect().width > 0).map((b) => b.getBoundingClientRect().right - box.right).filter((past) => past > 1);
         });
         expect(foot).toEqual([]);
         // The desktop header, led by the way back (no phone header, no close beside it).
@@ -879,11 +922,15 @@ for (const narrow of [
         // Full screen is all the window can do here, so there is no Exit full screen: Back to the thread leads instead.
         await expect(view.getByRole('button', { name: /full screen/i })).toHaveCount(0);
         await expect(view.locator('[data-full-view-bar]')).toBeVisible();
-        // The comments drawer docks beside the page (not a phone): the page narrows.
+        // The comments panel floats over the page's right side (not a phone's sheet): the page keeps its width, and the
+        // panel sits inside the window, under the toolbar.
         await view.locator('[data-full-view-comments]').click();
         await expect(view.locator('.ib-apanel')).toBeVisible();
-        const [drawerBox, docBox] = await Promise.all([view.locator('.ib-apanel').boundingBox(), view.locator('.ib-docarea').boundingBox()]);
-        expect(docBox!.x + docBox!.width).toBeLessThanOrEqual(drawerBox!.x + 1);
+        const [drawerBox, docBox, barBox] = await Promise.all([view.locator('.ib-apanel').boundingBox(), view.locator('.ib-docarea').boundingBox(), view.locator('[data-full-view-bar]').boundingBox()]);
+        expect(docBox!.width).toBeGreaterThan(page.viewportSize()!.width - 2);
+        expect(drawerBox!.x).toBeGreaterThan(0);
+        expect(drawerBox!.x + drawerBox!.width).toBeLessThanOrEqual(page.viewportSize()!.width);
+        expect(drawerBox!.y).toBeGreaterThanOrEqual(barBox!.y + barBox!.height);
         await page.screenshot({ path: join(proofDir, `${tag}-3-file.png`) });
         expect(await sideways(page)).toEqual([]);
         expect(await overlaps(page, '[data-full-view-bar]', '.ib-fvb')).toEqual([]);
@@ -946,7 +993,7 @@ test.describe('a desktop window', () => {
     expect(await page.evaluate(() => window.location.hash)).toBe(`#thread=${world.threads.holding}`);
   });
 
-  test('a pick with a question left unanswered: the foot keeps Send and the skip chip whole at 1280 and 1440, by default and after Skip it (it ran past the pane in 0.28.16)', async ({ page }) => {
+  test('a pick with a question left unanswered: the foot keeps Send, the open questions and the draft status whole at 1280 and 1440, by default and after Skip it (it ran past the pane in 0.28.16)', async ({ page }) => {
     for (const width of [1280, 1440]) {
       await page.setViewportSize({ width, height: 900 });
       await page.goto(`${world.url}#thread=${world.threads.stopped}`);
@@ -956,24 +1003,23 @@ test.describe('a desktop window', () => {
       await expect(page.locator('.ib-listcol.ib-narrow')).toBeVisible();
       await pane.getByText('Retry with the same idempotency key').click();
       const foot = pane.locator('.ib-pfoot');
-      const chip = foot.locator('[data-skip-chip]');
       const send = foot.getByRole('button', { name: 'Send', exact: true });
-      // The default (approval "inbox-explicit-skip"): the other question stays open; Skip it is offered.
+      const questions = foot.locator('[data-open-questions]');
+      // The default (approval "inbox-explicit-skip"): the other question stays open; one count for it (approval
+      // "reply-bar-pairs"), and this Send's skip is the list's first row.
       await expect(send).toBeVisible();
-      await expect(chip).toHaveAttribute('data-skip-chip', 'keep');
-      await expect(chip).toContainText('1 question stays open');
-      const fits = async (toggle: ReturnType<typeof foot.getByRole>, label: string) => {
-        await expect(toggle).toBeVisible();
-        const [paneBox, footBox, sendBox, toggleBox, chipBox, notSent] = await Promise.all([
+      await expect(questions).toHaveAccessibleName('1 open question');
+      await expect(foot.locator('[data-skip-chip]')).toHaveCount(0);
+      const fits = async () => {
+        const [paneBox, footBox, sendBox, questionsBox, notSent] = await Promise.all([
           pane.boundingBox(),
           foot.boundingBox(),
           send.boundingBox(),
-          toggle.boundingBox(),
-          foot.locator('.ib-skipchip').boundingBox(),
+          questions.boundingBox(),
           foot.locator('[data-draft-foot]').boundingBox(),
         ]);
         const right = Math.min(paneBox!.x + paneBox!.width, width);
-        for (const [name, box] of [['Send', sendBox], [label, toggleBox], ['the skip chip', chipBox]] as const) {
+        for (const [name, box] of [['Send', sendBox], ['the open questions', questionsBox], ['the draft status', notSent]] as const) {
           expect(box!.x, `${name} at ${width}px`).toBeGreaterThanOrEqual(footBox!.x);
           expect(box!.x + box!.width, `${name} at ${width}px`).toBeLessThanOrEqual(right);
           expect(box!.y + box!.height, `${name} at ${width}px`).toBeLessThanOrEqual(footBox!.y + footBox!.height);
@@ -981,18 +1027,22 @@ test.describe('a desktop window', () => {
         // "Draft · 1 pick" stays one line ("Not sent" was once squeezed to two).
         expect(notSent!.height, `at ${width}px`).toBeLessThan(24);
       };
-      const skipIt = foot.getByRole('button', { name: 'Skip it' });
-      await fits(skipIt, 'Skip it');
-      // A tap on Skip it lands on it; the chip then says what the Send skips, and offers Keep open.
-      await skipIt.click();
-      await expect(chip).toHaveAttribute('data-skip-chip', 'skip');
-      await expect(chip).toContainText('1 question will be skipped');
-      const keep = foot.getByRole('button', { name: 'Keep open' });
-      await fits(keep, 'Keep open');
+      await fits();
+      // Skip it from the list: the button then says what the Send skips; the row offers Keep open.
+      await questions.click();
+      const row = page.locator('[data-open-questions-list] [data-open-questions-skip-row]');
+      await row.getByRole('menuitem', { name: /^Skip it/ }).click();
+      await expect(row).toHaveAttribute('data-open-questions-skip-row', 'skip');
+      await page.keyboard.press('Escape');
+      await expect(questions).toHaveText(/1 to skip/);
+      await fits();
       await page.screenshot({ path: join(proofDir, `desktop-${width}-foot.png`) });
       // Back to the default, for the next width.
-      await keep.click();
-      await expect(skipIt).toBeVisible();
+      await questions.click();
+      await row.getByRole('menuitem', { name: /^Keep open/ }).click();
+      await expect(row).toHaveAttribute('data-open-questions-skip-row', 'keep');
+      await page.keyboard.press('Escape');
+      await expect(questions).toHaveAccessibleName('1 open question');
     }
   });
 
@@ -1059,21 +1109,21 @@ test.describe('a desktop window', () => {
     await expect(rowOf(world.threads.stopped)).toBeFocused();
   });
 
-  test('an iPad on its side (1080 px) keeps the list beside a 444 px thread (the panes float in 8 px gutters)', async ({ page }) => {
+  test('an iPad on its side (1080 px) keeps the list beside a 456 px thread (a 4 px left gutter, an 8 px gap, none at the right edge)', async ({ page }) => {
     await page.setViewportSize({ width: 1080, height: 810 });
     await page.goto(`${world.url}#thread=${world.threads.stopped}`);
     const pane = page.locator('section.ib-pane');
     await expect(pane.getByRole('heading', { name: /Stripe 409/ })).toBeVisible();
     await expect(page.locator('.ib-listcol.ib-narrow')).toBeVisible();
-    expect(Math.round((await pane.boundingBox())!.width)).toBe(1080 - 232 - 380 - 3 * 8);
+    expect(Math.round((await pane.boundingBox())!.width)).toBe(1080 - 232 - 380 - 4 - 8);
     await expect(pane.getByRole('button', { name: 'Close the thread' })).toBeVisible();
     // Neither the thread nor a file stacks there.
     expect(await page.evaluate(() => document.querySelector('.pn-inbox')!.getAttribute('data-stack') ?? '')).not.toMatch(/thread|file/);
   });
 
   test('a window just wide enough keeps the list beside the thread, which keeps 480 px', async ({ page }) => {
-    // 232 + 380 + 480 and the panes' three 8 px gutters.
-    await page.setViewportSize({ width: 1116, height: 800 });
+    // 232 + 380 + 480, the panes' 4 px left gutter and their 8 px gap.
+    await page.setViewportSize({ width: 1104, height: 800 });
     await page.goto(`${world.url}#thread=${world.threads.stopped}`);
     const pane = page.locator('section.ib-pane');
     await expect(pane.getByRole('heading', { name: /Stripe 409/ })).toBeVisible();

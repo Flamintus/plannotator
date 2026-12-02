@@ -197,25 +197,6 @@ export function inboxCommentSendAddress(message: InboxCommentSendMessage): Inbox
 }
 
 /**
- * The message the person's words answer: the latest agent message, except in
- * a thread handed to another session (approval "inbox-tag-handoff"): then the
- * new owner's latest message after the hand-off, else the hand-off reply
- * itself (a reply to it is addressed as it is, to the new owner). So the
- * former owner writing again never takes the person's words back. With no
- * agent message, the thread's first. The window's Send and a comment send
- * read it alike.
- */
-export function inboxWordsMessage<M extends InboxCommentSendMessage>(messages: readonly M[]): M | undefined {
-  for (let index = messages.length - 1; index >= 0; index--) {
-    const handoff = messages[index]!;
-    if (handoff.author.kind !== "person" || !handoff.handoff || handoff.handoff.undone_at || !handoff.to) continue;
-    const owner = handoff.to.session;
-    return messages.slice(index + 1).filter((m) => m.author.kind === "agent" && m.author.session === owner).at(-1) ?? handoff;
-  }
-  return messages.filter((m) => m.author.kind === "agent").at(-1) ?? messages[0];
-}
-
-/**
  * Where the drafts of one press go, one group per agent session, as the
  * window's Send routes the comments it carries (packages/inbox/sendTargets.ts
  * `routeSendAnnotations`): a comment on an agent's message, and a reply or
