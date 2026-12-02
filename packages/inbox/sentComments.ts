@@ -232,7 +232,8 @@ export function messagesWithOpenThreads(
 interface ThreadFold {
   folded: Set<string>;
   hidden: string[][];
-  revealed: Set<number>;
+  /** How many of each run's messages show, counted from its newest end (thread/helpers.ts `FoldState`). */
+  shown: number[];
   kept?: ReadonlySet<string>;
 }
 
@@ -250,17 +251,24 @@ export function unfoldOpenThreads<F extends ThreadFold>(fold: F, open: ReadonlyS
   const keep = new Set(fresh.filter((id) => fold.folded.has(id)));
   if (keep.size === 0) return { ...fold, kept };
   const hidden: string[][] = [];
+  const shown: number[] = [];
   fold.hidden.forEach((run, index) => {
-    if (fold.revealed.has(index)) return;
+    // A run the person opened whole stays open; in a run opened partly, the messages shown stay shown.
+    const count = Math.min(fold.shown[index] ?? 0, run.length);
+    if (count === run.length) return;
+    const visible = new Set(run.slice(run.length - count));
     let part: string[] = [];
+    const cut = () => {
+      if (part.length === 0) return;
+      hidden.push(part);
+      shown.push(part.filter((id) => visible.has(id)).length);
+      part = [];
+    };
     for (const id of run) {
-      if (!keep.has(id)) part.push(id);
-      else if (part.length > 0) {
-        hidden.push(part);
-        part = [];
-      }
+      if (keep.has(id)) cut();
+      else part.push(id);
     }
-    if (part.length > 0) hidden.push(part);
+    cut();
   });
-  return { ...fold, folded: new Set([...fold.folded].filter((id) => !keep.has(id))), hidden, revealed: new Set<number>(), kept };
+  return { ...fold, folded: new Set([...fold.folded].filter((id) => !keep.has(id))), hidden, shown, kept };
 }

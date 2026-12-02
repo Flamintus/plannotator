@@ -27,8 +27,12 @@
 
 import { createHash } from "node:crypto";
 import { constants, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync, type Stats } from "node:fs";
-import { open, type FileHandle } from "node:fs/promises";
-import { basename, isAbsolute, join, resolve } from "node:path";
+import { lstat, open, readFile, realpath, type FileHandle } from "node:fs/promises";
+import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
+import { getPlannotatorDataDir } from "../data-dir";
+import { inboxOwnSecretRefusal } from "./own-secrets";
+import { isShapeProjectPath } from "@plannotator/core/shape";
+import { isNetworkPath } from "./network-paths";
 import {
   INBOX_VIEW_MAX_BYTES,
   inboxAttachmentId,
@@ -36,6 +40,7 @@ import {
   inboxAttachmentNameRefusal,
   isInboxTextKind,
   readInboxAttachmentKind,
+  readInboxDiagramId,
   type InboxAttachment,
   type InboxAttachmentKind,
   type InboxAttachmentState,
@@ -44,6 +49,7 @@ import {
 import { isLfsPointer, readImageDimensions, sniffImageContentType } from "../review-image";
 import { InboxError } from "./schema";
 import { readMp4VideoMetadata, sniffInboxVideo, type InboxVideoMetadata } from "./video";
+import { audioDurationMsFromHead, inboxAudioServedType, OGG_TAIL_BYTES, oggDurationMs, sniffInboxAudio } from "./audio";
 
 export const BLOBS_DIR = "blobs";
 
@@ -100,13 +106,16 @@ export interface InboxAttachmentKindDecision {
  * read from the bytes: an image by its magic bytes (the extension is
  * ignored, so an HTML page named `.svg` is not an image), a PDF by `%PDF-`,
  * a film by its container (`sniffInboxVideo`, after the image check so an
- * AVIF stays an image), UTF-8 text with no NUL as `code`, and anything else
- * as `file`. A text kind over INBOX_VIEW_MAX_BYTES is a `file` (a download),
- * since the window reads text whole: this is not a limit on what attaches.
+ * AVIF stays an image), a recording by its container (`sniffInboxAudio`,
+ * audio.ts), UTF-8 text with no NUL as `code`, and anything else as `file`.
+ * A text kind over INBOX_VIEW_MAX_BYTES is a `file` (a download), since the
+ * window reads text whole: this is not a limit on what attaches.
  *
  * `video` is what the header walk read from an MP4/MOV (readMp4VideoMetadata):
  * its length and frame size are recorded, and a file whose tracks hold no
- * video (audio named `.mp4`) stays a `file`.
+ * video (audio named `.mp4`) is a recording (`audio`, `audio/mp4`). A
+ * recording's length is the walk's (M4A), the tail's (Ogg) or its head's
+ * (WAV, FLAC, MP3).
  */
 export function decideInboxAttachmentKind(name: string, head: Uint8Array, isText: boolean, size = 0, video?: InboxVideoMetadata | null): InboxAttachmentKindDecision {
   const byName = inboxAttachmentKind(name);
@@ -119,7 +128,8 @@ export function decideInboxAttachmentKind(name: string, head: Uint8Array, isText
   }
   if (isPdfHead(head)) return { kind: "pdf", media_type: "application/pdf" };
   const film = sniffInboxVideo(head);
-  if (film && (!video || video.hasVideoTrack)) {
+  const sound = sniffInboxAudio(head);
+  if (film && !sound && (!video || video.hasVideoTrack)) {
     return {
       kind: "video",
       media_type: film,
@@ -127,14 +137,36 @@ export function decideInboxAttachmentKind(name: string, head: Uint8Array, isText
       ...(film !== "video/webm" && video?.width && video.height ? { width: video.width, height: video.height } : {}),
     };
   }
+  // A recording; or an MP4/MOV whose tracks hold no video (audio named `.mp4`).
+  const recording = sound ?? (film === "video/mp4" || film === "video/quicktime" ? "audio/mp4" : null);
+  if (recording) {
+    const duration = video?.duration_ms ?? audioDurationMsFromHead(head, size, recording);
+    return { kind: "audio", media_type: recording, ...(duration ? { duration_ms: duration } : {}) };
+  }
   if (isText && fitsView) return { kind: "code" };
   return { kind: "file" };
 }
 
-/** An MP4/MOV's header read through a file handle (a few small reads; the film itself is never read). */
+/**
+ * An MP4/MOV's or M4A's header read through a file handle (a few small reads;
+ * the film itself is never read), and an Ogg recording's length from its last
+ * page (one read of the file's tail).
+ */
 export async function readInboxVideoMetadata(handle: FileHandle, size: number, head: Uint8Array): Promise<InboxVideoMetadata | null> {
   const film = sniffInboxVideo(head);
-  if (film !== "video/mp4" && film !== "video/quicktime") return null;
+  const sound = sniffInboxAudio(head);
+  if (sound === "audio/ogg") {
+    try {
+      const at = Math.max(0, size - OGG_TAIL_BYTES);
+      const tail = Buffer.alloc(size - at);
+      const { bytesRead } = await handle.read(tail, 0, tail.length, at);
+      const duration = oggDurationMs(head, tail.subarray(0, bytesRead));
+      return { hasVideoTrack: false, ...(duration ? { duration_ms: duration } : {}) };
+    } catch {
+      return null;
+    }
+  }
+  if (film !== "video/mp4" && film !== "video/quicktime" && sound !== "audio/mp4") return null;
   try {
     return await readMp4VideoMetadata(async (position, length) => {
       const buffer = Buffer.alloc(Math.max(0, Math.min(length, size - position)));
@@ -158,9 +190,10 @@ interface Scan {
  * Read a file handle from its start to its end in 1 MiB chunks, yielding to
  * the event loop between them: the sha256, the size, the first
  * INBOX_ATTACHMENT_HEAD_BYTES and whether it is UTF-8 text with no NUL.
- * `sink` sees every chunk (the send path copies them to a blob).
+ * `sink` sees every chunk (the send path copies them to a blob; so does the
+ * capture of a sound or video a message's text plays, inline-media-capture.ts).
  */
-async function scanHandle(handle: FileHandle, sink?: (chunk: Buffer) => Promise<void>): Promise<Scan> {
+export async function scanHandle(handle: FileHandle, sink?: (chunk: Buffer) => Promise<void>): Promise<Scan> {
   const hash = createHash("sha256");
   const decoder = new TextDecoder("utf-8", { fatal: true });
   const headParts: Buffer[] = [];
@@ -201,11 +234,13 @@ async function scanHandle(handle: FileHandle, sink?: (chunk: Buffer) => Promise<
   return { sha256: hash.digest("hex"), size, head: Buffer.concat(headParts), text };
 }
 
-/** A file's sha256, size, first bytes and whether it is UTF-8 text with no NUL (one async pass, never whole in memory). */
-export async function scanInboxFile(path: string): Promise<{ sha256: string; size: number; head: Buffer; text: boolean }> {
+/** Scan a file in chunks, then seek for any media metadata outside its first bytes. */
+export async function scanInboxFile(path: string): Promise<Scan & { video: InboxVideoMetadata | null }> {
   const handle = await open(path, OPEN_FLAGS);
   try {
-    return await scanHandle(handle);
+    const scan = await scanHandle(handle);
+    const video = await readInboxVideoMetadata(handle, scan.size, scan.head);
+    return { ...scan, video };
   } finally {
     await handle.close().catch(() => {});
   }
@@ -259,6 +294,22 @@ export function sweepStaleInboxSendTemps(inboxDirPath: string, now = Date.now())
   }
 }
 
+/** Identify successive sends from their saved bytes, even if the working file is renamed or replaced later. */
+export async function sentDiagramIdentity(kind: InboxAttachmentKind, size: number, blob: string, head?: Buffer, stat?: Stats): Promise<Pick<InboxAttachment, "diagram_id" | "diagram_file_id">> {
+  if (kind !== "plannotator-diagram" || size > INBOX_VIEW_MAX_BYTES) return {};
+  try {
+    const bytes = head?.length === size ? head : await readFile(blob);
+    const id = readInboxDiagramId(JSON.parse(bytes.toString("utf8")).id);
+    if (!id) return {};
+    // A new file may reuse an inode. Include its creation time, and fall back to the path on filesystems without it.
+    if (!stat?.ino || !(stat.birthtimeMs > 0)) return { diagram_id: id };
+    const file = createHash("sha256").update(JSON.stringify([stat.dev, stat.ino, stat.birthtimeMs])).digest("hex");
+    return { diagram_id: id, diagram_file_id: file };
+  } catch {
+    return {};
+  }
+}
+
 /**
  * Record the files an agent attached: each path absolute (anywhere the agent
  * can read) or relative to `base` (the agent's project_path), resolved to its
@@ -267,8 +318,21 @@ export function sweepStaleInboxSendTemps(inboxDirPath: string, now = Date.now())
  * stream through the hash into a temp blob, so a file of any size is taken
  * without holding it in memory or blocking other requests.
  */
-export async function recordInboxAttachments(inboxDirPath: string, paths: readonly unknown[], options: { base: string; at: string }): Promise<InboxAttachment[]> {
+/** The copy went past `maxBytes` (recordInboxAttachments). */
+const TOO_BIG = new Error("past the bound");
+
+/**
+ * `maxBytes`: a file past `bytes` as it is copied is refused with `refusal()` and nothing of the send is kept (a held
+ * answer's file for another computer, whose `uploads` route takes only so much).
+ */
+export async function recordInboxAttachments(
+  inboxDirPath: string,
+  paths: readonly unknown[],
+  options: { base: string; at: string; maxBytes?: { bytes: number; refusal: () => Error } },
+): Promise<InboxAttachment[]> {
   const checked: { named: string; real: string; stat: Stats; field: string }[] = [];
+  // This store's data folder, and the one this process uses (the same one but in tests).
+  const guarded = [dirname(inboxDirPath), getPlannotatorDataDir()];
   paths.forEach((value, index) => {
     const field = `attachments[${index}]`;
     const refuse = (message: string): never => {
@@ -286,6 +350,9 @@ export async function recordInboxAttachments(inboxDirPath: string, paths: readon
     }
     const realRefusal = inboxAttachmentNameRefusal(real);
     if (realRefusal) refuse(`${basename(named)} resolves to ${basename(real)}: ${realRefusal}`);
+    // The Inbox's own keys (own-secrets.ts), as named and where it leads, for every agent.
+    const ownKey = inboxOwnSecretRefusal(named, guarded) ?? inboxOwnSecretRefusal(real, guarded);
+    if (ownKey) refuse(`${basename(named)}: ${ownKey}`);
     let stat: Stats;
     try {
       stat = statSync(real);
@@ -329,7 +396,11 @@ export async function recordInboxAttachments(inboxDirPath: string, paths: readon
       if (!opened.isFile() || opened.dev !== stat.dev || opened.ino !== stat.ino) refuse(`${named}: changed while it was read.`);
       out = await open(temp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o600);
       const target = out;
+      let copied = 0;
       const scan = await scanHandle(handle, async (chunk) => {
+        copied += chunk.length;
+        // A file that grew past the bound since it was looked at: never copied whole.
+        if (options.maxBytes && copied > options.maxBytes.bytes) throw TOO_BIG;
         let written = 0;
         while (written < chunk.length) written += (await target.write(chunk, written, chunk.length - written)).bytesWritten;
       });
@@ -343,6 +414,10 @@ export async function recordInboxAttachments(inboxDirPath: string, paths: readon
       } catch {
         // Never written.
       }
+      if (error === TOO_BIG && options.maxBytes) {
+        dropTemps();
+        throw options.maxBytes.refusal();
+      }
       return refuse(`${named}: could not be read.`);
     } finally {
       await handle.close().catch(() => {});
@@ -350,7 +425,8 @@ export async function recordInboxAttachments(inboxDirPath: string, paths: readon
     }
   }
 
-  return read.map(({ named, real, scan, stat, temp, video }) => {
+  const attachments: InboxAttachment[] = [];
+  for (const { named, real, scan, stat, temp, video } of read) {
     const path = inboxBlobPath(inboxDirPath, scan.sha256);
     if (existsSync(path)) unlinkSync(temp);
     else renameSync(temp, path);
@@ -361,6 +437,7 @@ export async function recordInboxAttachments(inboxDirPath: string, paths: readon
       named_path: named === real ? null : named,
       name: basename(real),
       kind: decided.kind,
+      ...await sentDiagramIdentity(decided.kind, scan.size, path, scan.head, stat),
       sent_sha256: scan.sha256,
       size: scan.size,
       sent_at: options.at,
@@ -371,8 +448,9 @@ export async function recordInboxAttachments(inboxDirPath: string, paths: readon
     } satisfies InboxAttachment;
     // The file was just read whole: listing the thread needs no second read.
     primeCurrentInfo(attachment, stat, { ok: true, sha256: scan.sha256, size: scan.size, mtime: stat.mtime.toISOString() });
-    return attachment;
-  });
+    attachments.push(attachment);
+  }
+  return attachments;
 }
 
 export type CurrentCheck = { ok: true; stat: Stats } | { ok: false; unavailable: InboxAttachmentUnavailable };
@@ -384,12 +462,11 @@ const changedType = (message: string): { ok: false; unavailable: InboxAttachment
 });
 
 /**
- * The one check before the current file is read, for every route that reads
- * it (the window's and, through it, the phone's door): the recorded realpath
- * still leads to itself, the named symlink still points there, it is a
- * regular file, and its name is not of the dotenv family. Exported for the
- * routes that hand the file to something other than a read: the new-tab
- * page and the "Open in" launcher (packages/server/inbox-open-in.ts).
+ * The one check before the current file is read: the recorded realpath still
+ * leads to itself, the named symlink still points there, it is a regular file,
+ * and its name is not of the dotenv family. The routes use `checkCurrentAsync`,
+ * the same check off the event loop; this synchronous form is its reference
+ * (attachments.test.ts holds the two to the same answers).
  */
 export function checkCurrent(attachment: InboxAttachment): CurrentCheck {
   let real: string;
@@ -414,10 +491,38 @@ export function checkCurrent(attachment: InboxAttachment): CurrentCheck {
   } catch {
     return missing(`${attachment.name} is no longer on disk.`);
   }
+  return checkedStat(attachment, stat);
+}
+
+/** The check's last part, on the file's own stat: a regular file, its name not of the dotenv family. */
+function checkedStat(attachment: InboxAttachment, stat: Stats): CurrentCheck {
   if (!stat.isFile()) return changedType(`${attachment.path} is no longer a regular file.`);
   const refusal = inboxAttachmentNameRefusal(attachment.path);
   if (refusal) return changedType(refusal);
   return { ok: true, stat };
+}
+
+/**
+ * `checkCurrent` off the event loop: the same three reads (the path's realpath, the named path's, the path's
+ * lstat), made at once, judged in the same order with the same answers. Every route that reads the file or hands
+ * it on (the listing, the reads and opens, the new-tab page, the launch check) uses it, so a thread with hundreds
+ * of files lists them without stopping the Inbox for each.
+ */
+export async function checkCurrentAsync(attachment: InboxAttachment): Promise<CurrentCheck> {
+  const settle = <T>(read: Promise<T>): Promise<{ ok: true; value: T } | { ok: false }> => read.then((value) => ({ ok: true as const, value }), () => ({ ok: false as const }));
+  const [real, target, stat] = await Promise.all([
+    settle(realpath(attachment.path)),
+    attachment.named_path ? settle(realpath(attachment.named_path)) : null,
+    settle(lstat(attachment.path)),
+  ]);
+  if (!real.ok) return missing(`${attachment.name} is no longer on disk.`);
+  if (real.value !== attachment.path) return changedType(`${attachment.path} now leads somewhere else (${real.value}).`);
+  if (attachment.named_path && target) {
+    if (!target.ok) return missing(`${attachment.named_path} is no longer on disk.`);
+    if (target.value !== attachment.path) return changedType(`${attachment.named_path} now points somewhere else (${target.value}).`);
+  }
+  if (!stat.ok) return missing(`${attachment.name} is no longer on disk.`);
+  return checkedStat(attachment, stat.value);
 }
 
 /**
@@ -435,14 +540,151 @@ export function checkCurrent(attachment: InboxAttachment): CurrentCheck {
  * or a plain text format, so a swapped-in file still opens by that extension.
  */
 export async function checkInboxAttachmentForLaunch(inboxDirPath: string, attachment: InboxAttachment): Promise<CurrentCheck> {
-  const check = checkCurrent(attachment);
+  const check = await checkCurrentAsync(attachment);
   if (!check.ok) return check;
   const kind = readInboxAttachmentKind(attachment.kind);
-  if (kind !== "image" && kind !== "pdf" && kind !== "video") return check;
+  if (kind !== "image" && kind !== "pdf" && kind !== "video" && kind !== "audio") return check;
   const opened = await openInboxAttachmentVersion(inboxDirPath, attachment, "current");
   if (!opened.ok) return { ok: false, unavailable: { code: opened.code, message: opened.message } };
   await opened.handle.close().catch(() => {});
   return check;
+}
+
+/** What a file in a project is, for "Open in" on a reference to it. */
+/** One place a referenced file may be: a folder and the path from it. */
+export interface InboxProjectFilePlace {
+  root: string;
+  relative: string;
+}
+
+export type InboxProjectFile = { ok: true; path: string; kind: InboxAttachmentKind } | { ok: false; code: "missing" | "refused" };
+
+/**
+ * A file a reference names, relative to a project (a review's diff headers), for "Open in":
+ * the attachment rules with the project in place of a record. The name is a plain project path, the file's realpath
+ * stays inside the root (a symlink out of it is refused), it is a regular file, and neither its own name nor its
+ * target's is of the dotenv family. The kind comes from its name and first bytes, as a send decides it, so the same
+ * per-kind policy applies. The first root holding the file wins (two clones of one repository).
+ */
+export async function checkInboxProjectFile(places: readonly InboxProjectFilePlace[]): Promise<InboxProjectFile> {
+  let refused = false;
+  for (const { root, relative } of places) {
+    if (!isShapeProjectPath(relative) || inboxAttachmentNameRefusal(relative)) {
+      refused = true;
+      continue;
+    }
+    let real: string;
+    let realRoot: string;
+    try {
+      realRoot = realpathSync(root);
+      real = realpathSync(join(realRoot, relative));
+    } catch {
+      continue;
+    }
+    if (!real.startsWith(realRoot.endsWith(sep) ? realRoot : realRoot + sep) || inboxAttachmentNameRefusal(real)) {
+      refused = true;
+      continue;
+    }
+    let handle: FileHandle;
+    try {
+      handle = await open(real, OPEN_FLAGS);
+    } catch {
+      continue;
+    }
+    try {
+      const stat = await handle.stat();
+      if (!stat.isFile()) continue;
+      const head = await readHead(handle);
+      const decision = decideInboxAttachmentKind(basename(real), head, isTextHead(head), stat.size);
+      return { ok: true, path: real, kind: decision.kind };
+    } catch {
+      continue;
+    } finally {
+      await handle.close().catch(() => {});
+    }
+  }
+  return { ok: false, code: refused ? "refused" : "missing" };
+}
+
+export type InboxReadableFile =
+  | { ok: true; path: string; kind: InboxAttachmentKind; size: number; handle?: FileHandle }
+  | { ok: false; code: "missing" | "refused" };
+
+/**
+ * A file a message names, wherever it is on this computer (approval "inbox-file-refs-open-viewer": no project
+ * boundary). Each candidate is an absolute path, tried in order; the first regular file wins.
+ *
+ * - A path that reaches another computer when touched (`isNetworkPath`: UNC, a macOS mount-on-touch folder) is
+ *   refused as written, before anything touches it, and the realpath is never a blocking call.
+ * - A dotenv-family name, or a path `refused` takes (a secret: SSH keys, credential stores), is refused as named and
+ *   again at its realpath, before anything is read, so a symlink to a secret is refused too.
+ * - Once open, the realpath is asked again and must name the same file (`dev` and `ino`): a folder swapped for a link
+ *   between the check and the open is refused. A hard link to a secret has a path of its own and is not told apart.
+ * - `keep`: the open handle comes back with the answer, so the caller reads the very file that was checked (it closes it).
+ *
+ * The kind comes from its name and first bytes, as a send decides it (a text file past the view cap is a `file`).
+ */
+export async function checkInboxReadableFile(
+  candidates: readonly string[],
+  refused: (path: string) => boolean,
+  options: { keep?: boolean; platform?: NodeJS.Platform } = {},
+): Promise<InboxReadableFile> {
+  const platform = options.platform ?? process.platform;
+  let refusedAny = false;
+  for (const named of candidates) {
+    if (!isAbsolute(named) || /[\u0000-\u001f\u007f]/.test(named)) continue;
+    if (isNetworkPath(named, platform) || inboxAttachmentNameRefusal(named) || inboxOwnSecretRefusal(named) || refused(named)) {
+      refusedAny = true;
+      continue;
+    }
+    let real: string;
+    try {
+      real = await realpath(named);
+    } catch {
+      continue;
+    }
+    if (isNetworkPath(real, platform) || inboxAttachmentNameRefusal(real) || inboxOwnSecretRefusal(real) || refused(real)) {
+      refusedAny = true;
+      continue;
+    }
+    let handle: FileHandle;
+    try {
+      handle = await open(real, OPEN_FLAGS);
+    } catch {
+      continue;
+    }
+    let kept = false;
+    try {
+      const stat = await handle.stat();
+      if (!stat.isFile()) continue;
+      const again = await realpath(real).catch(() => null);
+      const there = again === real ? await lstat(real).catch(() => null) : null;
+      if (!there || there.dev !== stat.dev || there.ino !== stat.ino) {
+        refusedAny = true;
+        continue;
+      }
+      const head = await readHead(handle);
+      const decision = decideInboxAttachmentKind(basename(real), head, isTextHead(head), stat.size);
+      kept = options.keep === true;
+      return { ok: true, path: real, kind: decision.kind, size: stat.size, ...(kept ? { handle } : {}) };
+    } catch {
+      continue;
+    } finally {
+      if (!kept) await handle.close().catch(() => {});
+    }
+  }
+  return { ok: false, code: refusedAny ? "refused" : "missing" };
+}
+
+/** Whether a file's first bytes read as text: no NUL, and UTF-8 (a character cut at the end of the head is fine). */
+function isTextHead(head: Uint8Array): boolean {
+  if (head.includes(0)) return false;
+  try {
+    new TextDecoder("utf-8", { fatal: true }).decode(head, { stream: true });
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /** Whether a file's first bytes still read as the kind it was sent as (an image stays an image, a PDF a PDF). */
@@ -451,6 +693,7 @@ function headMatchesKind(attachment: InboxAttachment, head: Uint8Array): string 
   if (kind === "image" && (isLfsPointer(head) || !sniffImageContentType(head))) return `${attachment.name} is no longer an image.`;
   if (kind === "pdf" && !isPdfHead(head)) return `${attachment.name} is no longer a PDF.`;
   if (kind === "video" && !sniffInboxVideo(head)) return `${attachment.name} is no longer a video.`;
+  if (kind === "audio" && !inboxAudioServedType(head)) return `${attachment.name} is no longer a recording.`;
   return null;
 }
 
@@ -460,7 +703,7 @@ function headMatchesKind(attachment: InboxAttachment, head: Uint8Array): string 
  * swap in between, a FIFO or a device is refused without being read.
  */
 async function openCurrent(attachment: InboxAttachment): Promise<{ ok: true; handle: FileHandle; stat: Stats } | { ok: false; unavailable: InboxAttachmentUnavailable }> {
-  const check = checkCurrent(attachment);
+  const check = await checkCurrentAsync(attachment);
   if (!check.ok) return check;
   let handle: FileHandle;
   try {
@@ -515,7 +758,7 @@ function primeCurrentInfo(attachment: InboxAttachment, stat: Stats, result: Curr
  * so a growing log is not re-read on every listing.
  */
 export async function inboxAttachmentCurrentInfo(attachment: InboxAttachment, options: { hash?: "always" | "small" } = {}): Promise<CurrentResult> {
-  const check = checkCurrent(attachment);
+  const check = await checkCurrentAsync(attachment);
   if (!check.ok) return check;
   const key = cacheKey(attachment, check.stat);
   const cached = currentInfoCache.get(attachment.path);

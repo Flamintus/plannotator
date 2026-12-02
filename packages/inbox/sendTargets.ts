@@ -2,7 +2,8 @@
  * The replies one Send makes (pure, for the tests): the agent messages it
  * answers, and which reply each waiting annotation rides.
  */
-import { inboxActionInDraft, type InboxAnnotationRecord, type InboxMessageWire, type InboxThread } from '@plannotator/core/inbox-types';
+import { parseDiagramAnchor } from '@plannotator/core/diagram-anchor';
+import { inboxActionInDraft, inboxTookOverReply, inboxWordsMessage, type InboxAnnotationRecord, type InboxMessageWire, type InboxThread } from '@plannotator/core/inbox-types';
 
 /**
  * One reply of a Send: the message it answers, its picks and the questions it
@@ -20,12 +21,13 @@ export interface SendTarget {
 
 /**
  * Where each waiting annotation goes (review of #1997): a comment on an agent
- * message's text goes to the session that wrote that message. One whose
+ * message's text or attached native diagram goes to the session that wrote that message. One whose
  * message the last reply already reaches (that message, or one its session
  * wrote) rides the last reply with the words, the file and the guide
  * comments; any other rides a reply to its own message, which joins the
  * targets in thread order when it is not one already (a comment never goes
- * to two replies). Returns the targets and the annotations each carries,
+ * to two replies). A note on the person's own message (approval "inbox-annotate-own-and-questions") rides
+ * the last reply, with the words: it is about what they said, not an agent's message. Returns the targets and the annotations each carries,
  * keyed by the message the reply answers.
  */
 export function routeSendAnnotations(
@@ -39,8 +41,9 @@ export function routeSendAnnotations(
   const put = (id: string, record: InboxAnnotationRecord) => carried.set(id, [...(carried.get(id) ?? []), record]);
   const extra: SendTarget[] = [];
   for (const record of records) {
-    const message = record.message ? thread.messages.find((m) => m.id === record.message_id) : undefined;
-    if (!message || message.id === last.message.id || sameSession(message, last.message)) {
+    const aboutSender = !!record.message || parseDiagramAnchor(record.annotation.diagramAnchor)?.family === 'plannotator-diagram';
+    const message = aboutSender ? thread.messages.find((m) => m.id === record.message_id) : undefined;
+    if (!message || message.author.kind !== 'agent' || message.id === last.message.id || sameSession(message, last.message)) {
       put(last.message.id, record);
       continue;
     }
@@ -57,6 +60,15 @@ export function routeSendAnnotations(
   const order = new Map(thread.messages.map((m, index) => [m.id, index]));
   const before = [...targets.slice(0, -1), ...extra].sort((a, b) => (order.get(a.message.id) ?? 0) - (order.get(b.message.id) ?? 0));
   return { targets: [...before, last], carried };
+}
+
+/** An annotation for an earlier author can leave the default words recipient with an empty reply. */
+export function routeReplyContents(thread: InboxThread, plain: readonly SendTarget[], records: readonly InboxAnnotationRecord[], hasWordsOrUploads: boolean) {
+  const routed = routeSendAnnotations(thread, plain, records);
+  const targets = routed.targets.filter(({ message, questions, skip, actions }, index, all) =>
+    routed.carried.has(message.id) || questions.length > 0 || skip.length > 0 || actions.length > 0 ||
+    (hasWordsOrUploads && index === all.length - 1));
+  return { targets, carried: routed.carried };
 }
 
 /** Two agent messages one session wrote (a message with no session matches none). */
@@ -114,28 +126,36 @@ export function sendTargetsOf(thread: InboxThread, skip: ReadonlySet<string> = n
 }
 
 /**
- * The message the person's words answer: the latest agent message, except
- * in a thread handed to another session (approval "inbox-tag-handoff"): then
- * the new owner's latest message after the hand-off, else the hand-off reply
- * itself (a reply to it is addressed as it is, to the new owner). So the
- * former owner writing again never takes the person's words back.
+ * The person's reply that holds the thread now because a session that ended was replaced (`took_over`, set by the
+ * server), while no agent has written since: that session's latest reply, so moving it or aiming the next one follows.
+ * Null otherwise: a reply aimed elsewhere while the asker is live never takes over.
+ */
+export function tookOverReply(thread: InboxThread): InboxMessageWire | null {
+  return inboxTookOverReply(thread.messages);
+}
+
+/**
+ * The message the person's words answer: the latest agent message (passing
+ * over a script's post, `inboxSessionlessSend`, below), except
+ * when a session took over from one that ended (`tookOverReply`: that reply,
+ * addressed as it is, until an agent writes), and in a thread handed to
+ * another session (approval "inbox-tag-handoff"): then the new owner's latest
+ * message after the hand-off, else the hand-off reply itself (a reply to it is
+ * addressed as it is, to the new owner). So the former owner writing again
+ * never takes the person's words back. One rule with Grid's Nudge (core
+ * inbox-words-target.ts `inboxWordsMessage`), so a nudge goes where these
+ * words would.
  */
 export function wordsMessage(thread: InboxThread): InboxMessageWire {
-  let handedAt = -1;
-  for (let index = thread.messages.length - 1; index >= 0; index--) {
-    const m = thread.messages[index]!;
-    if (m.author.kind === 'person' && m.handoff && !m.handoff.undone_at && m.to) {
-      handedAt = index;
-      break;
-    }
-  }
-  if (handedAt >= 0) {
-    const handoff = thread.messages[handedAt]!;
-    const owner = handoff.to!.session;
-    const after = thread.messages.slice(handedAt + 1).filter((m) => m.author.kind === 'agent' && m.author.session === owner);
-    return after.at(-1) ?? handoff;
-  }
-  return thread.messages.filter((m) => m.author.kind === 'agent').at(-1) ?? thread.messages[0]!;
+  // A permission prompt's question (launch, `perm:…`) takes only its own answer: the words go to the agent itself.
+  // An agent's routine change line is a note, not its words: the person's words go past it. A script's post does
+  // not steal the thread (`inboxWordsDefault`, the same rule as the asking session's).
+  return inboxWordsMessage(thread.messages, answersItself)!;
+}
+
+/** A message whose questions or action items the person answered in the draft (a saved pick, a Done). */
+export function answersItself(m: InboxMessageWire): boolean {
+  return (m.questions ?? []).some((q) => q.state === 'picked') || (m.actions ?? []).some((a) => inboxActionInDraft(a));
 }
 
 /** The reply a message's questions ride: its session's, or its own when it has none. */

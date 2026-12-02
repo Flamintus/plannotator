@@ -34,7 +34,7 @@
  * a folder for the pictures (default .local/proof/skill-list).
  */
 
-import { devices, expect, test, webkit, type Browser, type Page } from '@playwright/test';
+import { devices, expect, test, webkit, type Browser, type Page } from './inbox-test';
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
@@ -78,10 +78,11 @@ test.beforeAll(async () => {
   mkdirSync(shotsDir, { recursive: true });
   const root = inboxScratch('plannotator-inbox-skill-list-');
   const dataDir = join(root, 'data');
-  mkdirSync(dataDir);
+  mkdirSync(dataDir, { recursive: true });
   markTourDecided(dataDir);
   const env = {
     PATH: process.env.PATH ?? '',
+    HOME: root,
     PLANNOTATOR_DATA_DIR: dataDir,
     PLANNOTATOR_BROWSER: NO_BROWSER,
     NO_BROWSER,
@@ -151,7 +152,7 @@ async function openReply(page: Page, thread = world.thread) {
   await page.goto(`${world.url}#thread=${thread}`);
   const pane = page.locator('section.ib-pane');
   const box = pane.locator('.ib-pfoot textarea').first();
-  const open = pane.locator('.ib-pfoot').getByRole('button', { name: /^(Reply|Edit draft)$/ });
+  const open = pane.locator('.ib-pfoot').getByRole('button', { name: /^Reply$|Edit draft$/ });
   await expect(box.or(open).first()).toBeVisible();
   await expect(async () => {
     if (!(await box.isVisible())) await open.click({ timeout: 2_000 });
@@ -257,7 +258,7 @@ test('257 px left (iPhone 15, keyboard 403): one match shows whole, so do 84', a
   await typeAtEnd(page, field, 'Yea. ', '/');
   await shot(page, 'iphone-tight-all');
   await expectWhole(page, 'all skills');
-  // Escape closes the list, not the box (with a query typed: a bare `/` leaves Escape to the box, as before).
+  // Escape closes the list, not the box (with a query typed here; a bare `/` too: pickerEscapeFirst.test.tsx).
   await field.pressSequentially('b', { delay: 20 });
   await expect(page.locator('[data-skill-menu]')).toHaveCount(1);
   await field.press('Escape');

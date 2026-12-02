@@ -28,7 +28,7 @@ import type {
   InboxQuestion,
   InboxSectionId,
 } from '@plannotator/core/inbox-types';
-import { INBOX_SECTIONS, readInboxAttachmentKind } from '@plannotator/core/inbox-types';
+import { INBOX_LOCAL_SECTIONS, readInboxAttachmentKind } from '@plannotator/core/inbox-types';
 import { derivePersonThreadSubject, suggestPersonThreadName } from '@plannotator/core/inbox-questions';
 import type { QuestionAnswer } from '@plannotator/core/question-block';
 import { tourAssetLoaded, tourAssetUrl } from './assets';
@@ -758,7 +758,7 @@ export interface TourDegraded {
  * joined them (approval "inbox-snooze-announce", 2026-11-02): new users never get its one-time dialog, so the tour names it.
  */
 export const TOUR_ALSO_ITEMS: { mark: string; title: string; text: string }[] = [
-  { mark: '📌', title: 'Pin a thread', text: 'to keep it at the top of the sidebar.' },
+  { mark: '⭐', title: 'Star a thread', text: 'to keep it at the top of the sidebar.' },
   { mark: '⏰', title: 'Snooze', text: 'puts a thread away until later, and brings it back on time.' },
   { mark: '👍', title: 'Looks good', text: 'tells an agent in one click when there’s nothing to add.' },
   { mark: '↻', title: 'Re-ask', text: 'gathers an agent’s open questions into one fresh message.' },
@@ -1197,7 +1197,8 @@ export function tourSections(fixture: TourFixture, state: TourState, now: Date =
     const section: InboxSectionId = state.sent ? (state.arrived > 0 ? 'new' : 'sent') : state.warmSent && !state.warmArrived ? 'sent' : 'waiting';
     add(section, row(fixture, a, state, section, now));
   }
-  return INBOX_SECTIONS.map((s) => ({ id: s.id, label: s.label, threads: placed[s.id] ?? [] }));
+  // The tour's list is this Inbox's: no Tagged you.
+  return INBOX_LOCAL_SECTIONS.map((s) => ({ id: s.id, label: s.label, threads: placed[s.id] ?? [] }));
 }
 
 /** The sidebar's count for the tour project: threads waiting on the person. */

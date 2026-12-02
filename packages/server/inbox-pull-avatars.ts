@@ -3,10 +3,14 @@
  * always the author's picture). The window's CSP stays `img-src 'self' data: blob:`: it never loads a remote image
  * itself. The Inbox fetches the picture and serves it from its own origin.
  *
- * What is fetched: only the avatar URL the forge's own answer gave for an author of a PR in the current list
- * (`allow`), never a URL or login the page names. A login the last list did not return is refused before anything
- * runs.
- * - https only; at most 3 redirects, each https. The URL's host must be public (as the favicons check it) unless it
+ * What is fetched: only the avatar URL the forge's own answer gave for an author of a PR in the current list, or for
+ * a reviewer or commenter the details of such a PR named (`allow`), never a URL or login the page names. A login none
+ * of those returned is refused before anything runs.
+ * - Only from the PR's own forge (`isForgeAvatarUrl`, @plannotator/shared/forge-avatar-host): never a third party such
+ *   as Gravatar (the owner, 2026-12-01). Any other picture is not fetched (`third_party`), and the initial shows; one
+ *   kept on disk from before is not served either.
+ * - https only; at most 3 redirects, each https and on the forge's own hosts again. The URL's host must be public (as
+ *   the favicons check it) unless it
  *   is the forge host itself (a GitHub Enterprise or self-managed GitLab on a private network serves its own), on
  *   the forge's own port (the avatar URL's when the forge returned one on its name, else 443).
  * - One deadline for the whole fetch (4 s); at most 256 KB a picture.
@@ -24,10 +28,11 @@ import { mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { readdir, readFile, rm, stat } from "node:fs/promises";
 import { lookup as dnsLookup } from "node:dns/promises";
 import { join } from "node:path";
+import { isForgeAvatarUrl } from "@plannotator/shared/forge-avatar-host";
 import { sniffImageContentType } from "@plannotator/shared/review-image";
 import { isPublicName, readCapped } from "./inbox-card-favicons";
 
-export type PullAvatarMiss = "unknown" | "not_https" | "not_public" | "redirect" | "status" | "not_image" | "too_big" | "timeout" | "unavailable";
+export type PullAvatarMiss = "unknown" | "not_https" | "third_party" | "not_public" | "redirect" | "status" | "not_image" | "too_big" | "timeout" | "unavailable";
 export type PullAvatarResult = { ok: true; type: string; body: Uint8Array<ArrayBuffer> } | { ok: false; miss: PullAvatarMiss };
 
 export interface PullAvatarOptions {
@@ -70,6 +75,21 @@ export interface PullAvatars {
 }
 
 const LOOPBACK = new Set(["127.0.0.1", "localhost"]);
+/** The largest a face is drawn, at twice the pixels. */
+const PICTURE_PX = 96;
+
+/**
+ * GitHub's avatar URLs answer the whole upload unless they name a size, and an upload can run past the size cap (a real
+ * one was 527 KB), which left a face as its initial; GraphQL's `avatarUrl(size: 48)` is soft on a 2x screen. So
+ * github.com's picture host and an Enterprise server's `/avatars/` are always asked at `s=96`, whatever size the URL
+ * named; anything else is left as the forge gave it.
+ */
+function sizeForAFace(url: URL): void {
+  const github = url.hostname === "avatars.githubusercontent.com" || url.hostname.startsWith("avatars.") || url.pathname.startsWith("/avatars/");
+  if (!github) return;
+  url.searchParams.delete("size");
+  url.searchParams.set("s", String(PICTURE_PX));
+}
 
 const keyOf = (host: string, login: string) => `${host.toLowerCase()}\n${login.toLowerCase()}`;
 
@@ -99,6 +119,8 @@ export function createPullAvatars(options: PullAvatarOptions): PullAvatars {
   const sandbox = !!(options.env ?? process.env).PLANNOTATOR_TEST_SANDBOX;
   /** https, or (the test sandbox only) http on this computer's loopback; never credentials in the URL. */
   const fetchable = (url: URL) => !url.username && !url.password && (url.protocol === "https:" || (sandbox && url.protocol === "http:" && LOOPBACK.has(url.hostname)));
+  /** On the PR's own forge (or, the test sandbox only, its loopback stand-in): nothing else is ever asked. */
+  const ownForge = (url: URL, host: string) => (sandbox && url.protocol === "http:" && LOOPBACK.has(url.hostname)) || isForgeAvatarUrl(url, host);
 
   const fileOf = (key: string) => join(options.dir, createHash("sha256").update(key).digest("hex").slice(0, 32));
 
@@ -202,6 +224,7 @@ export function createPullAvatars(options: PullAvatarOptions): PullAvatars {
       return { ok: false, miss: "not_https" };
     }
     if (!fetchable(url)) return { ok: false, miss: "not_https" };
+    sizeForAFace(url);
     // The forge's own origin: its name (the list's host, which carries no port) on the port of the avatar URL the forge
     // itself returned when that URL is on its name (a self-managed forge on :8443 serves its avatars there), else 443.
     const named = forgeOrigin(host);
@@ -232,6 +255,7 @@ export function createPullAvatars(options: PullAvatarOptions): PullAvatars {
             return { ok: false, miss: "redirect" };
           }
           if (!fetchable(next)) return { ok: false, miss: "redirect" };
+          if (!ownForge(next, host)) return { ok: false, miss: "third_party" };
           url = next;
           continue;
         }
@@ -283,7 +307,14 @@ export function createPullAvatars(options: PullAvatarOptions): PullAvatars {
       const key = keyOf(host, login);
       const url = urls.get(key);
       if (!url) return { ok: false, miss: "unknown" };
-      const disk = readDisk(key);
+      // A picture off the forge's own hosts is neither fetched nor served (not even one an older Inbox kept).
+      const parsed = URL.canParse(url) ? new URL(url) : null;
+      if (!parsed || !fetchable(parsed)) return { ok: false, miss: "not_https" };
+      if (!ownForge(parsed, host)) return { ok: false, miss: "third_party" };
+      // A kept picture counts only when it came from the forge's own hosts too: one an older Inbox fetched elsewhere is
+      // treated as absent (left on disk; the next good fetch replaces it).
+      const kept = readDisk(key);
+      const disk = kept && URL.canParse(kept.url) && ownForge(new URL(kept.url), host) ? kept : null;
       // The same picture, read within the day: no fetch.
       if (disk && disk.url === url && now() - disk.at < freshMs) return { ok: true, type: disk.type, body: disk.body };
       const missed = misses.get(key);

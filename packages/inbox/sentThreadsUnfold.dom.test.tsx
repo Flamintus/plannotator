@@ -213,7 +213,7 @@ test.skipIf(!hasDom)('switch on: an earlier message whose thread is resolved, no
   await until(() => el.querySelector('[data-middle-fold]') !== null, 'the folded run');
   await settle();
   expect(articleOf(el, commented)).toBeNull();
-  expect(el.querySelector('[data-middle-fold]')!.textContent).toContain('3 earlier messages');
+  expect(el.querySelector('[data-middle-fold]')!.textContent).toContain('Show 3 earlier');
 }, 30_000);
 
 test.skipIf(!hasDom)('switch off: the message with the comment folds behind "N earlier messages" as before', async () => {
@@ -223,6 +223,6 @@ test.skipIf(!hasDom)('switch off: the message with the comment folds behind "N e
   await until(() => el.querySelector('[data-middle-fold]') !== null, 'the folded run');
   await settle();
   expect(articleOf(el, commented)).toBeNull();
-  expect(el.querySelector('[data-middle-fold]')!.textContent).toContain('3 earlier messages');
+  expect(el.querySelector('[data-middle-fold]')!.textContent).toContain('Show 3 earlier');
   expect(el.querySelector('[data-sent-comments]')).toBeNull();
 }, 30_000);

@@ -26,11 +26,12 @@
  * Build the binary first (see inbox.spec.ts), then `bun run test:e2e:inbox`.
  * Shots and the video go to PLANNOTATOR_TOUR_SHOTS (default .local/proof/tour).
  */
-import { devices, expect, test, webkit, type Browser, type BrowserContext, type Page } from '@playwright/test';
+import { devices, expect, test, webkit, type Browser, type BrowserContext, type Page } from './inbox-test';
 import { spawnSync } from 'node:child_process';
 import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { NO_BROWSER } from '../helpers/no-browser';
+import { savedConfig } from '../helpers/saved-config';
 import { SimAgent, scratchProject } from '../../scripts/inbox-sim';
 import { inboxScratch, rememberInboxOf, removeInboxScratch } from './inbox-scratch';
 
@@ -57,6 +58,7 @@ function startWorld(name: string): World {
     // The test sandbox: no agent CLI is looked up at all, not even the ChatGPT or Codex app's own on macOS.
     PLANNOTATOR_TEST_SANDBOX: root,
     HOME: home,
+    NO_ANON_PING: '1',
     PLANNOTATOR_DATA_DIR: dataDir,
     PLANNOTATOR_BROWSER: NO_BROWSER,
     NO_BROWSER,
@@ -85,10 +87,7 @@ async function agentWrites(w: World, body: string, subject: string): Promise<str
   }
 }
 
-function config(w: World): Record<string, any> {
-  const file = join(w.dataDir, 'config.json');
-  return existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : {};
-}
+const config = (w: World): Record<string, any> => savedConfig(w.dataDir);
 
 /** The person's list as the server holds it, without what moves on its own. */
 async function ownList(w: World): Promise<string> {
@@ -344,7 +343,7 @@ async function walk(page: Page, to: number, options: WalkOptions = {}): Promise<
   await at('4-box');
   await keep('[data-comment-popover] textarea');
   await shot('04-comment');
-  await page.locator('[data-comment-popover] button', { hasText: 'Save' }).click();
+  await page.locator('[data-comment-popover]').getByRole('button', { name: 'Comment', exact: true }).click();
   await at('5');
   await shot('05-file-tile');
   if (to === 5) return;
@@ -356,7 +355,7 @@ async function walk(page: Page, to: number, options: WalkOptions = {}): Promise<
   await at('5-box');
   await keep('[data-comment-popover] textarea');
   await shot('05-comment');
-  await page.locator('[data-comment-popover] button', { hasText: 'Save' }).click();
+  await page.locator('[data-comment-popover]').getByRole('button', { name: 'Comment', exact: true }).click();
   await at('6');
   await shot('06-reply');
   if (to === 6) return;
@@ -802,7 +801,8 @@ test('an iPhone in WebKit, "Press Send": the pick leaves the keyboard down, and 
       // The pick: focus on To, never on the message, so nothing raises a keyboard.
       await expect(page.locator('[data-compose] [data-compose-to]')).toBeFocused();
       await expect(field).not.toBeFocused();
-      expect(await sendFree(), `${width}: Send is free with the keyboard down`).toBe(true);
+      // To's sheet takes about a quarter of a second to leave the bottom of the screen, where Send is.
+      await expect.poll(sendFree, { message: `${width}: Send is free with the keyboard down` }).toBe(true);
       await expect(coach(page)).toBeVisible();
 
       // A tap on the message raises it all the same: the card gives way, Send and Exit stay.
@@ -885,7 +885,7 @@ test('reduced motion: no pulse, a shorter replay; a stacked window: the thread c
   await expect(coach(page)).toHaveAttribute('data-tour-coach', '4');
   await selectWords(page, '[data-tour-message="ask"] .ib-body', PHRASE);
   await page.locator(toolbarComment).first().click();
-  await page.locator('[data-comment-popover] button', { hasText: 'Save' }).click();
+  await page.locator('[data-comment-popover]').getByRole('button', { name: 'Comment', exact: true }).click();
   await expect(coach(page)).toHaveAttribute('data-tour-coach', '5');
   await page.locator('[data-tour-thread] .ib-attachments:not(.ib-hatts-tiles) [data-attachment-name="EVALUATION.md"]').click();
   // Stacked: the file covers the thread.
@@ -893,7 +893,7 @@ test('reduced motion: no pulse, a shorter replay; a stacked window: the thread c
   await shoot(page, 'stacked-05-file', ['light']);
   await selectWords(page, '[data-attachment-pane] .ib-docscroll', EV_LINE);
   await page.locator(toolbarComment).first().click();
-  await page.locator('[data-comment-popover] button', { hasText: 'Save' }).click();
+  await page.locator('[data-comment-popover]').getByRole('button', { name: 'Comment', exact: true }).click();
   await expect(coach(page)).toHaveAttribute('data-tour-coach', '6');
   await page.locator('[data-tour-reply]').filter({ visible: true }).first().click();
   const sent = Date.now();

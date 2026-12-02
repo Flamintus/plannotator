@@ -1,4 +1,6 @@
 import { describe, expect, test } from 'bun:test'
+import { RUN_EVENT, RUN_MATCHER } from './early-run'
+import { PromptDropped, submitOrThrow } from './host'
 import { COMMANDS, INBOX_COMMAND } from './launch'
 import { PLAN_TOOL } from './plan'
 import { register } from './register'
@@ -49,19 +51,84 @@ describe('no classic hook for the session name', () => {
 // classic.PermissionRequest hook was skipped" for every event the hook is
 // selected for. Unmatched, that was the first permission prompt of any tool in
 // every session. Matched on ExitPlanMode, the engine selects it for plan
-// approvals alone, which the approval record plan.ts writes answers.
+// approvals alone, which the approval record plan.ts writes answers; the one
+// other is matched on Bash, for the removal prompts the
+// CLAUDE_CODE_EVEN_MORE_DANGEROUSLY_SKIP_PERMISSIONS variable waives
+// (skip-rm-prompts.ts).
 describe('classic.PermissionRequest registration', () => {
-  test('is matched on ExitPlanMode alone', () => {
+  test('is matched on ExitPlanMode and on Bash, never on every tool', () => {
     const hooks = registrations().filter((hook) => hook.event === 'classic.PermissionRequest')
 
-    expect(hooks).toHaveLength(1)
-    expect(hooks[0]?.matcher).toEqual({ tool_name: PLAN_TOOL })
+    expect(hooks.map((hook) => hook.matcher)).toEqual([{ tool_name: PLAN_TOOL }, { tool_name: 'Bash' }])
     expect(PLAN_TOOL).toBe('ExitPlanMode')
   })
 
   test('no classic.* glob or wildcard hook selects other tools\' permission prompts', () => {
-    const events = registrations().map((hook) => hook.event)
+    const hooks = registrations()
 
-    expect(events.filter((event) => event === '*' || event.endsWith('.*') || event.startsWith('!'))).toEqual([])
+    // One glob: the run hook's `tool.*`, matched on Bash and the mod's tool (as in v0.29.8); none on classic.*.
+    expect(hooks.filter((hook) => hook.event === '*' || hook.event.startsWith('!') || hook.event.endsWith('*'))).toEqual([{ event: 'tool.*', matcher: RUN_MATCHER }])
+  })
+})
+
+// #3915: from Claude Code 2.1.329 the engine raises `tool.run` only for a hook
+// registered by that name, and Claude Code before 2.1.326 refuses a whole
+// module that names it. So the mod names no `tool.run` and loads on 2.1.287+;
+// the companion plugin (apps/hook-run) holds the one by-name hook. The engine
+// also reads a module's source and refuses it unless on()'s event is a string
+// literal (a constant like RUN_EVENT made 2.1.330 refuse the module).
+describe('tool.run registration', () => {
+  test('the mod: no tool.run hook, and the source names none', async () => {
+    expect(registrations().filter((hook) => hook.event === 'tool.run')).toHaveLength(0)
+    expect(RUN_EVENT).toBe('tool.run')
+    const source = await Bun.file(new URL('./register.ts', import.meta.url)).text()
+    expect(source).not.toMatch(/\bon\(\s*['"`]tool\.run['"`]/)
+    expect(source).not.toMatch(/\bon\(\s*RUN_EVENT\b/)
+  })
+
+  test('the companion: one hook, by name, as a string literal and a function literal', async () => {
+    const source = await Bun.file(new URL('../../../hook-run/hooks/register.ts', import.meta.url)).text()
+
+    expect(source.match(/\bon\(/g)).toHaveLength(1)
+    expect(source.match(/\bon\(\s*'tool\.run'\s*,\s*\{[^}]*\}\s*,\s*async \(\$/g)).toHaveLength(1)
+    // Self-contained: the harness loads its `register` as an inline plugin, and the engine reads each file a module imports.
+    expect(source).not.toMatch(/^\s*import\s/m)
+  })
+})
+
+// The owner's report: Claude Code's `$.prompt.submit` RESOLVES `{ drop: <reason> }` for a prompt it refuses
+// (after the person stopped the session, until someone types). Read as a turn that started, an Inbox reply was
+// marked delivered and never went in. register.ts's `submit` is `submitOrThrow(() => $.prompt.submit({ text }))`.
+describe("the submit adapter reads $.prompt.submit's answer", () => {
+  const STOPPED = 'the session was stopped and nobody has sent input since'
+
+  test('a drop rejects with PromptDropped, carrying the reason, whatever the reason', async () => {
+    for (const reason of [STOPPED, 'plugin input is held', '']) {
+      const error = await submitOrThrow(async () => ({ drop: reason })).catch((caught: unknown) => caught)
+
+      expect(error).toBeInstanceOf(PromptDropped)
+      expect((error as PromptDropped).reason).toBe(reason)
+    }
+  })
+
+  test('a drop that is not a string is a refusal too, with no words of its own', async () => {
+    for (const drop of [true, { reason: 'held' }, 1]) {
+      const error = await submitOrThrow(async () => ({ drop })).catch((caught: unknown) => caught)
+
+      expect(error).toBeInstanceOf(PromptDropped)
+      expect((error as PromptDropped).reason).toBe('')
+    }
+  })
+
+  test('a prompt that went in resolves, whatever the engine answered with', async () => {
+    for (const answer of [undefined, null, {}, { text: 'x' }, { drop: undefined }, { drop: null }, { drop: false }]) await expect(submitOrThrow(async () => answer)).resolves.toBeUndefined()
+  })
+
+  test('a real failure keeps its own error', async () => {
+    const failure = new Error('$.prompt.submit takes text alone')
+    const error = await submitOrThrow(async () => Promise.reject(failure)).catch((caught: unknown) => caught)
+
+    expect(error).toBe(failure)
+    expect(error).not.toBeInstanceOf(PromptDropped)
   })
 })
