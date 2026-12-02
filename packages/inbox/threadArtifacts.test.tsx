@@ -21,6 +21,7 @@ import { request } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { PHONE_QUERY } from './phone';
+import { expectFocusOn } from '../../tests/helpers/focus';
 
 const hasDom = typeof document !== 'undefined';
 const { InboxApp } = (hasDom ? await import('./App') : {}) as typeof import('./App');
@@ -185,12 +186,11 @@ test.skipIf(!hasDom)('the header: an Artifacts button with the count, icons at t
   const glyph = expand.querySelector('svg')?.getAttribute('data-icon');
   expect(glyph).toBe(expand.getAttribute('aria-label') === 'Expand all messages' ? 'unfold' : 'fold');
   const head = el.querySelector('section.ib-pane .ib-phead')!;
-  // The thread's full-screen button and its hairline lead (approval "inbox-files-tabs", amendment 2026-10-30, B).
-  const order = [...head.querySelectorAll('[data-full-in], [data-artifacts-button], [data-expand-all], [data-thread-more], .ib-vsep, [aria-label="Close the thread"]')].map((n) =>
-    n.hasAttribute('data-full-in') ? 'full' : n.hasAttribute('data-artifacts-button') ? 'artifacts' : n.hasAttribute('data-expand-all') ? 'expand' : n.hasAttribute('data-thread-more') ? 'more' : n.classList.contains('ib-vsep') ? '|' : 'close',
+  const order = [...head.querySelectorAll('[data-artifacts-button], [data-expand-all], [data-thread-more], .ib-vsep, [aria-label="Close the thread"]')].map((n) =>
+    n.hasAttribute('data-artifacts-button') ? 'artifacts' : n.hasAttribute('data-expand-all') ? 'expand' : n.hasAttribute('data-thread-more') ? 'more' : n.classList.contains('ib-vsep') ? '|' : 'close',
   );
   // Archive is in the ⋯ menu now, not the header.
-  expect(order).toEqual(['full', '|', 'artifacts', 'expand', 'more', '|', 'close']);
+  expect(order).toEqual(['artifacts', 'expand', 'more', '|', 'close']);
   // A thread with no artifact has no button.
   act(() => root?.unmount());
   host?.remove();
@@ -210,8 +210,8 @@ test.skipIf(!hasDom)('the button swaps the messages for the grid, newest first; 
   expect(button(el)!.getAttribute('aria-pressed')).toBe('true');
   expect(messagesBody(el).hidden).toBe(true);
   expect(el.querySelector<HTMLElement>('section.ib-pane > .ib-pfoot')!.hidden).toBe(true);
-  expect(document.activeElement).toBe(view(el)!.querySelector('h2'));
-  expect(el.querySelector('[data-artifacts-summary]')!.textContent).toBe('7 from 5 messages · newest first');
+  expectFocusOn(view(el)!.querySelector('h2'), "the grid's heading");
+  expect(el.querySelector('[data-artifacts-switch-one]')!.textContent).toBe('Artifacts7');
   const guideTitle = 'Guided review: Token refresh';
   expect(tileNames(el)).toEqual(['flow.sql', guideTitle, 'after.png', 'traces.zip', 'sketch.png', 'before.png', 'spec.md']);
   // The tile's words: who sent it, "in text", a download.
@@ -256,12 +256,12 @@ test.skipIf(!hasDom)('Escape, the pressed button and Back to the thread return t
     });
     expect(event.defaultPrevented).toBe(false);
   }
-  expect(document.activeElement).toBe(heading);
+  expectFocusOn(heading, "the grid's heading");
   press('Escape', heading);
   await until(() => view(el) === null, 'the messages back');
   expect(window.location.hash).toBe(`#thread=${ids.artifacts.thread}`);
   expect(messagesBody(el).hidden).toBe(false);
-  expect(document.activeElement).toBe(button(el));
+  expectFocusOn(button(el), 'the Artifacts button');
   act(() => button(el)!.click());
   await until(() => view(el) !== null, 'the grid again');
   act(() => button(el)!.click());
@@ -270,7 +270,7 @@ test.skipIf(!hasDom)('Escape, the pressed button and Back to the thread return t
   await until(() => view(el) !== null, 'the grid a third time');
   act(() => el.querySelector<HTMLButtonElement>('[data-artifacts-back]')!.click());
   await until(() => view(el) === null, 'Back to the thread');
-  expect(document.activeElement).toBe(button(el));
+  expectFocusOn(button(el), 'the Artifacts button');
   // With the grid gone, Escape closes the thread as before.
   press('Escape', document.body);
   await until(() => el.querySelector('section.ib-pane') === null, 'the thread closed');

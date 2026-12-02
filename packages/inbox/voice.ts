@@ -6,13 +6,14 @@
  * so a mic deep in a thread needs no props; and `useVoiceSession`, one composer's dictation. A host calls the hook,
  * passes the result to `InboxComposerField` and `VoiceFoot`, and keeps Send off while `busy`.
  */
-import { useEffect, useMemo, useState, useSyncExternalStore } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import type { InboxVoiceSettings, InboxVoiceStatus } from '@plannotator/core/inbox-types';
 import { inboxApi } from './api';
 import { debugNote } from './debugLog';
 import { useTouchScreen } from './phone';
 import { microphoneUsable, microphoneWillPrompt, openVoiceRecorder } from './voiceRecorder';
-import { createVoiceSession, type VoiceDeps, type VoiceSession, type VoiceView } from './voiceSession';
+import { createVoiceSession, type VoiceDeps, type VoiceLate, type VoiceSession, type VoiceView } from './voiceSession';
+import { isImeCompositionKey } from '@plannotator/ui/utils/commentSubmitKey';
 
 /** How soon a computer that was not ready may be asked again without a person's press. */
 const RECHECK_MS = 30_000;
@@ -130,22 +131,38 @@ export interface VoiceHandle {
   busy: boolean;
 }
 
-export function useVoiceSession(): VoiceHandle {
-  const [session] = useState(() => createVoiceSession(browserDeps));
+/**
+ * `ownsEscape` false: Esc stays with what covers the box (its status is out of sight, so it cannot be what Esc means).
+ * `late`: a take being transcribed outlives its field, and this takes its words (voiceSession.ts `attach`). It can run
+ * after this host is gone, with the last one it was given, and is told the `key` the take's session was made for.
+ * `key`: another key is another session, so a take never moves to the next one's field (a thread's box, thread by
+ * thread). The old one's take, or one whose host goes, is stopped rather than dropped: what was said is transcribed
+ * into `late`.
+ */
+export function useVoiceSession(ownsEscape = true, late?: (outcome: VoiceLate, key?: string) => void, key?: string): VoiceHandle {
+  const lateRef = useRef(late);
+  lateRef.current = late;
+  const make = () => ({ key, session: createVoiceSession(browserDeps, late && ((outcome) => lateRef.current?.(outcome, key))) });
+  const [made, remake] = useState(make);
+  const current = made.key === key ? made : make();
+  if (current !== made) remake(current);
+  const session = current.session;
+  // A layout cleanup, so it runs before the field's own detach (a passive one), which would drop a take still recording.
+  useLayoutEffect(() => (key === undefined ? undefined : () => session.stop()), [session, key]);
   const view = useSyncExternalStore(session.subscribe, session.view, session.view);
   const busy = view.phase !== 'idle';
   // Esc belongs to the voice control only while it is running, and this press only cancels: it does not also close
   // the box or the dialog. A plain capture listener, so no shortcut registry entry, as approved.
   useEffect(() => {
-    if (!busy) return;
+    if (!busy || !ownsEscape) return;
     const onKey = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape' || event.isComposing) return;
+      if (event.key !== 'Escape' || isImeCompositionKey(event)) return;
       event.preventDefault();
       event.stopPropagation();
       session.cancel();
     };
     window.addEventListener('keydown', onKey, true);
     return () => window.removeEventListener('keydown', onKey, true);
-  }, [busy, session]);
+  }, [busy, ownsEscape, session]);
   return useMemo(() => ({ session, view, busy }), [session, view, busy]);
 }

@@ -42,11 +42,15 @@ import { delimiter, join } from 'node:path';
  */
 export const AGENT_CLIS = [
   // The Inbox's agents, the review engines and uninstall.
-  'claude', 'codex', 'gemini', 'opencode', 'opencode2', 'pi', 'omp', 'amp', 'cline', 'cursor', 'cursor-agent', 'agent', 'devin', 'kiro-cli', 'copilot', 'droid', 'code', 'qwen', 'dsh',
+  'claude', 'codex', 'gemini', 'opencode', 'opencode2', 'pi', 'omp', 'amp', 'cline', 'cursor', 'cursor-agent', 'agent', 'devin', 'kiro-cli', 'copilot', 'droid', 'code', 'qwen', 'dsh', 'muse',
   // The agent terminal's built-in agents not listed above.
   'openclaude', 'autohand', 'agy', 'aider', 'goose', 'kilo', 'crush', 'auggie', 'codebuff', 'command-code', 'cn', 'kimi', 'vibe', 'qwen-code', 'rovo', 'hermes', 'openclaw', 'grok',
   // Not an agent: claude-swap, which every Inbox window reads usage through, and which goes to the Keychain.
   'cswap',
+  // Not an agent: T3 Code's command, through which the Inbox puts a reply into a T3 thread.
+  't3',
+  // Not an agent: Orca's command (`orca-ide` on Linux), through which the Inbox starts and reaches a chat in Orca.
+  'orca', 'orca-ide',
 ] as const;
 
 /** Marks the runner's PATH as already guarded (the folder), so a second config load adds nothing. */

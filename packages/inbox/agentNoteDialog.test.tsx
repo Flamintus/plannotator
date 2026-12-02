@@ -1,7 +1,9 @@
 /**
  * The one-time agent-note dialog (components/AgentNoteDialog.tsx; the
- * approved "inbox-agent-note-dialog" design, Checklist with the band at the
- * top): one row per agent asked about, all ticked, Claude Code like the rest;
+ * approved "inbox-agent-note-dialog" design, Checklist; since
+ * "inbox-agent-note-auto" the window opens it only for agents whose note is
+ * not written by itself, and its band is the line above the list,
+ * connectLine.test.tsx): one row per agent asked about, all ticked, Claude Code like the rest;
  * one agent has no checkbox; the primary names who it adds to and never
  * refuses; results in the same rows with Try again; Not now, Escape and
  * "Don't add a note" answer for these agents only and write nothing. The
@@ -12,8 +14,9 @@
 import { afterEach, expect, test } from 'bun:test';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import type { InboxAgentRow, InboxAgentsModel, InboxConnectReport } from '@plannotator/core/inbox-types';
+import type { InboxAgentRow, InboxAgentsModel, InboxNoteAgentId } from '@plannotator/core/inbox-types';
 import { sized, tooltipOf } from './testing/tooltip';
+import { expectFocusOn } from '../../tests/helpers/focus';
 
 const hasDom = typeof document !== 'undefined';
 const { AgentNoteDialog } = (hasDom ? await import('./components/AgentNoteDialog') : {}) as typeof import('./components/AgentNoteDialog');
@@ -52,19 +55,6 @@ const OPENCODE = row('opencode', 'OpenCode', { path: '~/.config/opencode/AGENTS.
 // Cursor keeps its rules in the app: nothing is written; its note is copied by hand.
 const CURSOR = row('cursor', 'Cursor', { state: 'manual', reason: "Cursor keeps its rules in the app: copy the note into Customize → Rules yourself. Plannotator can't see, update or remove that copy." });
 
-const REPORT: InboxConnectReport = {
-  at: '2026-10-13T00:00:00.000Z',
-  first: true,
-  added: ['codex', 'gemini'],
-  already: [],
-  failed: [],
-  foreign: [],
-  manual: ['pi'],
-  manual_why: [{ agent: 'pi', why: 'Pi before 0.99 has no `pi mcp`' }],
-  unfinished: [],
-  claude_code: true,
-};
-
 function model(over: Partial<InboxAgentsModel> = {}): InboxAgentsModel {
   return { agents: [CLAUDE, CODEX, GEMINI], last_report: null, connecting: false, connect_env_off: false, tool_env: null, notes_offered: true, notes_asked: [], note_text: NOTE, ...over };
 }
@@ -80,20 +70,19 @@ function recordFetch(answer: (path: string, body: Record<string, unknown>) => un
   }) as typeof fetch;
 }
 
-function mount(rows: InboxAgentRow[], report: InboxConnectReport | null = null) {
+function mount(rows: InboxAgentRow[], noteTexts?: Partial<Record<InboxNoteAgentId, string>>) {
   host = document.createElement('div');
   host.className = 'pn-inbox';
   document.body.appendChild(host);
-  const seen = { closed: 0, settings: 0, models: [] as InboxAgentsModel[] };
+  const seen = { closed: 0, models: [] as InboxAgentsModel[] };
   act(() => {
     root = createRoot(host!);
     root.render(
       <AgentNoteDialog
         rows={rows}
-        report={report}
         noteText={NOTE}
+        noteTexts={noteTexts}
         onModel={(next) => seen.models.push(next)}
-        onSettings={() => seen.settings++}
         onClosed={() => seen.closed++}
       />,
     );
@@ -115,13 +104,10 @@ const rowsOf = (el: Element) =>
   }));
 const title = (el: Element) => el.querySelector('.ib-anote-head h2')?.textContent;
 
-test.skipIf(!hasDom)('several agents: the band, every agent ticked (Claude Code too), each exact file, and a primary that names them', () => {
-  const { el, dialog } = mount([CODEX, GEMINI, CLAUDE], REPORT);
+test.skipIf(!hasDom)('several agents: no band (the line above the list says the news), every agent ticked (Claude Code too), each exact file, and a primary that names them', () => {
+  const { el, dialog } = mount([CODEX, GEMINI, CLAUDE]);
   expect(dialog().getAttribute('aria-labelledby')).toBe(el.querySelector('.ib-anote-head h2')!.id);
-  expect([...el.querySelectorAll('.ib-anote-band p')].map((p) => p.textContent)).toEqual([
-    'Connected Codex and Gemini CLI to the Inbox.',
-    'Pi needs connecting yourself: Settings → Agents',
-  ]);
+  expect(el.querySelector('[role="status"]')).toBeNull();
   expect(title(el)).toBe('Tell your agents about the Inbox');
   expect(rowsOf(el)).toEqual([
     { name: 'Codex', path: '~/.codex/AGENTS.md', state: 'Adds to end', ticked: true },
@@ -129,17 +115,16 @@ test.skipIf(!hasDom)('several agents: the band, every agent ticked (Claude Code 
     { name: 'Claude Code', path: '~/.claude/rules/plannotator-inbox.md', state: 'New file', ticked: true },
   ]);
   expect(primary(el).textContent).toBe('Add to Codex, Gemini CLI and Claude Code');
-  expect(document.activeElement).toBe(primary(el));
+  expectFocusOn(primary(el), 'the primary button');
   // Each checkbox is named by its whole row (name, path, pill), so the path is read once: no second description.
   const box = el.querySelector('.ib-anote-table input') as HTMLInputElement;
   expect(box.hasAttribute('aria-describedby')).toBe(false);
   expect(box.closest('label')?.textContent?.split('~/.codex/AGENTS.md')).toHaveLength(2);
   expect(el.querySelector('[data-anote-notnow]')).not.toBeNull();
-  expect(el.querySelector('.ib-anote-later')?.textContent).toBe('Change it later in Settings → Agents.');
 });
 
 test.skipIf(!hasDom)('unticking renames the primary; with nothing ticked it is "Don\'t add a note", Not now goes, and pressing it writes nothing', async () => {
-  const { el, seen } = mount([CODEX, GEMINI, CLAUDE], REPORT);
+  const { el, seen } = mount([CODEX, GEMINI, CLAUDE]);
   const boxes = () => [...el.querySelectorAll('.ib-anote-table input')] as HTMLInputElement[];
   act(() => boxes()[2]!.click());
   expect(primary(el).textContent).toBe('Add to Codex and Gemini CLI');
@@ -152,32 +137,14 @@ test.skipIf(!hasDom)('unticking renames the primary; with nothing ticked it is "
   recordFetch(() => model({ notes_asked: ['claude-code', 'codex', 'gemini'] }));
   act(() => primary(el).click());
   await flush();
-  expect(calls).toEqual([{ path: '/api/inbox/agents/notes', body: { add: [], asked: ['codex', 'gemini', 'claude-code'], seen: true } }]);
+  expect(calls).toEqual([{ path: '/api/inbox/agents/notes', body: { add: [], asked: ['codex', 'gemini', 'claude-code'], seen: false } }]);
   expect(seen.closed).toBe(1);
   expect(seen.models).toHaveLength(1);
-});
-
-test.skipIf(!hasDom)('a run that made Plannotator a trusted sender in Qwen Code says so in the band, under what it connected', () => {
-  const qwen = row('qwen', 'Qwen Code', { path: '~/.qwen/QWEN.md', create: true });
-  const { el } = mount([qwen, CLAUDE], { ...REPORT, added: ['qwen'], manual_why: [], trusted: ['qwen'] });
-  const lines = [...el.querySelectorAll('.ib-anote-band p')].map((p) => p.textContent ?? '');
-  expect(lines).toHaveLength(2);
-  expect(lines[0]).toBe('Connected Qwen Code to the Inbox.');
-  expect(el.querySelector('[data-anote-trusted]')?.textContent).toContain('Qwen Code');
-});
-
-test.skipIf(!hasDom)('a trusted sender removed in Qwen is a warning in the band, with the way to Settings', () => {
-  const qwen = row('qwen', 'Qwen Code', { path: '~/.qwen/QWEN.md', create: true });
-  const { el } = mount([qwen, CLAUDE], { ...REPORT, added: [], manual_why: [], trust_failed: [{ agent: 'qwen', reason: 'removed in Qwen' }] });
-  const warn = el.querySelector('.ib-anote-band .ib-anote-warn');
-  expect(warn?.textContent).toContain('removed in Qwen');
-  expect(warn?.querySelector('button')?.textContent).toBe('Settings → Agents');
 });
 
 test.skipIf(!hasDom)('four or more ticked: "Add to N agents"', () => {
   const { el } = mount([CODEX, GEMINI, PI, OPENCODE, CLAUDE]);
   expect(primary(el).textContent).toBe('Add to 5 agents');
-  expect(el.querySelector('.ib-anote-band')).toBeNull();
 });
 
 test.skipIf(!hasDom)('one agent: no checkbox; the two buttons are the choice', () => {
@@ -190,7 +157,7 @@ test.skipIf(!hasDom)('one agent: no checkbox; the two buttons are the choice', (
 });
 
 test.skipIf(!hasDom)('Add: only the ticked notes are sent; results in the same rows, a failure with its reason and Try again; Done closes', async () => {
-  const { el, seen } = mount([CODEX, GEMINI, CLAUDE], REPORT);
+  const { el, seen } = mount([CODEX, GEMINI, CLAUDE]);
   act(() => ([...el.querySelectorAll('.ib-anote-table input')][2] as HTMLInputElement).click());
   recordFetch((_path, body) =>
     (body.add as string[]).length === 2
@@ -205,17 +172,15 @@ test.skipIf(!hasDom)('Add: only the ticked notes are sent; results in the same r
   );
   act(() => primary(el).click());
   await flush();
-  expect(calls).toEqual([{ path: '/api/inbox/agents/notes', body: { add: ['codex', 'gemini'], asked: ['codex', 'gemini', 'claude-code'], seen: true } }]);
+  expect(calls).toEqual([{ path: '/api/inbox/agents/notes', body: { add: ['codex', 'gemini'], asked: ['codex', 'gemini', 'claude-code'], seen: false } }]);
   expect(title(el)).toBe('Added the note to Codex');
   expect(rowsOf(el)).toEqual([
     { name: 'Codex', path: '~/.codex/AGENTS.md', state: 'Added', ticked: null },
     { name: 'Gemini CLI', path: '~/.gemini/GEMINI.md', state: 'Not added', ticked: null },
   ]);
   expect(el.querySelector('.ib-anote-err')?.textContent).toBe("~/.gemini/GEMINI.md can't be written: permission denied. Try again");
-  // The results view: focus on Done, the live region says what was written, the band is gone.
-  expect(document.activeElement).toBe(button(el, 'Done'));
-  expect(el.querySelector('[data-anote-band]')).toBeNull();
-  expect(el.querySelector('.ib-anote-doneline')?.textContent).toBe('Each agent reads it from its next session. Fix the file, then try again here or in Settings → Agents.');
+  // The results view: focus on Done, the live region says what was written.
+  expectFocusOn(button(el, 'Done'));
   expect(el.querySelector('[aria-live="polite"]')?.textContent).toBe("Added the note to Codex. Couldn't add the note to Gemini CLI.");
 
   act(() => button(el, 'Try again').click());
@@ -224,7 +189,7 @@ test.skipIf(!hasDom)('Add: only the ticked notes are sent; results in the same r
   expect(rowsOf(el).map((r) => r.state)).toEqual(['Added', 'Created']);
   expect(title(el)).toBe('Added the note to Codex and Gemini CLI');
   expect(el.querySelector('.ib-anote-err')).toBeNull();
-  expect(document.activeElement).toBe(button(el, 'Done'));
+  expectFocusOn(button(el, 'Done'), 'Done, once Try again is gone');
 
   act(() => button(el, 'Done').click());
   expect(seen.closed).toBe(1);
@@ -241,32 +206,23 @@ test.skipIf(!hasDom)('Add that cannot reach the Inbox shows each row as not adde
   expect(button(el, 'Done')).toBeDefined();
 });
 
-test.skipIf(!hasDom)('Escape is Not now: nothing written, these agents answered, the band seen', async () => {
-  const { dialog, seen } = mount([CODEX, CLAUDE], REPORT);
+test.skipIf(!hasDom)('Escape is Not now: nothing written, these agents answered', async () => {
+  const { dialog, seen } = mount([CODEX, CLAUDE]);
   recordFetch(() => model());
   act(() => {
     dialog().dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
   });
   await flush();
-  expect(calls).toEqual([{ path: '/api/inbox/agents/notes', body: { add: [], asked: ['codex', 'claude-code'], seen: true } }]);
+  expect(calls).toEqual([{ path: '/api/inbox/agents/notes', body: { add: [], asked: ['codex', 'claude-code'], seen: false } }]);
   expect(seen.closed).toBe(1);
 });
 
-test.skipIf(!hasDom)('Not now without news: seen is false', async () => {
+test.skipIf(!hasDom)('Not now: seen is false (the line above the list says the news)', async () => {
   const { el } = mount([CODEX]);
   recordFetch(() => model());
   act(() => button(el, 'Not now').click());
   await flush();
   expect(calls[0]!.body).toEqual({ add: [], asked: ['codex'], seen: false });
-});
-
-test.skipIf(!hasDom)('the band\'s Settings → Agents link: the dialog closes as Not now and Settings opens', async () => {
-  const { el, seen } = mount([CODEX], REPORT);
-  recordFetch(() => model());
-  act(() => button(el, 'Settings → Agents').click());
-  await flush();
-  expect(calls[0]!.body).toEqual({ add: [], asked: ['codex'], seen: true });
-  expect(seen).toMatchObject({ closed: 1, settings: 1 });
 });
 
 test.skipIf(!hasDom)('Cursor with another agent: the primary names only the agent a note is written for; Cursor\'s row says to copy it yourself; its copy has no markers', async () => {
@@ -329,6 +285,26 @@ test.skipIf(!hasDom)('Show the note opens the exact block', () => {
   expect(button(el, 'Hide the note').getAttribute('aria-expanded')).toBe('true');
 });
 
+test.skipIf(!hasDom)('Show the note previews what each agent really gets: its own rules where it has them, the shared block for the rest', () => {
+  const own = NOTE.replace('<!-- plannotator-inbox:end -->', 'Never send from reviewer sessions.\n<!-- plannotator-inbox:end -->');
+  const { el } = mount([CLAUDE, CODEX, GEMINI], { 'claude-code': own });
+  act(() => button(el, 'Show the note').click());
+  const previews = [...el.querySelectorAll<HTMLElement>('[data-anote-preview]')].map((pre) => ({ agents: pre.dataset.anotePreview, text: pre.textContent }));
+  expect(previews).toEqual([
+    { agents: 'claude-code', text: own },
+    { agents: 'codex gemini', text: NOTE },
+  ]);
+  // Each block says whose it is.
+  expect([...el.querySelectorAll<HTMLElement>('[data-anote-for]')].map((label) => label.dataset.anoteFor)).toEqual(['claude-code', 'codex gemini']);
+  // One block for everyone: shown once, unlabelled, as before.
+  act(() => root?.unmount());
+  host?.remove();
+  const same = mount([CODEX, GEMINI], {});
+  act(() => button(same.el, 'Show the note').click());
+  expect(same.el.querySelectorAll('[data-anote-preview]').length).toBe(1);
+  expect(same.el.querySelector('[data-anote-for]')).toBeNull();
+});
+
 test.skipIf(!hasDom)('a long path is cut in the middle on screen, whole in the DOM and in its tooltip; folder names isolated; the name left to the browser\'s direction', async () => {
   const long = '~/Library/Application Support/com.openai.codex/profiles/work-laptop-2026-q4/AGENTS.override.md';
   const { el } = mount([row('codex', 'Codex', { path: long }), row('pi', 'Pi', { path: '/Users/ジョン・スミス/.config/مشاريع/AGENTS.md' })]);
@@ -342,24 +318,4 @@ test.skipIf(!hasDom)('a long path is cut in the middle on screen, whole in the D
   expect([...el.querySelectorAll('.ib-anote-path')[1]!.querySelectorAll('bdi')].map((b) => b.textContent)).toEqual(['Users', 'ジョン・スミス', '.config', 'مشاريع', 'AGENTS.md']);
   expect(el.querySelector('.ib-anote-name')?.getAttribute('dir')).toBe('auto');
   expect(el.textContent).toContain('Pi reads only one of its instruction files; this is the one.');
-});
-
-test.skipIf(!hasDom)('a failure and a foreign entry in the band; "new on this computer" after the first run', () => {
-  const { el } = mount([CODEX], {
-    ...REPORT,
-    first: false,
-    added: ['codex'],
-    manual_why: [],
-    failed: [
-      { agent: 'amp', reason: 'amp mcp add exited with code 3', path: null },
-      { agent: 'gemini', reason: 'gemini mcp add exited with code 3 (boom: gemini could not write its config (permission denied))', path: null },
-    ],
-    foreign: [{ agent: 'cursor', path: '~/.cursor/mcp.json' }],
-  });
-  expect([...el.querySelectorAll('.ib-anote-band p')].map((p) => p.textContent)).toEqual([
-    'Connected Codex to the Inbox (new on this computer).',
-    "Couldn't connect Amp: amp mcp add exited with code 3. Settings → Agents",
-    "Couldn't connect Gemini CLI: gemini mcp add exited with code 3: boom: gemini could not write its config (permission denied). Settings → Agents",
-    'Cursor has its own plannotator-inbox entry in ~/.cursor/mcp.json; Plannotator left it alone.',
-  ]);
 });
