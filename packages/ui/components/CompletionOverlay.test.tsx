@@ -67,3 +67,8 @@ test.skipIf(!hasDom)('its button says what leaving the message does', async () =
   const host = await draw(<overlay.CompletionOverlay submitted="done" title="Done" subtitle="Claude Code was told the review is done." agentLabel="Claude Code" onDismiss={() => {}} dismissLabel="Reopen review" />);
   expect(host.querySelector('[data-completion-back]')?.textContent).toBe('Reopen review');
 });
+
+test.skipIf(!hasDom)("over the page: the footer (upstream's star card) is drawn in the card, as on the full-screen message", async () => {
+  const host = await draw(<overlay.CompletionOverlay submitted="approved" title="Approved" subtitle="Claude Code will proceed." agentLabel="Claude Code" onDismiss={() => {}} footer={<p data-star-card="">Star the repo</p>} />);
+  expect(host.querySelector('[role="dialog"] [data-star-card]')).not.toBeNull();
+});
