@@ -2052,6 +2052,7 @@ export async function startInboxServer(options: InboxServerOptions = {}): Promis
     broOn: () => broOn(),
     // Code review: submit_guide's `review` field is listed and served only while the person has it on.
     codeReviewOn: () => codeReviewOn(),
+    commentSkillCatalog: () => commentSkillCatalog(),
     // Sent comments: read_thread lists them, and send_message takes comment_replies, only while the person has them on (experimental).
     persistentCommentsOn: () => persistentCommentsOn(),
     // The person's own Inbox rules and reminder reach MCP sessions too, read on every connection.
@@ -3872,6 +3873,8 @@ export async function startInboxServer(options: InboxServerOptions = {}): Promis
    */
   // Code review only (inbox-review-only.ts) holds it on, whatever its own key says: the mode never hangs on a second switch.
   const codeReviewOn = () => options.codeReview ?? (loadConfig().inboxCodeReview === true || reviewOnlyHere());
+  // The skills a comment send's text may name: the window composer's catalog, Code review's while on (no Routines).
+  const commentSkillCatalog = () => inboxSkillEntries({ codeReview: codeReviewOn(), routines: false }, listReferenceSkills);
   const branchReviewsOn = () => codeReviewOn() && (options.branchReviews ?? loadConfig().inboxBranchReviews === true);
   if (!codeReviewOn()) pulls.forgetSaved();
   /**
@@ -5165,7 +5168,7 @@ export async function startInboxServer(options: InboxServerOptions = {}): Promis
 
   // The person's comment sends ride the same wake (inbox-comment-send-delivery.ts): one command per item.
   const wakeCommand = (item: InboxWakeItem, sendNow: boolean, session: string | null): InboxReplyCommand =>
-    commentWakeCommandOf({ store, skillCatalog: () => inboxSkillEntries({ codeReview: codeReviewOn(), routines: false }, listReferenceSkills), diagramsOn: () => chapterDiagramsOn() }, item, session, {
+    commentWakeCommandOf({ store, skillCatalog: commentSkillCatalog, diagramsOn: () => chapterDiagramsOn() }, item, session, {
       sendNow,
       url: threadPageUrl(baseUrl, item.thread_id),
       messageCommand: (message) => replyCommand(message, sendNow, session),
