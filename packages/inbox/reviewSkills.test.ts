@@ -8,13 +8,17 @@
  *    review happened (the owner's rule: only after a verdict or review
  *    comments in that thread);
  *  - a typed review skill name turning into a reference while the catalog
- *    has none (Code review off: the Inbox lists no Plannotator skill).
+ *    has none (Code review off: the Inbox lists no Plannotator skill);
+ *  - a chapter diagram's line naming anything but Mermaid, or an overview
+ *    drawing, reaching the agent;
+ *  - a chapter diagram's line reaching the agent while Settings → Capabilities →
+ *    Chapter diagrams is off.
  */
 import { describe, expect, test } from 'bun:test';
 import { INBOX_REPLY_SKILL_AUDIENCE, splitInboxSkillsBlock } from '@plannotator/core/skill-reference-block';
-import { INBOX_GUIDE_FEEDBACK_TITLE, INBOX_REVIEW_SKILL_TEXTS, inboxThreadHadReview, type InboxReviewThreadMessage } from '@plannotator/core/inbox-review';
+import { INBOX_GUIDE_FEEDBACK_TITLE, INBOX_REVIEW_CURATE_DRAWING_LINE, INBOX_REVIEW_RECHECK_DRAWING_LINE, INBOX_REVIEW_SKILL_TEXTS, inboxThreadHadReview, type InboxReviewThreadMessage } from '@plannotator/core/inbox-review';
 import type { SkillCatalogEntry } from '@plannotator/ui/utils/skillReferences';
-import { inboxSkillFilter, inboxSkillsBlock } from './skills';
+import { inboxSkillFilter, inboxSkillsBlock, setReviewSkillsDiagrams } from './skills';
 
 const ON: SkillCatalogEntry[] = [
   { name: 'review-curate', root: 'plannotator', humanOnly: true },
@@ -74,5 +78,33 @@ describe('/review-recheck needs a review in the thread', () => {
     expect(await inboxSkillsBlock(words, INBOX_REPLY_SKILL_AUDIENCE, sources(ON), inboxSkillFilter(false))).toBe('');
     const block = await inboxSkillsBlock(words, INBOX_REPLY_SKILL_AUDIENCE, sources(ON), inboxSkillFilter(true));
     expect(block).toContain(INBOX_REVIEW_SKILL_TEXTS['review-recheck']!.body);
+  });
+});
+
+describe("the review skills' chapter diagram lines", () => {
+  test('name Mermaid only, and no skill asks for an overview drawing', async () => {
+    const block = await inboxSkillsBlock(['/review-curate', '/review-recheck'], INBOX_REPLY_SKILL_AUDIENCE, sources(ON), inboxSkillFilter(true));
+    expect(block).toContain(INBOX_REVIEW_SKILL_TEXTS['review-curate']!.body);
+    expect([block.includes(INBOX_REVIEW_CURATE_DRAWING_LINE), block.includes(INBOX_REVIEW_RECHECK_DRAWING_LINE), block.includes('overview.diagram'), /\bhtml\b|Mermaid preferred/i.test(block)]).toEqual([true, true, false, false]);
+  });
+});
+
+describe("the review skills' chapter diagram lines ride Chapter diagrams", () => {
+  test('off: the pasted skills hold no diagram word; on again: the lines are back', async () => {
+    const words = ['/review-curate', '/review-recheck'];
+    const reviewed = inboxSkillFilter(true);
+    try {
+      setReviewSkillsDiagrams(false);
+      const off = await inboxSkillsBlock(words, INBOX_REPLY_SKILL_AUDIENCE, sources(ON), reviewed);
+      // Both skills are pasted, with their other words.
+      expect(off).toContain('Give one chapter to each comment you acted on');
+      expect(off).toContain('Needs the person:');
+      expect(/diagram|mermaid/i.test(off)).toBe(false);
+      setReviewSkillsDiagrams(true);
+      const on = await inboxSkillsBlock(words, INBOX_REPLY_SKILL_AUDIENCE, sources(ON), reviewed);
+      expect([on.includes(INBOX_REVIEW_CURATE_DRAWING_LINE), on.includes(INBOX_REVIEW_RECHECK_DRAWING_LINE)]).toEqual([true, true]);
+    } finally {
+      setReviewSkillsDiagrams(true);
+    }
   });
 });

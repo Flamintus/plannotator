@@ -34,7 +34,7 @@
  */
 
 import { inboxAgentName } from "@plannotator/core/inbox-types";
-import { reviewShownPath, type ReviewAnchor, type ReviewSend } from "@plannotator/core/review-threads";
+import { reviewShownPath, type ReviewAnchor, type ReviewSend } from "@plannotator/core/review-loop-threads";
 import { plannotatorDecisionHeading, plannotatorSendOutcome } from "@plannotator/shared/plannotator-tool";
 import {
   ReviewJournalError,

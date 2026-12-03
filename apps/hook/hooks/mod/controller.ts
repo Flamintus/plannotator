@@ -7,13 +7,17 @@
  * bun tests drive this class with a host made of memory.
  */
 
+import { AutoReload } from './auto-reload'
 import { BRIDGE_HOST, BRIDGE_MODES, bridgeBaseUrl, createBridge, type BridgeEnd, type BridgeHandle, type BridgeSendCommand } from './bridge'
 import { deliveryFor, legacyResult, parseHostResult, sendDeliveryFor, type HostResultRecord, type SessionKind } from './delivery'
-import type { Host, HttpResult } from './host'
-import { InboxLink, inboxSessionProjectEnvValue, sessionProjectFolder } from './inbox'
-import { inboxCommandBriefing, type InboxToolInfo } from './inbox-contract'
+import { isEarlyRunRefusal } from './early-run'
+import { PromptDropped, type Host, type HttpResult } from './host'
+import { inboxAgentProjectEnvValue, InboxLink, inboxSessionProjectEnvValue, sessionProjectFolder, type InboxAgentIdentity, type InboxLaunchReminder, type InboxOwnerAnswer } from './inbox'
+import { isAbsolutePath } from './paths'
+import { inboxCommandBriefing, type InboxPlace, type InboxToolInfo } from './inbox-contract'
 import {
   aliveArgv,
+  hostPidArgv,
   CLAIM_EXIT,
   claimArgv,
   cleanupArgv,
@@ -36,7 +40,7 @@ import {
   pickerFile,
   planApprovalPathOf,
   privateDirArgv,
-  pruneArgv,
+  pruneArgvs,
   RECENT_MESSAGES_SUBJECT,
   removeFileArgv,
   recentAssistantTexts,
@@ -86,6 +90,7 @@ import {
   plannotatorUnknownSessionText,
   PLANNOTATOR_TOOL_BUNDLE_UNAVAILABLE_TEXT,
   PLANNOTATOR_TOOL_TAILSCALE_UNAVAILABLE_TEXT,
+  PLANNOTATOR_TOOL_CLOUDFLARE_ACCESS_UNAVAILABLE_TEXT,
   scriptOnlyAnnotateFlag,
   scriptOnlyAnnotateFlagText,
   type PlannotatorCloseOutcome,
@@ -93,6 +98,7 @@ import {
   type PlannotatorTarget,
 } from './tool'
 import { TurnTracker, type EnteredPrompt } from './turns'
+import { TerminalPrompts } from './terminal-prompts'
 
 /** Persisted in `$.store` so open reviews reattach after a restart or `--resume`. */
 export interface LaunchRecord {
@@ -246,6 +252,8 @@ export const BRIDGE_RETRY_MS = { first: 5_000, max: 60_000 } as const
  */
 const LEASE_EVERY_TICKS = 5
 export const LEASE_STALE_MS = 20_000
+/** A launch timer silent this long while it has work is re-armed (`ensureLaunchTicking`). */
+export const LAUNCH_TICK_STALL_MS = 10_000
 /**
  * The minimum age of a stored record `pruneStoredLaunches` looks at: a
  * younger one's wrapper may not have written its pid yet.
@@ -253,6 +261,8 @@ export const LEASE_STALE_MS = 20_000
 export const LAUNCH_SETTLED_AGE_MS = 60_000
 /** Another session's launch this old whose server is gone is pruned even with a decision waiting. */
 export const LAUNCH_EXPIRED_MS = 14 * 24 * 60 * 60_000
+/** The review CLI's exit code when it ended a review whose session was gone (apps/hook/server/review-agent-watch.ts `AGENT_GONE_EXIT_CODE`). */
+export const REVIEW_AGENT_GONE_EXIT_CODE = 3
 /**
  * A claimed decision whose claimant has not renewed its watcher lease for
  * this long (or released it at `session.end`) and never marked it delivered
@@ -346,14 +356,38 @@ export interface SessionInfo {
    * at its first session start (inbox.ts); absent: no Inbox connection.
    */
   inboxTools?: readonly InboxToolInfo[]
-  /** The name the engine registered `plannotator_inbox` under (`mcp__<server>__plannotator_inbox`): the wake's closing line names it. */
-  inboxToolName?: string
+  /** Who the session is in the Inbox (a T3 Code thread); absent: this Claude Code session. */
+  inboxAs?: InboxAgentIdentity
+  /** False: the Inbox tool without the reply wake (`InboxLinkOptions.wake`). */
+  inboxWake?: boolean
+  /** Whether this process is the session's own (a T3 Code thread's Claude; `InboxLinkOptions.owner`). */
+  inboxOwner?: () => Promise<InboxOwnerAnswer>
   /** The session's working folder, read when asked (the Inbox link's polls say where the session works). */
   cwd?: () => Promise<string>
   /** The session's root folder (`$.session.root()`), read once at the link's start: where `claude --resume` runs. */
   root?: () => Promise<string>
   /** The name the person gave the session, read for each Inbox poll (`InboxLinkOptions.label`). */
   label?: () => string | Promise<string>
+  title?: () => string | Promise<string>
+  model?: () => Promise<string | null>
+  effort?: () => string | null
+  contextPercent?: () => Promise<number | null>
+  /** The session's first start, given the link's (`InboxLinkOptions.firstStart`). */
+  firstStart?: (startedAt: number) => Promise<number>
+  /** The session ids this conversation continues, read for each Inbox poll (`InboxLinkOptions.continues`). */
+  continues?: () => Promise<readonly string[]>
+  /** Where the session lives (a Rex pane), read for each Inbox poll (`InboxLinkOptions.place`). */
+  place?: () => Promise<InboxPlace | null>
+  /** The Orca chat the session is, read for each Inbox poll (`InboxLinkOptions.orcaChat`). */
+  orcaChat?: () => Promise<string | null>
+  /** The Inbox reminder a launched session's first wake carries (`InboxLinkOptions.launchReminder`). */
+  launchReminder?: () => Promise<InboxLaunchReminder | null>
+  owedSentence?: () => InboxLaunchReminder | null
+  /**
+   * Made by the self-heal (self-heal.ts), not by anything the person did: the
+   * Inbox link starts without a touch, so a live lease another process holds stands.
+   */
+  healed?: boolean
   /**
    * The review loop of the screens (experimental "persistent-comments"): the
    * bridges take a screen's sends and put them in the session, the tool
@@ -366,6 +400,8 @@ export interface SessionInfo {
 
 export class PlannotatorMod {
   readonly turns = new TurnTracker()
+  /** What the session waits on in its terminal now (terminal-prompts.ts), for the Inbox's Agents list. */
+  readonly prompts = new TerminalPrompts()
   private launches = new Map<string, LiveLaunch>()
   private approval: PendingApproval | null = null
   /** ExitPlanMode calls passed through as the approved plan, by tool_use_id. */
@@ -381,6 +417,8 @@ export class PlannotatorMod {
   private classicPlanReview = false
   private timer: { cancel: () => void } | null = null
   private delivering: Promise<void> = Promise.resolve()
+  /** Decisions Claude Code dropped (`PromptDropped`), waiting for the next prompt, turn start or dispose to try again. */
+  private inputWaiters: (() => void)[] = []
   private sequence = 0
   private disposed = false
   /** Launch ids this instance settled or dropped: kept out of the store even if another process re-adds them. */
@@ -399,22 +437,58 @@ export class PlannotatorMod {
   /** Launches another process claimed: watched until delivered, or reported once its claimant is gone. */
   private claimedElsewhere = new Map<string, LaunchRecord>()
   private tickCount = 0
+  /** When the launch timer last ticked, or was armed (the host's clock): a timer the engine ended is re-armed (`ensureLaunchTicking`). */
+  private lastTickAt = 0
+  /**
+   * The Claude Code process this instance runs in, as the review CLI checks it
+   * (`hostPidArgv`); written into every launch lease so a CLI can tell a quit
+   * session from a live one whose timer stalled. Undefined until asked, null
+   * when it could not be known for sure.
+   */
+  private hostPid: number | null | undefined = undefined
   /** This session's connection to the Plannotator Inbox (the tool and the reply wake); null without one. */
   readonly inbox: InboxLink | null
+  /**
+   * Plannotator reloads itself after an update (auto-reload.ts), told by the
+   * Inbox link's polls; null without an Inbox link, or a host that cannot read
+   * the prompt box or run a command.
+   */
+  readonly autoReload: AutoReload | null
 
   constructor(
     private readonly host: Host,
     readonly session: SessionInfo,
   ) {
     this.instanceId = host.randomHex(8)
+    const { readPrompt, runReload, loadedPlugin } = host
+    this.autoReload =
+      session.inboxTools && readPrompt && runReload && loadedPlugin
+        ? new AutoReload({
+            sessionId: session.sessionId,
+            now: () => host.now(),
+            storeGet: (key) => host.storeGet(key),
+            storeSet: (key, value) => host.storeSet(key, value),
+            loaded: () => loadedPlugin.call(host),
+            promptText: () => readPrompt.call(host),
+            run: () => runReload.call(host),
+            busyReason: () => this.reloadBusyReason(),
+            after: (ms, fn) => {
+              const timer = host.every(ms, () => {
+                timer.cancel()
+                fn()
+              })
+            },
+            debug: (text) => host.debug(text),
+          })
+        : null
     this.inbox = session.inboxTools
       ? new InboxLink({
           host,
           dataDir: session.dataDir,
           sessionId: session.sessionId,
           tools: session.inboxTools,
-          ...(session.inboxToolName ? { toolName: session.inboxToolName } : {}),
           isBusy: () => this.turns.busy,
+          blocked: (now) => this.prompts.kind(now),
           // Send now goes into a running main turn, never into this session's own Ask question, and
           // never into a turn another plugin's prompt started (that plugin may read its answer as its own).
           steerableTurn: () => {
@@ -424,15 +498,54 @@ export class PlannotatorMod {
           ...(session.cwd ? { cwd: session.cwd } : {}),
           ...(session.root ? { root: session.root } : {}),
           ...(session.label ? { label: session.label } : {}),
+          ...(session.title ? { title: session.title } : {}),
+          ...(session.model ? { model: session.model } : {}),
+          ...(session.effort ? { effort: session.effort } : {}),
+          ...(session.contextPercent ? { contextPercent: session.contextPercent } : {}),
+          ...(session.firstStart ? { firstStart: session.firstStart } : {}),
+          ...(session.continues ? { continues: session.continues } : {}),
+          ...(session.place ? { place: session.place } : {}),
+          ...(session.orcaChat ? { orcaChat: session.orcaChat } : {}),
           instanceId: this.instanceId,
+          ...(session.inboxAs ? { agent: session.inboxAs } : {}),
+          ...(session.inboxWake === false ? { wake: false } : {}),
+          ...(session.inboxOwner ? { owner: session.inboxOwner } : {}),
           turns: this.turns,
+          ...(this.autoReload ? { reload: this.autoReload } : {}),
+          ...(session.launchReminder ? { launchReminder: session.launchReminder } : {}),
+          ...(session.owedSentence ? { owedSentence: session.owedSentence } : {}),
         })
       : null
-    this.inbox?.start()
+    this.inbox?.start({ touch: !session.healed })
+  }
+
+  /**
+   * Why Plannotator should not reload itself now, or null: a main-loop turn
+   * or this session's own Ask question, an open review or a decision waiting
+   * to go in, Inbox work in flight. The prompt box is read by AutoReload
+   * itself. Background agents and subagents never hold it: `/reload-plugins`
+   * leaves them running (owner, "it should never stop work").
+   */
+  reloadBusyReason(): string | null {
+    if (this.disposed) return 'the instance was disposed'
+    if (this.turns.busy) return 'a turn runs'
+    if (this.launches.size > 0 || this.awaitingIdle.size > 0) return 'a Plannotator review is open'
+    if (this.inbox?.hasWorkInFlight) return 'Inbox work is in flight'
+    return null
+  }
+
+  /** The first instance of a freshly loaded module: if this session's reload made it, say so (auto-reload.ts). */
+  async checkInAfterReload(): Promise<boolean> {
+    return (await this.autoReload?.checkIn().catch(() => null)) != null
   }
 
   /** The PLANNOTATOR_SESSION_PROJECT value last exported (null: none yet, or the write failed). */
   private exportedProject: string | null = null
+
+  /** The Orca doorbell's turn: what waits in the Inbox goes into it (`InboxLink.takeForDoorbell`), from register.ts. */
+  takeInboxForDoorbell(): Promise<{ words: string; entered: (ok: boolean) => Promise<void> } | null> {
+    return !this.inbox || this.disposed ? Promise.resolve(null) : this.inbox.takeForDoorbell()
+  }
 
   /**
    * Exports the folder this session files under in the Inbox
@@ -457,8 +570,9 @@ export class PlannotatorMod {
             this.session.cwd ? await this.session.cwd().catch(() => null) : null,
           )
       if (!folder) return
-      const value = inboxSessionProjectEnvValue(this.session.sessionId, folder)
-      if (value === this.exportedProject) return
+      const agent = this.inbox?.agent ?? this.session.inboxAs
+      const value = agent ? inboxAgentProjectEnvValue(agent, folder) : inboxSessionProjectEnvValue(this.session.sessionId, folder)
+      if (value === null || value === this.exportedProject) return
       this.exportedProject = value
       await this.host.setSessionProject(value)
     } catch {
@@ -618,19 +732,21 @@ export class PlannotatorMod {
    */
   dispose(): void {
     this.disposed = true
+    this.autoReload?.dispose()
     this.timer?.cancel()
     this.timer = null
     this.inbox?.dispose()
+    this.inputMoved()
     this.host.status(undefined)
     // Hand the launches this instance watched to any other process on the session at once.
     for (const launch of this.launches.values()) {
       if (!launch.leader) continue
       launch.leader = false
-      void this.host.writeFile(fileIn(launch.dir, 'watcher'), JSON.stringify({ owner: null, at: 0, touchedAt: 0 })).catch(() => undefined)
+      void this.host.writeFile(fileIn(launch.dir, 'watcher'), this.leaseText(null, 0, 0)).catch(() => undefined)
     }
     // A decision still waiting for Claude to go idle: say at once that nobody waits for it any more.
     for (const record of this.awaitingIdle.values()) {
-      void this.host.writeFile(fileIn(record.dir, 'watcher'), JSON.stringify({ owner: null, at: 0, touchedAt: 0 })).catch(() => undefined)
+      void this.host.writeFile(fileIn(record.dir, 'watcher'), this.leaseText(null, 0, 0)).catch(() => undefined)
     }
   }
 
@@ -649,6 +765,62 @@ export class PlannotatorMod {
    */
   carryQueued(previous: PlannotatorMod | null): void {
     if (previous && previous !== this) this.turns.dropQueued(previous.turns.queuedPrompts())
+  }
+
+  /**
+   * Re-arms the launch timer when the engine ended it (it ends an interval
+   * at a refused period, as it did the Inbox tick): without its ticks no
+   * lease is renewed and no decision delivered. Called from every hook that
+   * reaches the mod and from the 30 s self-heal look.
+   */
+  async ensureLaunchTicking(): Promise<void> {
+    if (this.disposed || !this.hasWork()) return
+    if (!this.timer) {
+      this.ensureTimer()
+      return
+    }
+    const now = await this.host.now()
+    if (this.lastTickAt > 0 && now - this.lastTickAt > LAUNCH_TICK_STALL_MS) {
+      this.host.debug(`launch timer silent for ${now - this.lastTickAt} ms: armed again`)
+      this.timer.cancel()
+      this.timer = null
+      this.lastTickAt = now
+      this.ensureTimer()
+    }
+  }
+
+  /** Records that the launch timer is alive now (not awaited: a tick's work does not wait on the clock). */
+  private noteTick(): void {
+    void Promise.resolve()
+      .then(() => this.host.now())
+      .then(
+        (now) => {
+          this.lastTickAt = Math.max(this.lastTickAt, Number(now))
+        },
+        () => undefined,
+      )
+  }
+
+  /** `watcher.json`'s text: the holder, when it was renewed, the person's last touch, and this process's pid when known. */
+  private leaseText(owner: string | null, at: number, touchedAt: number): string {
+    return JSON.stringify({ owner, at, touchedAt, ...(typeof this.hostPid === 'number' ? { pid: this.hostPid } : {}) })
+  }
+
+  /**
+   * Asks the shell for this process's pid, twice: a script's parent that
+   * differs between two runs is a per-call helper, not Claude Code, and is
+   * not recorded (no pid: the CLI then never ends the review on its own).
+   */
+  private async knowHostPid(): Promise<void> {
+    if (this.hostPid !== undefined) return
+    const ask = async () => {
+      const result = await this.host.run(hostPidArgv(), { timeoutMs: 5_000 }).catch(() => null)
+      const text = result && result.exitCode === 0 ? result.stdout.trim() : ''
+      return /^\d+$/.test(text) ? Number(text) : null
+    }
+    const first = await ask()
+    const second = first === null ? null : await ask()
+    this.hostPid = first !== null && first > 1 && first === second ? first : null
   }
 
   private adopt(record: LaunchRecord, touchedAt = 0): LiveLaunch {
@@ -697,9 +869,12 @@ export class PlannotatorMod {
       dead: old.filter((record) => !mine(record) && age(record) <= LAUNCH_EXPIRED_MS).map((record) => record.dir),
       expired: old.filter((record) => !mine(record) && age(record) > LAUNCH_EXPIRED_MS).map((record) => record.dir),
     }
-    const probe = await this.host.run(pruneArgv(groups), { timeoutMs: 5_000 }).catch(() => null)
-    if (!probe || probe.exitCode !== 0) return
-    const gone = new Set(probe.stdout.split('\n').map((line) => line.trim()).filter(Boolean))
+    const gone = new Set<string>()
+    for (const argv of pruneArgvs(groups)) {
+      const result = await this.host.run(argv, { timeoutMs: 5_000 }).catch(() => null)
+      if (!result || result.exitCode !== 0) continue
+      for (const line of result.stdout.split('\n')) if (line.trim()) gone.add(line.trim())
+    }
     if (gone.size === 0) return
     const current = await this.host.storeGet(STORE_LAUNCHES)
     const all = Array.isArray(current) ? (current as LaunchRecord[]) : []
@@ -744,6 +919,7 @@ export class PlannotatorMod {
     this.timer = this.host.every(TICK_MS, () => {
       void this.tick()
     })
+    this.noteTick()
   }
 
   private stopTimerIfIdle(): void {
@@ -806,7 +982,11 @@ export class PlannotatorMod {
       })
       if (result.exitCode !== 0) return { error: result.stderr.trim() || `launcher exited ${result.exitCode}` }
     } catch (error) {
-      return { error: error instanceof Error ? error.message : String(error) }
+      const message = error instanceof Error ? error.message : String(error)
+      // Claude Code's guard held the start until the call is allowed (early-run.ts): nothing
+      // started, and the call opens again at tool.run in a launch of its own.
+      if (isEarlyRunRefusal(message)) await this.host.run(cleanupArgv(dir), { timeoutMs: 5_000 }).catch(() => undefined)
+      return { error: message }
     }
     const target = extra.target ?? modTargetFor(kind, cliArgv.slice(2), cwd)
     const record: LaunchRecord = {
@@ -929,12 +1109,12 @@ export class PlannotatorMod {
    * `context` (no turn starts). `toolName` is `plannotator_inbox` as this
    * session registered it, when it did.
    */
-  async openInbox(toolName?: string | null): Promise<{ text: string; context?: string[] }> {
+  async openInbox(toolName?: string | null, brief = true): Promise<{ text: string; context?: string[] }> {
     const result = await this.host
       .run(inboxOpenArgv(), { env: { PLANNOTATOR_DATA_DIR: this.session.dataDir }, timeoutMs: INBOX_OPEN_TIMEOUT_MS })
       .catch((error: unknown) => ({ exitCode: -1, stdout: '', stderr: error instanceof Error ? error.message : String(error) }))
     const text = inboxOpenAnswer(result)
-    return inboxOpened(result) ? { text, context: [inboxCommandBriefing(toolName ?? undefined)] } : { text }
+    return brief && inboxOpened(result) ? { text, context: [inboxCommandBriefing(toolName ?? undefined)] } : { text }
   }
 
   /** `/plannotator-review`, `/plannotator-annotate`, `/plannotator-last`: open and return at once. */
@@ -989,7 +1169,8 @@ export class PlannotatorMod {
     // A list of files is one review of all of them (a bundle), named as such.
     const bundle = Array.isArray(call.target)
     const subject = bundle ? plannotatorBundleSubject(targets) : subjectFor(action, targets)
-    const tailscale = call.tailscale === true
+    const tailscale = call.tailscale === true || call.cloudflareAccess === true
+    const unavailable = call.cloudflareAccess === true ? PLANNOTATOR_TOOL_CLOUDFLARE_ACCESS_UNAVAILABLE_TEXT : PLANNOTATOR_TOOL_TAILSCALE_UNAVAILABLE_TEXT
     const opened = await this.open(action, plannotatorToolArgs(call), subject, {
       ...(gate ? { deliverApproval: true } : {}),
       ...(tailscale ? { tailscaleAsked: true } : {}),
@@ -1001,7 +1182,7 @@ export class PlannotatorMod {
         // A CLI from before `--tailscale` refuses the word (an unknown flag or
         // file). A current CLI's publish failure (`--tailscale: Tailscale is
         // not running`, signed out, port routed) is shown as it is.
-        if (tailscale && isOlderCliTailscaleRefusal(opened.text)) return { deny: PLANNOTATOR_TOOL_TAILSCALE_UNAVAILABLE_TEXT }
+        if (tailscale && isOlderCliTailscaleRefusal(opened.text)) return { deny: unavailable }
         return { deny: opened.text }
       case 'starting':
         return { text: plannotatorToolOpenedText(opened.subject, undefined, gate, opened.sessionId, opened.target) }
@@ -1011,7 +1192,7 @@ export class PlannotatorMod {
           // predates #2166) or not on the tailnet at all (it ignored the
           // flag): say so and do not leave it open, never a silent downgrade.
           await this.abandonLaunch(opened.sessionId)
-          return { deny: PLANNOTATOR_TOOL_TAILSCALE_UNAVAILABLE_TEXT }
+          return { deny: unavailable }
         }
         return {
           text: plannotatorToolOpenedText(
@@ -1467,7 +1648,7 @@ export class PlannotatorMod {
   private planHistoryRoot(): Promise<string | null> {
     this.historyRoot ??= (async () => {
       const root = this.session.root ? await this.session.root().catch(() => null) : null
-      return root && root.startsWith('/') ? root : null
+      return root && isAbsolutePath(root) ? root : null
     })()
     return this.historyRoot
   }
@@ -1553,12 +1734,13 @@ export class PlannotatorMod {
 
   private async tick(): Promise<void> {
     if (this.disposed) return
+    this.noteTick()
     this.tickCount += 1
     if (this.tickCount % LEASE_EVERY_TICKS === 0) {
       const now = await this.host.now()
       // Still waiting for Claude to go idle: keep saying so.
       for (const record of this.awaitingIdle.values()) {
-        await this.host.writeFile(fileIn(record.dir, 'watcher'), JSON.stringify({ owner: this.instanceId, at: now, touchedAt: 0 })).catch(() => undefined)
+        await this.host.writeFile(fileIn(record.dir, 'watcher'), this.leaseText(this.instanceId, now, 0)).catch(() => undefined)
       }
       for (const record of [...this.claimedElsewhere.values()]) await this.watchClaimedElsewhere(record).catch(() => undefined)
     }
@@ -1656,9 +1838,17 @@ export class PlannotatorMod {
       if (launch.kind === 'plan' && (await this.lacksModPlan(launch))) {
         await this.fallBackToClassicPlans(launch)
         this.delivering = this.delivering
-          .then(() => this.host.submit(`Plannotator: ${launch.subject} — not opened.\n\n${CLASSIC_PLAN_RETRY_TEXT}`))
-          .catch(() => undefined)
+          // Dropped (Claude Code holds plugins' input): tried again after the next input, as a decision is.
+          .then(() => this.submitDecision(launch.subject, `Plannotator: ${launch.subject} — not opened.\n\n${CLASSIC_PLAN_RETRY_TEXT}`, { quiet: true }))
+          .then(() => undefined, () => undefined)
         await this.delivering
+        return
+      }
+      // The CLI ended a review whose session was gone (no Claude Code process held its lease, and no tab had it open): no decision was taken.
+      // The words are a copy of `REVIEW_AGENT_GONE_MOD_LOG` in packages/shared/review-agent-gone-words.ts (this folder imports nothing outside it).
+      if (code === String(REVIEW_AGENT_GONE_EXIT_CODE) && launch.kind === 'review') {
+        this.host.log(`The review of ${launch.subject} ended while no Claude Code session was open for it. Your comments are saved as a draft; open a review of the same changes to get them back.`)
+        await this.forget(launch)
         return
       }
       // Exited without a decision: a crash, a kill, or a startup failure we did not wait for.
@@ -1771,7 +1961,8 @@ export class PlannotatorMod {
       launch.leader = false
       return false
     }
-    await this.host.writeFile(path, JSON.stringify({ owner: this.instanceId, at: now, touchedAt: launch.touchedAt })).catch(() => undefined)
+    await this.knowHostPid()
+    await this.host.writeFile(path, this.leaseText(this.instanceId, now, launch.touchedAt)).catch(() => undefined)
     if (!launch.leader) this.host.debug(`launch ${launch.id}: watching it (lease ${this.instanceId})`)
     launch.leader = true
     return true
@@ -1803,7 +1994,7 @@ export class PlannotatorMod {
     if (reopenable) this.refreshStatus()
     else await this.forget(launch)
     await this.host
-      .writeFile(fileIn(launch.dir, 'watcher'), JSON.stringify({ owner: this.instanceId, at: await this.host.now(), touchedAt: 0 }))
+      .writeFile(fileIn(launch.dir, 'watcher'), this.leaseText(this.instanceId, await this.host.now(), 0))
       .catch(() => undefined)
     const delivery = deliveryFor(record, {
       // A review switched in place to another PR is named after that PR.
@@ -1814,6 +2005,7 @@ export class PlannotatorMod {
       ...(launch.target !== undefined ? { target: launch.target } : {}),
     })
     // Several decisions are delivered one by one, in the order they arrived.
+    let delivered = true
     this.delivering = this.delivering.then(async () => {
       if (delivery.action === 'log') {
         this.host.log(delivery.text)
@@ -1822,13 +2014,13 @@ export class PlannotatorMod {
       }
       if (delivery.overflow) await this.host.writeFile(delivery.overflow.path, delivery.overflow.text)
       this.host.toast(`${launch.subject} — feedback received`)
-      await this.host.submit(delivery.text).catch((error: unknown) => {
-        this.host.log(`Could not send the ${launch.subject} decision to Claude (${error instanceof Error ? error.message : String(error)}).`)
-      })
+      delivered = await this.submitDecision(launch.subject, delivery.text)
     }).catch(() => undefined)
     // `$.prompt.submit` resolves once Claude was idle and took the turn: a long
     // turn means a long wait, which this process may not survive (quit, crash).
     await this.delivering
+    // Ended while a dropped decision waited for input: the claim stays undelivered, and a restore reports it.
+    if (!delivered) return
     if (reopenable) {
       // Ready for its next decision: the record and the claim go, so the next one is claimed afresh.
       await this.host.run(rearmArgv(launch.dir), { timeoutMs: 5_000 }).catch(() => undefined)
@@ -1857,6 +2049,36 @@ export class PlannotatorMod {
     this.host.debug(`launch ${launch.id}: ended, its server stopped`)
     await this.forget(launch)
     await this.host.run(cleanupArgv(launch.dir), { timeoutMs: 5_000 }).catch(() => undefined)
+  }
+
+  /**
+   * A decision's turn. One Claude Code dropped (`PromptDropped`: the person
+   * stopped the session and nobody has typed since) is tried again after the
+   * next prompt or turn start, so it goes in at the idle after the person's
+   * input. False: the instance was disposed while it waited, nothing went in.
+   * `quiet`: a failure is not logged (the classic-plan retry never logged one).
+   */
+  private async submitDecision(subject: string, text: string, options: { quiet?: boolean } = {}): Promise<boolean> {
+    for (;;) {
+      try {
+        await this.host.submit(text)
+        return true
+      } catch (error) {
+        if (!(error instanceof PromptDropped)) {
+          if (!options.quiet) this.host.log(`Could not send the ${subject} decision to Claude (${error instanceof Error ? error.message : String(error)}).`)
+          return true
+        }
+        if (this.disposed) return false
+        this.host.debug(`decision for ${subject} was not taken (${error.reason}); it waits for the next input`)
+        await new Promise<void>((resolve) => this.inputWaiters.push(resolve))
+        if (this.disposed) return false
+      }
+    }
+  }
+
+  /** Input moved (a prompt entered, a turn started) or the instance ended: dropped decisions try again. */
+  private inputMoved(): void {
+    for (const resolve of this.inputWaiters.splice(0)) resolve()
   }
 
   private async forget(launch: LiveLaunch): Promise<void> {
@@ -1924,7 +2146,11 @@ export class PlannotatorMod {
     )
     const wasOurs = !!turnId && this.turns.ownsTurn(turnId)
     this.turns.onPromptEntered(prompt)
+    // Auto reload: a prompt into a turn already running gets no turn.start of its own (that turn keeps the
+    // session busy); a new one counts as on its way in until its turn.start.
+    this.autoReload?.notePromptLeft(turnId ? 'into-turn' : 'new-turn')
     if (!fromUs) this.inbox?.onForeignPrompt(prompt)
+    if (!fromUs) this.inputMoved()
     if (wasOurs && turnId && this.turns.isTakenOver(turnId)) this.host.debug(`ask turn ${turnId} taken over`)
     // The person typed here: decisions should arrive in this conversation.
     if (originKind === 'composer') void this.touchLaunches()
@@ -1933,16 +2159,44 @@ export class PlannotatorMod {
   /** A prompt reached prompt.submit, before the hooks beneath it ran, from register.ts. */
   onPromptSubmitting(prompt: Omit<EnteredPrompt, 'text'>): void {
     this.turns.onPromptSubmitting(prompt)
+    // Between Enter and turn.start no turn is counted yet: auto reload waits while the prompt is submitted.
+    this.autoReload?.notePromptSubmitting()
   }
 
   /** A prompt announced by onPromptSubmitting did not enter, from register.ts. */
   onPromptDropped(prompt: Omit<EnteredPrompt, 'text'>): void {
     this.turns.onPromptDropped(prompt)
+    this.autoReload?.notePromptLeft('dropped')
   }
 
   /** A main-loop model request is about to go out (every turn.step without an agent id), from register.ts. */
   onMainStep(turnId: string): void {
     this.inbox?.onMainStep(turnId)
+  }
+
+  /** `tool.check` answered `ask` for a call: a permission prompt is up in the terminal (terminal-prompts.ts). */
+  async onToolAsked(callId: string, agentId?: string): Promise<void> {
+    this.prompts.asked(callId, agentId, await this.host.now())
+  }
+
+  /** An `AskUserQuestion` call started: a question is up in the terminal. */
+  async onQuestionAsked(callId: string, agentId?: string): Promise<void> {
+    this.prompts.question(callId, agentId, await this.host.now())
+  }
+
+  /** The call was allowed and runs (`tool.run`): its permission prompt is over. */
+  onToolRan(callId: string): void {
+    this.prompts.ran(callId)
+  }
+
+  /** The call settled (its `tool.call` returned): nothing of it waits. */
+  onToolSettled(callId: string): void {
+    this.prompts.settled(callId)
+  }
+
+  /** A model request of a loop is about to go out (every turn.step): what that loop waited on was answered. */
+  onLoopStep(agentId?: string): void {
+    this.prompts.stepped(agentId)
   }
 
   /** A model request of a turn is about to go out (turn.step), from register.ts. */
@@ -1961,8 +2215,12 @@ export class PlannotatorMod {
     // background one included), but its end is not counted (register.ts
     // filters turn.complete by agent id), so counting the start left the
     // session busy after the main turn ended, and the Inbox's replies waited.
+    // Auto reload does not wait for subagents either.
     if (agentId) return
     this.host.debug(`turn.start ${turnId}: ${JSON.stringify(text.slice(0, 160))}`)
+    this.inbox?.onMainTurnStart()
+    this.autoReload?.onInputMoved()
+    this.inputMoved()
     const drop = this.turns.onTurnStart(turnId, text)
     if (drop) await this.host.abortTurn(drop).catch(() => undefined)
     this.pushBridgeStatus()
@@ -1971,6 +2229,7 @@ export class PlannotatorMod {
   onTurnComplete(turnId: string, answer: string, aborted: boolean): void {
     this.host.debug(`turn.complete ${turnId}${aborted ? ' (aborted)' : ''}: ${answer.length} chars`)
     this.turns.onTurnComplete(turnId, answer, aborted)
+    this.prompts.ended()
     this.inbox?.onMainTurnComplete(turnId)
     this.pushBridgeStatus()
     // The review loop: the agent's answer joins an open `last` screen's picker.

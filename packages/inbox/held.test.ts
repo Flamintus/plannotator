@@ -5,7 +5,11 @@
  */
 import { describe, expect, test } from 'bun:test';
 import type { InboxListRow, InboxListSection } from '@plannotator/core/inbox-types';
-import { addOwnThreads, adoptKeepingOpen, drawnSection, heldNotice, listGroups, markHeldRowArchived, markHeldRowLooked, putRowBack, refreshHeldRows, settleOwn, settlesOnBack, settleThread } from './held';
+import { addOwnThreads, adoptKeepingOpen, drawnSection, goneRows, heldNotice, listGroups, markHeldRowLooked, priorityChangedRows, putReadRowBack, putRowBack, refreshHeldRows, replaceHeldRow, settleOwn, settlesOnBack, settleThread, snoozeChangedRows } from './held';
+
+/** A row drawn archived on screen: the held rules still take one (the person's own archive leaves at once, archiveLeave.ts). */
+const drawnArchived = (shown: InboxListSection[], threadId: string, at: string): InboxListSection[] =>
+  shown.map((section) => ({ ...section, threads: section.threads.map((r) => (r.thread_id === threadId ? { ...r, resolved_at: at, section: 'quiet', unread: false } : r)) }));
 
 function row(id: string, project: string, last_at: string, last_author: 'agent' | 'person'): InboxListRow {
   return { thread_id: id, project: { id: `prj_${project}`, name: project }, last_at, last_author } as InboxListRow;
@@ -104,6 +108,23 @@ describe('heldNotice', () => {
 });
 
 describe('refreshHeldRows', () => {
+  // The failure this guards: every list read drew the whole list (and the window with it) again, though most reads
+  // after a record or an own save change no row on screen.
+  test('a read that changes no row on screen keeps the list drawn, and a changed row changes only its section', () => {
+    const a = row('a', 'billing-svc', '2026-10-07T10:00:00Z', 'agent');
+    const b = row('b', 'docs-site', '2026-10-07T10:01:00Z', 'agent');
+    const shown: InboxListSection[] = [
+      { id: 'waiting', label: 'Waiting on you', threads: [a] },
+      { id: 'quiet', label: 'Quiet', threads: [b] },
+    ];
+    expect(refreshHeldRows(shown, [{ id: 'quiet', label: 'Quiet', threads: [b, a] }])).toBe(shown);
+    const seen = { ...b, unseen: 0, subject: 'Seen' } as InboxListRow;
+    const next = refreshHeldRows(shown, [{ id: 'quiet', label: 'Quiet', threads: [seen, a] }], { threadId: 'b' });
+    expect(next).not.toBe(shown);
+    expect(next[0]).toBe(shown[0]);
+    expect(next[1]!.threads[0]).toBe(seen);
+  });
+
   // The failure this guards: after the person's reply was delivered, the held
   // list kept the row's whole old state, so it said "Saved for <agent>" until
   // a reload while the thread beside it said "Delivered".
@@ -175,14 +196,13 @@ describe('settleOwn', () => {
     expect(ids(settled)).toEqual({ new: ['kept'] });
   });
 
-  // The failure this guards: a thread archived while it was open (held in
-  // place by markHeldRowArchived) stayed in the list after the close, or an
-  // agent's message that brought it back from the archive came in with the
-  // close instead of waiting behind "N new".
-  test('a thread archived while open leaves at the settle; an agent bringing it back waits for Show', () => {
+  // The failure this guards: a row drawn archived stayed in the list after
+  // the close, or an agent's message that brought it back from the archive
+  // came in with the close instead of waiting behind "N new".
+  test('a row drawn archived leaves at the settle; an agent bringing it back waits for Show', () => {
     const open = { ...r('archived', 'waiting', 3), resolved_at: null, unread: true } as InboxListRow;
     const other = { ...r('other', 'waiting', 2), resolved_at: null } as InboxListRow;
-    const shown = markHeldRowArchived(six({ waiting: [open, other] }), 'archived', at(4));
+    const shown = drawnArchived(six({ waiting: [open, other] }), 'archived', at(4));
     // The list the window reads leaves the archived thread out.
     expect(ids(settleOwn(shown, six({ waiting: [other] })))).toEqual({ waiting: ['other'] });
     // An agent wrote in it after the archive: it is back in the list, as news, which waits.
@@ -228,21 +248,17 @@ describe('a thread the person brought back', () => {
   });
 });
 
-describe('markHeldRowArchived', () => {
-  // The failure this guards: the window's list leaves archived threads out, so
-  // refreshHeldRows keeps a row whose thread was just archived as it was (bold,
-  // "Waiting") for as long as the person stays in the thread.
-  test('the archived row shows archived in place; the others and the order stay; the next list read keeps it', () => {
-    const a = { ...row('a', 'billing-svc', '2026-10-07T10:00:00Z', 'agent'), section: 'waiting', unread: true, resolved_at: null } as InboxListRow;
-    const b = { ...row('b', 'docs-site', '2026-10-07T09:00:00Z', 'agent'), section: 'waiting', unread: true, resolved_at: null } as InboxListRow;
-    const marked = markHeldRowArchived(sections(a, b), 'a', '2026-10-07T10:30:00Z');
-    expect(marked[0]!.threads.map((r) => r.thread_id)).toEqual(['a', 'b']);
-    expect(marked[0]!.threads[0]).toMatchObject({ resolved_at: '2026-10-07T10:30:00Z', section: 'quiet', unread: false });
-    expect(marked[0]!.threads[1]).toBe(b);
-    // The next read of the list (archived left out) keeps it as shown.
-    expect(refreshHeldRows(marked, sections(b))[0]!.threads[0]).toBe(marked[0]!.threads[0]);
-    // Unarchived again: the list has it, and its fresh state replaces the archived one.
-    expect(refreshHeldRows(marked, sections(a, b))[0]!.threads[0]).toBe(a);
+describe('goneRows', () => {
+  // The failure this guards: a thread archived in another window, on the phone or by its agent stayed on screen
+  // here until the list settled; or the open thread's row vanished under the reader.
+  test('a row the read no longer lists leaves; the open thread and a row drawn archived stay', () => {
+    const a = { ...row('a', 'billing-svc', '2026-10-07T10:00:00Z', 'agent'), section: 'waiting', resolved_at: null } as InboxListRow;
+    const b = { ...row('b', 'docs-site', '2026-10-07T09:00:00Z', 'agent'), section: 'waiting', resolved_at: null } as InboxListRow;
+    const c = { ...row('c', 'docs-site', '2026-10-07T08:00:00Z', 'agent'), section: 'waiting', resolved_at: '2026-10-07T08:30:00Z' } as InboxListRow;
+    const latest = sections();
+    expect([...goneRows(sections(a, b, c), latest, null)]).toEqual(['a', 'b']);
+    expect([...goneRows(sections(a, b, c), latest, 'a')]).toEqual(['b']);
+    expect([...goneRows(sections(a, b), sections(a, b), null)]).toEqual([]);
   });
 });
 
@@ -330,7 +346,7 @@ describe('the open thread', () => {
   // not see vanished from the list on close.
   test('archived while open, then the agent writes in it before the close: unseen, it settles back unread', () => {
     const open = { ...r('open', 'billing-svc', 1, 'new', 0), unread: false, resolved_at: null } as InboxListRow;
-    const archivedShown = markHeldRowArchived(bySection(open, other), 'open', at(2));
+    const archivedShown = drawnArchived(bySection(open, other), 'open', at(2));
     // The agent's reply brings it back from the archive while it is still open: the row tells it in place.
     const cameBack = { ...r('open', 'billing-svc', 4, 'new', 1), resolved_at: at(2), back_from_archive: true } as InboxListRow;
     const whileOpen = refreshHeldRows(archivedShown, bySection(cameBack, other), OPEN);
@@ -376,6 +392,28 @@ describe('the open thread', () => {
     expect(settlesOnBack(shown, seen)).toBe(false);
     // An arrival not seen: it comes back unread, as before.
     expect(settlesOnBack(shown, arrived)).toBe(true);
+  });
+
+  test('settlesOnBack: a thread the person answered and sent while it covered the list leaves Waiting on you on Back; one still waiting stays as left', () => {
+    const waitingOpen = { ...r('open', 'billing-svc', 1, 'waiting', 0), unread: false } as InboxListRow;
+    const drawnWaiting = bySection(waitingOpen, other);
+    const answered = { ...waitingOpen, section: 'sent', last_at: at(3) } as InboxListRow;
+    expect(settlesOnBack(drawnWaiting, answered)).toBe(true);
+    expect(ids(settleThread(drawnWaiting, bySection(answered, other), 'open'))).toEqual(['new:other', 'sent:open']);
+    expect(settlesOnBack(drawnWaiting, waitingOpen)).toBe(false);
+  });
+
+  // The failure this guards: on a phone the person opened a routine's thread from Quiet and a run started while it was
+  // open (routineRunsEnter leaves the open thread's row alone). Back said no (nothing unseen, New waits on no one), so
+  // the row stayed folded in Quiet, and the next unchanged read never brought it in: folded for the whole run.
+  test("settlesOnBack: a routine's run that started while the thread was open brings its row from Quiet or Sent up under New", () => {
+    const quietOpen = r('open', 'billing-svc', 1, 'quiet', 0);
+    const runGoing = { ...r('open', 'billing-svc', 1, 'new', 0), unread: false, scheduled_running: true } as InboxListRow;
+    expect(settlesOnBack(bySection(quietOpen, other), runGoing)).toBe(true);
+    expect(ids(settleThread(bySection(quietOpen, other), bySection(runGoing, other), 'open'))).toEqual(['new:open,other']);
+    expect(settlesOnBack(bySection({ ...quietOpen, section: 'sent' }, other), runGoing)).toBe(true);
+    // Already drawn in New: as left.
+    expect(settlesOnBack(bySection({ ...quietOpen, section: 'new' }, other), runGoing)).toBe(false);
   });
 });
 
@@ -447,8 +485,8 @@ describe('adoptKeepingOpen', () => {
     expect(adoptKeepingOpen(shown, latest, 'a')[0]!.threads.map((r) => r.thread_id)).toEqual(['x', 'a', 'y']);
   });
 
-  // The window reads without archived threads: a thread the person archived while it is open is
-  // not in the read, and its row (drawn Archived by markHeldRowArchived) must not vanish under them.
+  // The window reads without archived threads: an open thread's row the read leaves out must not
+  // vanish under the reader (archiveLeave.ts `rowsBack` puts a row back by the same rule).
   test('an open thread the read leaves out (archived while open) stays as drawn, still Archived', () => {
     const archivedRow = { ...at('a', '2026-10-20T10:00:00Z', 'quiet'), resolved_at: '2026-10-20T10:05:00Z' } as InboxListRow;
     const shown = two([at('b', '2026-10-20T11:00:00Z', 'new'), archivedRow, at('c', '2026-10-20T09:00:00Z', 'new')], []);
@@ -488,6 +526,43 @@ describe('putRowBack (Undo of Mark read on a seen update held in New)', () => {
   });
 });
 
+// e2e S1 (tests/e2e/inbox-keyboard-journeys.spec.ts): Mark read on a row, another thread closes and the list
+// tidies (the read row goes into folded Quiet), then Undo. The Undo's write only swaps the row in place
+// (App.tsx afterWrite), so without putReadRowBack the row, waiting on the person again, stayed hidden in Quiet.
+describe('putReadRowBack (Undo of Mark read after the list settled)', () => {
+  const bySection = (...rows: InboxListRow[]): InboxListSection[] =>
+    (['stopped', 'holding', 'waiting', 'new', 'sent', 'quiet'] as const).map((id) => ({ id, label: id, threads: rows.filter((t) => t.section === id) }));
+  const at = (id: string, time: string, section: InboxListRow['section'], unread: boolean) => ({ ...row(id, 'shop', time, 'agent'), section, unread }) as InboxListRow;
+  const ids = (list: InboxListSection[]) => list.filter((s) => s.threads.length > 0).map((s) => `${s.id}:${s.threads.map((t) => t.thread_id).join(',')}`);
+
+  test('a settle put the read row into Quiet; Undo brings it back between the same neighbours, in its state now', () => {
+    const x = at('x', '2026-10-20T12:00:00Z', 'waiting', true);
+    const y = at('y', '2026-10-20T08:00:00Z', 'waiting', true);
+    const q = at('q', '2026-10-20T07:00:00Z', 'quiet', false);
+    const pressed = bySection(x, at('c', '2026-10-20T10:00:00Z', 'waiting', true), y, q);
+    // Mark read: the server's row is Quiet. The list holds still, then the tidy after a close settles it.
+    const read = at('c', '2026-10-20T10:00:00Z', 'quiet', false);
+    const settled = settleOwn(replaceHeldRow(pressed, read), bySection(x, y, read, q));
+    expect(ids(settled)).toEqual(['waiting:x,y', 'quiet:c,q']);
+    // Undo: the row waits on the person again. The write alone swaps it in place, still in Quiet.
+    const unread = at('c', '2026-10-20T10:00:00Z', 'waiting', true);
+    const latest = bySection(x, unread, y, q);
+    const written = addOwnThreads(replaceHeldRow(settled, unread), latest, ['c']);
+    expect(drawnSection(written, 'c')).toBe('quiet');
+    const back = putReadRowBack(written, pressed, unread)!;
+    expect(ids(back)).toEqual(['waiting:x,c,y', 'quiet:q']);
+    expect(back.find((s) => s.id === 'waiting')!.threads[1]).toBe(unread);
+  });
+
+  test('a row that never moved, or is not on screen, is left alone', () => {
+    const c = at('c', '2026-10-20T10:00:00Z', 'waiting', true);
+    const pressed = bySection(c);
+    expect(putReadRowBack(pressed, pressed, c)).toBeNull();
+    expect(putReadRowBack(bySection(), pressed, c)).toBeNull();
+    expect(putReadRowBack(pressed, bySection(), c)).toBeNull();
+  });
+});
+
 // Snooze (approval "inbox-snooze"): the band is one more group to the held list.
 describe('the Snoozed band', () => {
   const asleep = (r: InboxListRow) => ({ ...r, snoozed: { until: '2026-10-08T12:00:00Z', at: '2026-10-07T10:00:00Z' } }) as InboxListRow;
@@ -496,7 +571,7 @@ describe('the Snoozed band', () => {
   test("an agent's message in a snoozed thread is never news; its return is, and waits behind \"N new\" in the band", () => {
     const a = row('a', 'billing-svc', '2026-10-07T10:00:00Z', 'agent');
     const shown = model([], [asleep(a)]);
-    expect(shown.map((s) => s.id)).toEqual(['waiting', 'snoozed']);
+    expect(shown.map((s) => s.id)).toEqual(['priority', 'waiting', 'snoozed']);
     // The agent asks again while it sleeps: nothing to show.
     const asked = model([], [asleep({ ...a, last_at: '2026-10-07T11:00:00Z', last_agent_at: '2026-10-07T11:00:00Z' } as InboxListRow)]);
     expect(heldNotice(shown, asked).count).toBe(0);
@@ -521,10 +596,108 @@ describe('the Snoozed band', () => {
     const both = settleThread(settled, model([], [asleep(a), sooner]), 'b');
     expect(both.find((s) => s.id === 'snoozed')!.threads.map((r) => r.thread_id)).toEqual(['b', 'a']);
   });
+
+  // P1 of the #2716 review: with no thread open, `event: snoozes` settled the person's own pending reads and
+  // archives too, so a clock or another tab moved rows under the pointer. Only the rows whose snooze changed move.
+  test('snoozeChangedRows: a row snoozed or unsnoozed elsewhere moves; a return by the clock and every other row do not', () => {
+    const a = row('a', 'billing-svc', '2026-10-07T10:00:00Z', 'agent');
+    const b = row('b', 'docs-site', '2026-10-07T09:00:00Z', 'agent');
+    const c = row('c', 'docs-site', '2026-10-07T08:00:00Z', 'agent');
+    const d = row('d', 'docs-site', '2026-10-07T07:00:00Z', 'agent');
+    // On screen: a and b in Waiting, b read in place (held: section quiet), c and d snoozed in the band.
+    const readB = { ...b, section: 'quiet', unread: false } as InboxListRow;
+    const shown = model([a, readB], [asleep(c), asleep(d)]);
+    // Read now: a snoozed in another tab, c unsnoozed there, d back by the clock, b still read.
+    const back = { ...d, snooze_back: '2026-10-08T12:00:00Z', last_at: '2026-10-08T12:00:00Z' } as InboxListRow;
+    const latest = model([readB, { ...c, section: 'waiting' } as InboxListRow, back], [asleep(a)]);
+    const moving = snoozeChangedRows(shown, latest);
+    expect(moving.sort()).toEqual(['a', 'c']);
+    const next = moving.reduce((list, id) => settleThread(list, latest, id), shown);
+    expect(drawnSection(next, 'a')).toBe('snoozed');
+    expect(drawnSection(next, 'c')).toBe('waiting');
+    // b keeps its place in Waiting until the list settles; d waits behind "N new" in the band.
+    expect(drawnSection(next, 'b')).toBe('waiting');
+    expect(drawnSection(next, 'd')).toBe('snoozed');
+    // Nothing changed: nothing moves.
+    expect(snoozeChangedRows(next, latest).filter((id) => id !== 'd')).toEqual([]);
+  });
+
+  // N1 of the #2716 review: Undo of a write whose row the list already settled away puts the row back; a snoozed
+  // one goes into the band, not its own section.
+  test('addOwnThreads puts a snoozed row into the band, soonest first', () => {
+    const a = row('a', 'billing-svc', '2026-10-07T10:00:00Z', 'agent');
+    const b = row('b', 'docs-site', '2026-10-07T09:00:00Z', 'agent');
+    const shown = model([], [asleep(b)]);
+    const sooner = { ...asleep(a), snoozed: { until: '2026-10-07T18:00:00Z', at: '2026-10-07T10:00:00Z' } } as InboxListRow;
+    const next = addOwnThreads(shown, model([], [sooner, asleep(b)]), ['a']);
+    expect(next.find((s) => s.id === 'snoozed')!.threads.map((r) => r.thread_id)).toEqual(['a', 'b']);
+    expect(next.find((s) => s.id === 'waiting')!.threads).toEqual([]);
+  });
+});
+
+// The person's Priority: a group drawn first, taking its rows out of their sections. The failures this guards: a row
+// drawn twice or in its section, a held row leaving Priority at a settle, another tab's add not moving the row, and
+// agent news in a Priority thread moving it before Show.
+describe('the Priority group', () => {
+  const at = (minute: number) => `2026-10-07T10:${String(minute).padStart(2, '0')}:00Z`;
+  const r = (id: string, section: InboxListRow['section'], minute: number, extra: Partial<InboxListRow> = {}) =>
+    ({ ...row(id, 'docs-site', at(minute), 'agent'), section, unseen: 0, resolved_at: null, ...extra }) as InboxListRow;
+  const on = (minute: number) => ({ person: true, at: at(minute), ask: null }) as const;
+  const six = (...rows: InboxListRow[]): InboxListSection[] =>
+    (['stopped', 'holding', 'waiting', 'new', 'sent', 'quiet'] as const).map((id) => ({ id, label: id, threads: rows.filter((row) => row.section === id) }));
+  const ids = (list: InboxListSection[]) => list.filter((s) => s.threads.length).map((s) => `${s.id}:${s.threads.map((t) => t.thread_id).join(',')}`);
+  const asleep = (x: InboxListRow) => ({ ...x, snoozed: { until: '2026-10-08T12:00:00Z', at: at(0) } }) as InboxListRow;
+
+  test('Priority comes first, newest first, and its rows leave their sections; a snoozed or archived row is not in it', () => {
+    const list = listGroups({
+      sections: six(r('stop', 'stopped', 1, { priority: on(2) }), r('q', 'quiet', 9, { priority: on(1) }), r('w', 'waiting', 5), r('gone', 'quiet', 8, { priority: on(3), resolved_at: at(8) })),
+      snoozed: [asleep(r('nap', 'waiting', 7, { priority: on(4) }))],
+    });
+    expect(list[0]!.id).toBe('priority');
+    expect(list[0]!.label).toBe('Priority');
+    expect(ids(list)).toEqual(['priority:q,stop', 'waiting:w', 'quiet:gone', 'snoozed:nap']);
+    // None added: the group is empty, so it is not drawn.
+    expect(listGroups({ sections: six(r('w', 'waiting', 5)) })[0]!.threads).toEqual([]);
+  });
+
+  test('a held row drawn in Priority stays there at a settle; agent news in it waits for Show', () => {
+    const shown = listGroups({ sections: six(r('a', 'waiting', 1, { priority: on(1) }), r('b', 'new', 2)) });
+    // An agent wrote in `a`: the latest read has it in Stopped and unseen. It is held in Priority, counted as news.
+    const latest = listGroups({ sections: six(r('a', 'stopped', 6, { priority: on(1), unseen: 1 }), r('b', 'new', 2)) });
+    const settled = settleOwn(shown, latest);
+    expect(ids(settled)).toEqual(['priority:a', 'new:b']);
+    expect(heldNotice(settled, latest).count).toBe(1);
+    expect(priorityChangedRows(shown, latest)).toEqual([]);
+  });
+
+  test("priorityChangedRows: another tab's add and remove move their rows; nothing else does", () => {
+    const a = r('a', 'waiting', 5);
+    const b = r('b', 'quiet', 4, { priority: on(1) });
+    const c = r('c', 'new', 3);
+    const shown = listGroups({ sections: six(a, b, c) });
+    const latest = listGroups({ sections: six({ ...a, priority: on(9) }, { ...b, priority: null }, c) });
+    const moving = priorityChangedRows(shown, latest);
+    expect(moving.sort()).toEqual(['a', 'b']);
+    const next = moving.reduce((list, id) => settleThread(list, latest, id), shown);
+    expect(ids(next)).toEqual(['priority:a', 'new:c', 'quiet:b']);
+    expect(priorityChangedRows(next, latest)).toEqual([]);
+  });
+
+  test('settlesOnBack: a thread added or removed while open moves on Back; one only read in Priority stays', () => {
+    const a = r('a', 'waiting', 5);
+    const inWaiting = listGroups({ sections: six(a) });
+    expect(settlesOnBack(inWaiting, { ...a, priority: on(6) })).toBe(true);
+    const inPriority = listGroups({ sections: six({ ...a, priority: on(6) }) });
+    expect(settlesOnBack(inPriority, { ...a, priority: null })).toBe(true);
+    expect(settlesOnBack(inPriority, { ...a, priority: on(6) })).toBe(false);
+    // Waiting on the person, drawn in Priority: that is its place, not another group.
+    expect(settlesOnBack(inPriority, { ...a, section: 'stopped', priority: on(6) })).toBe(false);
+  });
 });
 
 // The open row is drawn read as its look goes out (the owner, 2026-11-02: its hover action must be Mark unread at
-// once). Unbolding a row that still waits on the person (a question, picks not sent) would hide that it waits.
+// once), in the group it is drawn in. A row with questions open unbolds too (the owner, 2026-11-08) and keeps its
+// group; only picks not sent ("Answered, not sent") keep a row bold, since it waits on the person's Send.
 describe('markHeldRowLooked', () => {
   const news = (id: string, extra: Partial<InboxListRow> = {}) =>
     ({ ...row(id, 'docs-site', '2026-10-07T10:00:00Z', 'agent'), section: 'new', unseen: 1, unread: true, answered_not_sent: false, ...extra }) as InboxListRow;
@@ -537,12 +710,16 @@ describe('markHeldRowLooked', () => {
     expect(rowIn(looked, 'b')).toMatchObject({ unseen: 1, unread: true });
   });
 
-  test('a row that still waits on the person stays bold', () => {
+  test('a row with questions open reads seen and not bold where it is; picks not sent stay bold', () => {
     const list: InboxListSection[] = [
+      { id: 'stopped', label: 'Stopped on you', threads: [news('s', { section: 'stopped' })] },
+      { id: 'holding', label: 'Holding up work', threads: [news('h', { section: 'holding' })] },
       { id: 'waiting', label: 'Waiting on you', threads: [news('q', { section: 'waiting' })] },
       { id: 'new', label: 'New since you looked', threads: [news('p', { answered_not_sent: true })] },
     ];
-    expect(rowIn(markHeldRowLooked(list, new Set(['q'])), 'q')).toMatchObject({ unseen: 0, unread: true, section: 'waiting' });
-    expect(rowIn(markHeldRowLooked(list, new Set(['p'])), 'p')).toMatchObject({ unseen: 0, unread: true });
+    const looked = markHeldRowLooked(list, new Set(['s', 'h', 'q', 'p']));
+    expect(looked.map((s) => `${s.id}:${s.threads.map((r) => r.thread_id).join(',')}`)).toEqual(['stopped:s', 'holding:h', 'waiting:q', 'new:p']);
+    for (const id of ['s', 'h', 'q']) expect(rowIn(looked, id)).toMatchObject({ unseen: 0, unread: false });
+    expect(rowIn(looked, 'p')).toMatchObject({ unseen: 0, unread: true });
   });
 });

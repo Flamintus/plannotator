@@ -12,6 +12,7 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { parseInboxQuestionBlocks } from '@plannotator/core/inbox-questions';
 import type { InboxMessageWire, InboxProject, InboxQuestion, InboxThread } from '@plannotator/core/inbox-types';
+import { expectFocusOn } from '../../tests/helpers/focus';
 
 const hasDom = typeof document !== 'undefined';
 // Viewer pulls in web-highlighter, which reads `window` at module-eval time.
@@ -236,10 +237,10 @@ test.skipIf(!hasDom)('a link between the cards scrolls to the other card, focuse
   const [q1] = thread.messages[0]!.questions!;
   const fresh = card(el, M2, thread.messages[1]!.questions![0]!.key);
   act(() => (card(el, M1, q1!.key).querySelector('.ib-q-link') as HTMLButtonElement).click());
-  expect(document.activeElement).toBe(fresh);
+  expectFocusOn(fresh, 'the new card');
   expect(fresh.classList.contains('ib-q-target')).toBe(true);
   act(() => (fresh.querySelector('.ib-q-link') as HTMLButtonElement).click());
-  expect(document.activeElement).toBe(card(el, M1, q1!.key));
+  expectFocusOn(card(el, M1, q1!.key), 'the replaced card');
 });
 
 test.skipIf(!hasDom)('no replacement: "No longer applies", and the row links to the agent\'s message', async () => {
@@ -264,7 +265,7 @@ function typeWords(text: HTMLTextAreaElement, words: string) {
 test.skipIf(!hasDom)('the stale guard: a pick replaced while the person writes stops Send once, says why, and Esc keeps editing', async () => {
   const el = await render(before());
   act(() => button(el, 'Edit draft').click());
-  const text = el.querySelector('textarea') as HTMLTextAreaElement;
+  const text = el.querySelector('textarea:not([data-question-other])') as HTMLTextAreaElement;
   // The person types; then the agent replaces question 1.
   typeWords(text, 'Leaning this way for now.');
   act(() => root!.render(pane(after('replace'))));
@@ -281,7 +282,7 @@ test.skipIf(!hasDom)('the stale guard: a pick replaced while the person writes s
   expect(guard.getAttribute('role')).toBe('alertdialog');
   expect(guard.querySelector('h3')?.textContent).toBe('Question 1 changed before you sent');
   expect(guard.textContent).toContain(`Your pick, ${PICK}, will not be sent.`);
-  expect(document.activeElement).toBe(guard);
+  expectFocusOn(guard, 'the stale guard');
   expect(posted.filter((p) => p.path.endsWith('/reply'))).toEqual([]);
   expect(guard.querySelector('[data-guard-send-rest]')?.textContent).toBe('Send your words only');
 
@@ -289,7 +290,7 @@ test.skipIf(!hasDom)('the stale guard: a pick replaced while the person writes s
   act(() => guard.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })));
   await settle();
   expect(el.querySelector('[data-stale-guard]')).toBeNull();
-  expect((el.querySelector('textarea') as HTMLTextAreaElement).value).toBe(text.value);
+  expect((el.querySelector('textarea:not([data-question-other])') as HTMLTextAreaElement).value).toBe(text.value);
   expect(document.activeElement?.textContent).toBe('Send');
 
   // Once per replacement: Send now goes, with the words only (no pick).
@@ -307,7 +308,7 @@ test.skipIf(!hasDom)('the stale guard: a pick replaced while the person writes s
 test.skipIf(!hasDom)('Answer the new question keeps the draft and goes to the new card', async () => {
   const el = await render(before());
   act(() => button(el, 'Edit draft').click());
-  typeWords(el.querySelector('textarea') as HTMLTextAreaElement, 'Leaning this way for now.');
+  typeWords(el.querySelector('textarea:not([data-question-other])') as HTMLTextAreaElement, 'Leaning this way for now.');
   act(() => root!.render(pane(after('replace'))));
   await settle();
   act(() => button(el, 'Send').click());
@@ -317,8 +318,8 @@ test.skipIf(!hasDom)('Answer the new question keeps the draft and goes to the ne
   await new Promise((resolve) => setTimeout(resolve, 20));
   const thread = after('replace');
   expect(el.querySelector('[data-stale-guard]')).toBeNull();
-  expect(document.activeElement).toBe(card(el, M2, thread.messages[1]!.questions![0]!.key));
-  expect((el.querySelector('textarea') as HTMLTextAreaElement).value).not.toBe('');
+  expectFocusOn(card(el, M2, thread.messages[1]!.questions![0]!.key), 'the new card');
+  expect((el.querySelector('textarea:not([data-question-other])') as HTMLTextAreaElement).value).not.toBe('');
   expect(posted.filter((p) => p.path.endsWith('/reply'))).toEqual([]);
 });
 

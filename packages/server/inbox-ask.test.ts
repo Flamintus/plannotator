@@ -1,7 +1,7 @@
 /**
  * Ask AI's conversation file and routes through a running Inbox on a temp data
  * dir: the agent writes through the official MCP client, the person through
- * requests shaped as the window's. Guards the setting that hides it all, that
+ * requests shaped as the window's. Guards that it is on with no switch, that
  * words are neither lost nor saved twice, that a conversation goes with its
  * thread, and that only the owner's own window can ask or read.
  */
@@ -10,7 +10,6 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSyn
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
-import { resolveInboxAskAi } from "@plannotator/shared/config";
 import { INBOX_ASK_FILE_MAX, INBOX_ASK_TEXT_MAX, writeInboxAsk, type InboxAskConversation } from "@plannotator/shared/inbox/ask";
 import { SESSION_BRIDGE_POLL_PATH } from "@plannotator/ai/session-bridge-pull";
 import { INBOX_ASK_POLL_FIELD, INBOX_BRIDGE_POLL_PATH, inboxAskBridgeBase } from "@plannotator/shared/inbox/connection";
@@ -43,12 +42,12 @@ async function connect(server: InboxServer): Promise<Client> {
   return client;
 }
 
-async function setup(askAi = true) {
+async function setup() {
   const root = scratch();
   const project = join(root, "api");
   mkdirSync(project, { recursive: true });
   const dataDir = join(root, "data");
-  const server = await startInboxServer({ dataDir, askAi, binaryPath: null, askTimes: { connectWaitMs: 0 } });
+  const server = await startInboxServer({ dataDir, binaryPath: null, askTimes: { connectWaitMs: 0 } });
   servers.push(server);
   return { server, client: await connect(server), project, dataDir, root };
 }
@@ -137,50 +136,25 @@ function listen(response: Response) {
   return { frames, stop: () => reader.cancel().then(() => done) };
 }
 
-describe("off, the default", () => {
-  test("every ask route is the unknown route, whoever asks, and nothing is written", async () => {
-    const { server, client, project, dataDir } = await setup(false);
-    const { thread_id } = await agentSends(client, project, "session-a", "Ship it?");
-    const unknown = await fromWindow(server, `/api/inbox/threads/${thread_id}/no-such-route`);
-    const answer = await unknown.json();
-    expect(unknown.status).toBe(404);
-
-    for (const response of [
-      await fromWindow(server, askPath(thread_id)),
-      await fromWindow(server, askPath(thread_id), { turn_id: "turn-0001", question: "Why?" }),
-      await fromWindow(server, askPath(thread_id, "/seen"), { seen_at: new Date().toISOString() }),
-      await fromWindow(server, askPath(thread_id, "/end"), {}),
-      // Without the window's headers too: a client cannot tell off from "refused".
-      await fetch(`http://127.0.0.1:${server.port}${askPath(thread_id)}`),
-    ]) {
-      expect(response.status).toBe(404);
-      expect(await response.json()).toEqual(answer);
-    }
-    expect(existsSync(join(inboxDir(dataDir), "ask"))).toBe(false);
-  });
-
-  test("the setting is read when the Inbox starts: unset is off, and only 1, true or on turn it on", async () => {
+describe("on for everyone", () => {
+  test("with no switch and Code review off, every ask route answers and the settings say so", async () => {
     const previous = process.env.PLANNOTATOR_INBOX_ASK_AI;
     try {
-      delete process.env.PLANNOTATOR_INBOX_ASK_AI;
-      const root = scratch();
-      const off = await startInboxServer({ dataDir: join(root, "off"), binaryPath: null });
-      servers.push(off);
-      process.env.PLANNOTATOR_INBOX_ASK_AI = "1";
-      const on = await startInboxServer({ dataDir: join(root, "on"), binaryPath: null });
-      servers.push(on);
-      const client = await connect(on);
-      const { thread_id } = await agentSends(client, join(root, "on"), "session-a", "Ship it?");
-      expect((await fromWindow(on, askPath(thread_id))).status).toBe(200);
-      // Set after the start: it changes nothing until the next start.
-      expect((await fromWindow(off, askPath("msg_anything"))).status).toBe(404);
-      expect(((await (await fromWindow(off, askPath("msg_anything"))).json()) as { code: string }).code).toBe("not_found");
+      // A leftover from when this was a switch: it no longer turns Ask off.
+      process.env.PLANNOTATOR_INBOX_ASK_AI = "0";
+      const { server, client, project } = await setup();
+      const settings = (await (await fromWindow(server, "/api/inbox/settings")).json()) as { ask_ai?: boolean; code_review?: { on?: boolean } };
+      expect(settings.code_review?.on).not.toBe(true);
+      expect(settings.ask_ai).toBe(true);
+      const { thread_id } = await agentSends(client, project, "session-a", "Ship it?");
+      expect(await conversation(server, thread_id)).toBeNull();
+      expect((await fromWindow(server, "/api/inbox/ask")).status).toBe(200);
+      expect((await ask(server, thread_id, "turn-0001", "Why?")).status).toBe(200);
+      expect((await fromWindow(server, askPath(thread_id, "/seen"), { seen_at: new Date().toISOString() })).status).toBe(200);
     } finally {
       if (previous === undefined) delete process.env.PLANNOTATOR_INBOX_ASK_AI;
       else process.env.PLANNOTATOR_INBOX_ASK_AI = previous;
     }
-    for (const value of ["1", "true", "on", " ON "]) expect(resolveInboxAskAi({ PLANNOTATOR_INBOX_ASK_AI: value })).toBe(true);
-    for (const value of [undefined, "", "0", "false", "off", "yes"]) expect(resolveInboxAskAi({ PLANNOTATOR_INBOX_ASK_AI: value })).toBe(false);
   });
 });
 
@@ -190,9 +164,11 @@ describe("the conversation file", () => {
     const { thread_id } = await agentSends(client, project, "session-a", "Ship it?");
     expect(await conversation(server, thread_id)).toBeNull();
 
-    const response = await ask(server, thread_id, "turn-0001", "Why this region?", { passage: "us-east-1" });
+    const source = '[Quoted from plan.md (/work/plan.md, attached to this thread; the version sent, unchanged), line 4, under "Region".]';
+    const response = await ask(server, thread_id, "turn-0001", "Why this region?", { passage: "us-east-1", source });
     expect(response.status).toBe(200);
-    expect(((await response.json()) as { turn: unknown }).turn).toMatchObject({ id: "turn-0001", session: "session-a", host: "claude-code", question: "Why this region?", passage: "us-east-1" });
+    // A Side's source is kept with the turn, so Ask again sends it to the agent again.
+    expect(((await response.json()) as { turn: unknown }).turn).toMatchObject({ id: "turn-0001", session: "session-a", host: "claude-code", question: "Why this region?", passage: "us-east-1", source });
 
     const file = askFile(dataDir, thread_id);
     expect(statSync(file).mode & 0o777).toBe(0o600);
@@ -200,7 +176,7 @@ describe("the conversation file", () => {
 
     server.stop();
     servers.length = 0;
-    const again = await startInboxServer({ dataDir, askAi: true, binaryPath: null });
+    const again = await startInboxServer({ dataDir, binaryPath: null });
     servers.push(again);
     expect((await conversation(again, thread_id))?.turns.map((turn) => turn.question)).toEqual(["Why this region?"]);
   });
@@ -282,6 +258,12 @@ describe("the conversation file", () => {
       { turn_id: "turn-0001", question: "   " },
       { turn_id: "turn-0001", question: "x".repeat(INBOX_ASK_TEXT_MAX + 1) },
       { turn_id: "turn-0001", question: "Why?", passage: 7 },
+      { turn_id: "turn-0001", question: "Why?", source: 7 },
+      { turn_id: "turn-0001", question: "Why?", source: "x".repeat(INBOX_ASK_TEXT_MAX + 1) },
+      // An older window's Show me (gone): refused, so no request to draw reaches an agent.
+      { turn_id: "turn-0001", question: "Show me", kind: "show_me" },
+      { turn_id: "turn-0001", question: "Show me", show_me: { review: null, file: "a.ts", lines: [1, 2], round: null, words: "x" } },
+      { turn_id: "turn-0001", question: "Show me again", again_shape: "shp_01J8ZK3TQ4VW7Y9A2B5C6D8E0F" },
     ]) {
       expect((await fromWindow(server, askPath(thread_id), body)).status).toBe(422);
     }
@@ -545,10 +527,9 @@ describe("the gate", () => {
     expect((await conversation(server, thread_id))?.turns.map((turn) => turn.id)).toEqual(["turn-0001"]);
   });
 
-  test("over the tailnet the owner asks and reads; a guest does neither, and hears nothing on the stream", async () => {
+  test("over the tailnet the owner asks and reads, and hears it on the stream", async () => {
     const MAGIC = "macbook-pro.tail0000.ts.net";
     const OWNER = "owner@example.com";
-    const GUEST = "guest@example.com";
     const serve = new Map<number, string>();
     const fakeTailscale: TailscaleRunner = (args) => {
       const ok = (stdout = "") => ({ status: 0, stdout, stderr: "" });
@@ -571,13 +552,11 @@ describe("the gate", () => {
     const project = join(root, "api");
     mkdirSync(dataDir, { recursive: true });
     mkdirSync(project, { recursive: true });
-    // The tailnet's allowed logins come from config.json in the data dir (loadConfig reads the env's).
-    writeFileSync(join(dataDir, "config.json"), JSON.stringify({ inboxTailscaleAllow: [GUEST] }));
     const previous = { data: process.env.PLANNOTATOR_DATA_DIR, ts: process.env.PLANNOTATOR_INBOX_TAILSCALE };
     process.env.PLANNOTATOR_DATA_DIR = dataDir;
     delete process.env.PLANNOTATOR_INBOX_TAILSCALE;
     try {
-      const server = await startInboxServer({ dataDir, askAi: true, askTimes: { connectWaitMs: 0 }, binaryPath: null, tailscale: fakeTailscale, publishTailnet: true, phones: false });
+      const server = await startInboxServer({ dataDir, askTimes: { connectWaitMs: 0 }, binaryPath: null, tailscale: fakeTailscale, publishTailnet: true, phones: false });
       servers.push(server);
       const client = await connect(server);
       const { thread_id } = await agentSends(client, project, "session-a", "Ship it?");
@@ -593,25 +572,9 @@ describe("the gate", () => {
 
       const owner = await through(OWNER, askPath(thread_id), { turn_id: "turn-0001", question: "Private words" });
       expect(owner.status).toBe(200);
-      const guestStream = listen(await through(GUEST, "/api/inbox/events?window=window-guest"));
       const ownerStream = listen(await through(OWNER, "/api/inbox/events?window=window-owner"));
       await Bun.sleep(100);
 
-      for (const response of [
-        await through(GUEST, askPath(thread_id)),
-        await through(GUEST, askPath(thread_id), { turn_id: "turn-0002", question: "A guest's question" }),
-        await through(GUEST, askPath(thread_id, "/seen"), { seen_at: new Date().toISOString() }),
-        await through(GUEST, askPath(thread_id, "/end"), {}),
-        await through(GUEST, "/api/ai/capabilities"),
-        await through(GUEST, "/api/ai/sessions"),
-        await through(GUEST, "/api/ai/session", { context: { mode: "annotate" } }),
-        await through(GUEST, "/api/ai/query", { sessionId: "x", prompt: "y" }),
-      ]) {
-        expect(response.status).toBe(403);
-        const body = await response.text();
-        expect(JSON.parse(body).code).toBe("owner_only");
-        expect(body).not.toContain("Private words");
-      }
       // The agent's client is this computer's: not the owner's either, over the tailnet.
       const agentRoute = await through(OWNER, `${inboxAskBridgeBase("session-a")}${SESSION_BRIDGE_POLL_PATH}`, {});
       expect(agentRoute.status).toBe(403);
@@ -619,11 +582,9 @@ describe("the gate", () => {
       expect((await through(OWNER, askPath(thread_id), { turn_id: "turn-0003", question: "Mine" })).status).toBe(200);
       await Bun.sleep(100);
       expect(ownerStream.frames).toContain("ask");
-      expect(guestStream.frames).toContain("hello");
-      expect(guestStream.frames).not.toContain("ask");
       const read = await through(OWNER, askPath(thread_id));
       expect(((await read.json()) as { conversation: InboxAskConversation }).conversation.turns.map((turn) => turn.id)).toEqual(["turn-0001", "turn-0003"]);
-      await Promise.all([guestStream.stop(), ownerStream.stop()]);
+      await ownerStream.stop();
     } finally {
       if (previous.data === undefined) delete process.env.PLANNOTATOR_DATA_DIR;
       else process.env.PLANNOTATOR_DATA_DIR = previous.data;

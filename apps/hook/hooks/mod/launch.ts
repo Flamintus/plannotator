@@ -2,7 +2,7 @@
  * Starting the `plannotator` CLI detached, and reading what it leaves behind.
  *
  * `$.process.run` is one shot and ends at ten minutes, so it cannot hold a
- * review open. It runs a tiny `/bin/sh` wrapper instead that starts the CLI in
+ * review open. It runs a tiny shell wrapper instead that starts the CLI in
  * the background with every stream on a file and returns at once. The CLI
  * itself does the rest through files in the launch directory:
  *
@@ -12,6 +12,7 @@
  *   stdout/stderr  the CLI's own output (startup errors land in stderr)
  *   pid          the CLI's pid, for the liveness check
  *   exit         the CLI's exit code, written after it exits
+ *   scope-started  Linux: the CLI's own systemd scope began (a failing systemd-run must not launch it twice)
  *   revision.json / revision.json.ack   plan revisions pushed into an open review
  *   messages.json  PLANNOTATOR_HOST_MESSAGES_FILE: `last`'s recent assistant messages, for the picker
  *   watcher.json   which Claude Code process watches this launch (`{ owner, at, touchedAt }`, a heartbeat)
@@ -21,21 +22,81 @@
  */
 
 import type { SessionKind } from './delivery'
+import { isAbsolutePath, trimTrailingSeparators } from './paths'
+import { onWindows, shellArgv } from './shell'
 import { splitShellWords } from './shell-words'
 import { PLAN_APPROVALS_DIR } from './plan'
 import { looksLikeFilePath, plannotatorBundleSubject, plannotatorTargetSubject, type PlannotatorTarget } from './tool'
 
-/** The wrapper. `$1` is the launch directory; the CLI argv follows. */
-export const LAUNCH_SCRIPT = [
-  'dir=$1; shift',
-  '(',
-  "  trap '' HUP",
+const LAUNCH_WORKER = [
   '  nohup "$@" < "$dir/stdin" > "$dir/stdout" 2> "$dir/stderr" &',
   '  child=$!',
   '  echo "$child" > "$dir/pid"',
   '  wait "$child"',
   '  code=$?',
   '  echo "$code" > "$dir/exit.tmp" && mv "$dir/exit.tmp" "$dir/exit"',
+]
+
+// The scoped shell must keep the waiter with the CLI, so the exit file survives too.
+// systemd-run (254 and later) expands `$NAME`, `${NAME}` and `$$` in the command
+// it runs, so the launch directory and the CLI argv never go on its command
+// line: they travel in PLANNOTATOR_SCOPE_ARG_<n> (environment is passed through
+// unexpanded) and are put back, byte for byte, as "$@" here. This text sits in
+// single quotes in LAUNCH_SCRIPT and systemd-run reads it as a word, so it must
+// never contain a single quote, `${` or `$$` (launch.test.ts checks).
+export const SCOPED_WORKER = [
+  'n=$PLANNOTATOR_SCOPE_ARGC; i=0',
+  'set --',
+  'while [ "$i" -lt "$n" ]; do',
+  '  eval "set -- \\"\\$@\\" \\"\\$PLANNOTATOR_SCOPE_ARG_$i\\""',
+  '  unset "PLANNOTATOR_SCOPE_ARG_$i"',
+  '  i=$((i + 1))',
+  'done',
+  'unset PLANNOTATOR_SCOPE_ARGC',
+  'dir=$1; shift',
+  ': > "$dir/scope-started" || exit 1',
+  ...LAUNCH_WORKER,
+].join('\n')
+
+/**
+ * The wrapper. `$1` is the launch directory; the CLI argv follows.
+ *
+ * On Linux, when the wrapper runs in some unit other than a login session
+ * (T3 Code's per-thread scope, a user service, a desktop app's scope), a
+ * manager may stop that unit and kill everything in it, so the CLI starts in a
+ * scope of its own through `systemd-run`, falling back to the plain launch when
+ * that fails. In a login session (`session-*.scope`: SSH, a console, screen or
+ * tmux started there) or when /proc/self/cgroup cannot be read, it takes the
+ * plain launch exactly as before: a server there survives logout, which a
+ * scope in the user manager would not without lingering.
+ * PLANNOTATOR_MOD_CGROUP_FILE stands in for /proc/self/cgroup in tests.
+ */
+export const LAUNCH_SCRIPT = [
+  'dir=$1; shift',
+  '(',
+  "  trap '' HUP",
+  '  scoped=',
+  '  if [ "$(uname -s 2>/dev/null)" = Linux ] && command -v systemd-run >/dev/null 2>&1; then',
+  '    cg=${PLANNOTATOR_MOD_CGROUP_FILE:-/proc/self/cgroup}',
+  '    if [ -r "$cg" ]; then',
+  '      while IFS= read -r line; do',
+  '        case $line in',
+  '          0::*|*:name=systemd:*) case ${line##*/} in session-*.scope) scoped=; break ;; *) scoped=1 ;; esac ;;',
+  '        esac',
+  '      done < "$cg"',
+  '    fi',
+  '  fi',
+  '  if [ -n "$scoped" ]; then',
+  '    rm -f "$dir/scope-started"',
+  '    (',
+  '      n=0',
+  '      for a in "$dir" "$@"; do export "PLANNOTATOR_SCOPE_ARG_$n=$a"; n=$((n + 1)); done',
+  '      export PLANNOTATOR_SCOPE_ARGC=$n',
+  `      exec systemd-run --user --scope --quiet --collect -- /bin/sh -c '${SCOPED_WORKER}' plannotator-scope`,
+  '    ) && exit 0',
+  '    { [ -e "$dir/scope-started" ] || [ ! -e "$dir/stdin" ]; } && exit 0',
+  '  fi',
+  ...LAUNCH_WORKER,
   ') < /dev/null > /dev/null 2>&1 &',
 ].join('\n')
 
@@ -75,12 +136,12 @@ export const WAIT_SCRIPT = [
 
 /** `$.process.run` argv that waits for any of `paths` for up to `timeoutMs`. */
 export function waitArgv(paths: readonly string[], timeoutMs: number): string[] {
-  return ['/bin/sh', '-c', WAIT_SCRIPT, 'plannotator-wait', String(Math.max(1, Math.ceil(timeoutMs / 100))), ...paths]
+  return shellArgv('wait', WAIT_SCRIPT, 'plannotator-wait', [String(Math.max(1, Math.ceil(timeoutMs / 100))), ...paths])
 }
 
 /** `$.process.run` argv for a detached launch of `cliArgv` in `dir`. */
 export function launchArgv(dir: string, cliArgv: readonly string[]): string[] {
-  return ['/bin/sh', '-c', LAUNCH_SCRIPT, 'plannotator-launch', dir, ...cliArgv]
+  return shellArgv('launch', LAUNCH_SCRIPT, 'plannotator-launch', [dir, ...cliArgv])
 }
 
 /**
@@ -108,18 +169,18 @@ export function dataDirOf(env: {
   legacyHoldsData?: boolean
   xdgHoldsData?: boolean
 }): string | null {
-  const home = env.home?.replace(/\/+$/, '')
+  const home = env.home?.replace(/[\\/]+$/, '')
   const custom = env.dataDir?.trim()
   if (custom) {
     if (custom === '~') return home ?? null
-    if (custom.startsWith('~/')) return home ? `${home}/${custom.slice(2)}` : null
-    if (custom.startsWith('/')) return custom.replace(/\/+$/, '') || '/'
+    if (custom.startsWith('~/') || custom.startsWith('~\\')) return home ? `${home}/${custom.slice(2)}` : null
+    if (isAbsolutePath(custom)) return trimTrailingSeparators(custom)
     return null
   }
   if (!home) return null
   const legacy = `${home}/.plannotator`
   const xdgHome = env.xdgDataHome?.trim()
-  const xdg = xdgHome && xdgHome.startsWith('/') ? `${xdgHome.replace(/\/+$/, '')}/plannotator` : null
+  const xdg = xdgHome && isAbsolutePath(xdgHome) ? `${xdgHome.replace(/[\\/]+$/, '')}/plannotator` : null
   if (env.legacyExists) return xdg && env.xdgHoldsData && !env.legacyHoldsData ? xdg : legacy
   return xdg ?? legacy
 }
@@ -129,12 +190,12 @@ export async function resolveDataDir(
   env: { home?: string; dataDir?: string; xdgDataHome?: string },
   exists: (path: string) => Promise<boolean>,
 ): Promise<string | null> {
-  const home = env.home?.replace(/\/+$/, '')
+  const home = env.home?.replace(/[\\/]+$/, '')
   if (env.dataDir?.trim() || !home) return dataDirOf(env)
   const legacy = `${home}/.plannotator`
   const legacyExists = await exists(legacy)
   const xdgHome = env.xdgDataHome?.trim()
-  if (!legacyExists || !xdgHome || !xdgHome.startsWith('/')) return dataDirOf({ ...env, legacyExists })
+  if (!legacyExists || !xdgHome || !isAbsolutePath(xdgHome)) return dataDirOf({ ...env, legacyExists })
   const holdsData = async (dir: string) => {
     for (const entry of DATA_DIR_MARKERS) if (await exists(`${dir}/${entry}`)) return true
     return false
@@ -153,24 +214,32 @@ export async function resolveDataDir(
  * resolves relative targets against.
  */
 export function privateDirArgv(dir: string): string[] {
-  return ['/bin/sh', '-c', 'umask 077 && mkdir -p "$1" && chmod 700 "$1" && pwd', 'plannotator-mkdir', dir]
+  return shellArgv('mkdir', 'umask 077 && mkdir -p "$1" && chmod 700 "$1" && pwd', 'plannotator-mkdir', [dir])
 }
 
-/** `/a/b/../c/./d` → `/a/c/d` (no symlinks resolved: nothing is looked up). */
+/**
+ * `/a/b/../c/./d` → `/a/c/d`, `C:\a\..\b` → `C:/b`, `\\srv\share\..\x` →
+ * `//srv/share/x`: a drive or a UNC share stays the root (no symlinks resolved:
+ * nothing is looked up).
+ */
 function normalizeAbsolute(path: string): string {
+  const unc = /^\\\\([^\\/]+)[\\/]+([^\\/]+)/.exec(path)
+  const root = unc ? `//${unc[1]}/${unc[2]}` : /^[A-Za-z]:/.test(path) ? path.slice(0, 2) : ''
   const out: string[] = []
-  for (const segment of path.split('/')) {
+  // A POSIX path splits on `/` alone: a backslash is an ordinary character in its names.
+  for (const segment of path.slice(unc ? unc[0].length : root.length).split(root ? /[\\/]/ : '/')) {
     if (segment === '' || segment === '.') continue
     if (segment === '..') out.pop()
     else out.push(segment)
   }
-  return `/${out.join('/')}`
+  if (unc) return out.length ? `${root}/${out.join('/')}` : root
+  return `${root}/${out.join('/')}`
 }
 
 /** An absolute path word (`/a/b`, `@/a/b`), normalized; anything else (relative, `~`) is undefined. */
 function absoluteWord(word: string): string | undefined {
   const path = word.replace(/^@/, '')
-  return path.startsWith('/') ? normalizeAbsolute(path) : undefined
+  return isAbsolutePath(path) ? normalizeAbsolute(path) : undefined
 }
 
 /**
@@ -207,7 +276,7 @@ export function modTargetFor(
     case 'review': {
       const pr = words.find((word) => PR_URL.test(word))
       if (pr) return pr
-      if (words.length === 0) return cwd && cwd.startsWith('/') ? normalizeAbsolute(cwd) : undefined
+      if (words.length === 0) return cwd && isAbsolutePath(cwd) ? normalizeAbsolute(cwd) : undefined
       return words.length === 1 ? absoluteWord(words[0] as string) : undefined
     }
     case 'annotate': {
@@ -235,9 +304,8 @@ export function cleanupArgv(dir: string): string[] {
   const names = Object.entries(LAUNCH_FILES)
     .filter(([key]) => key !== 'overflow')
     .map(([, name]) => name)
-  return [
-    '/bin/sh',
-    '-c',
+  return shellArgv(
+    'cleanup',
     [
       'dir=$1; shift',
       'for f in "$@"; do rm -f "$dir/$f"; done',
@@ -245,11 +313,8 @@ export function cleanupArgv(dir: string): string[] {
       'exit 0',
     ].join('\n'),
     'plannotator-cleanup',
-    dir,
-    ...names,
-    'revision.json.ack',
-    'exit.tmp',
-  ]
+    [dir, ...names, 'revision.json.ack', 'exit.tmp', 'scope-started'],
+  )
 }
 
 /**
@@ -289,7 +354,7 @@ export const CLAIM_SCRIPT = [
 ].join('\n')
 
 export function claimArgv(dir: string, claimant: string): string[] {
-  return ['/bin/sh', '-c', CLAIM_SCRIPT, 'plannotator-claim', dir, claimant]
+  return shellArgv('claim', CLAIM_SCRIPT, 'plannotator-claim', [dir, claimant])
 }
 
 /**
@@ -333,18 +398,53 @@ export const PRUNE_SCRIPT = [
 ].join('\n')
 
 export function pruneArgv(groups: { cleaned: readonly string[]; dead: readonly string[]; expired: readonly string[] }): string[] {
-  return [
-    '/bin/sh',
-    '-c',
-    PRUNE_SCRIPT,
-    'plannotator-prune',
+  return shellArgv('prune', PRUNE_SCRIPT, 'plannotator-prune', [
     '--cleaned',
     ...groups.cleaned,
     '--dead',
     ...groups.dead,
     '--expired',
     ...groups.expired,
-  ]
+  ])
+}
+
+type PruneGroups = { cleaned: readonly string[]; dead: readonly string[]; expired: readonly string[] }
+
+/** Room under Windows' 32,767-character command line for one prune call, the program's path aside. */
+export const PRUNE_ARGV_BUDGET = 28_000
+
+/**
+ * The prune calls for `groups`: one when everything fits in `budget`
+ * characters of command line, else several, each folder keeping its group.
+ * Under PowerShell a folder costs about 800 characters (its base64 sits inside
+ * the base64 script), so a few dozen records already fill one call.
+ */
+export function pruneArgvs(groups: PruneGroups, budget = PRUNE_ARGV_BUDGET): string[][] {
+  const size = (argv: readonly string[]) => argv.reduce((sum, word) => sum + word.length + 1, 0)
+  const empty = (): { cleaned: string[]; dead: string[]; expired: string[] } => ({ cleaned: [], dead: [], expired: [] })
+  const base = size(pruneArgv(empty()))
+  const batches: Array<ReturnType<typeof empty>> = []
+  let batch = empty()
+  let used = base
+  let count = 0
+  for (const mode of ['cleaned', 'dead', 'expired'] as const) {
+    for (const dir of groups[mode]) {
+      const one = empty()
+      one[mode].push(dir)
+      const cost = size(pruneArgv(one)) - base
+      if (count > 0 && used + cost > budget) {
+        batches.push(batch)
+        batch = empty()
+        used = base
+        count = 0
+      }
+      batch[mode].push(dir)
+      used += cost
+      count += 1
+    }
+  }
+  if (count > 0) batches.push(batch)
+  return batches.map((each) => pruneArgv(each))
 }
 
 /** Above this the debug log is moved to `<file>.1` before the next append. */
@@ -375,12 +475,22 @@ export const DEBUG_APPEND_SCRIPT = [
 ].join('\n')
 
 export function debugAppendArgv(path: string): string[] {
-  return ['/bin/sh', '-c', DEBUG_APPEND_SCRIPT, 'plannotator-debug', path]
+  return shellArgv('debug-append', DEBUG_APPEND_SCRIPT, 'plannotator-debug', [path])
+}
+
+/**
+ * Prints the pid of the process that started the script: the Claude Code
+ * process running the mod. The review CLI reads it from the launch's lease
+ * (`watcher.json`) to tell a quit session from a live one whose timer stalled.
+ * Git Bash prints nothing: MSYS numbers processes its own way.
+ */
+export function hostPidArgv(): string[] {
+  return shellArgv('host-pid', 'printf \'%s\\n\' "$PPID"', 'plannotator-host-pid', [])
 }
 
 /** Liveness probe through the shell's own `kill` (no /bin/kill on every system). */
 export function aliveArgv(pid: string): string[] {
-  return ['/bin/sh', '-c', 'kill -0 "$1" 2>/dev/null', 'plannotator-alive', pid]
+  return shellArgv('alive', 'kill -0 "$1" 2>/dev/null', 'plannotator-alive', [pid])
 }
 
 /** Exit codes of `STOP_SCRIPT`. */
@@ -406,7 +516,7 @@ export const STOP_SCRIPT = [
 ].join('\n')
 
 export function stopArgv(pid: string, decidedFiles: readonly string[]): string[] {
-  return ['/bin/sh', '-c', STOP_SCRIPT, 'plannotator-stop', pid, ...decidedFiles]
+  return shellArgv('stop', STOP_SCRIPT, 'plannotator-stop', [pid, ...decidedFiles])
 }
 
 /** Where the session's approved ExitPlanMode calls are recorded for the classic hook (plan.ts, #2007). */
@@ -418,7 +528,7 @@ export function planApprovalPathOf(dataDir: string, sessionId: string, toolUseId
 
 /** Removes one file the mod wrote; nothing else. */
 export function removeFileArgv(path: string): string[] {
-  return ['/bin/sh', '-c', 'rm -f "$1"', 'plannotator-rm', path]
+  return shellArgv('rm', 'rm -f "$1"', 'plannotator-rm', [path])
 }
 
 export function launchDirOf(dataDir: string, sessionId: string, launchId: string): string {
@@ -536,9 +646,13 @@ export function isModCommand(name: string): name is CommandName {
   return Object.prototype.hasOwnProperty.call(COMMANDS, name)
 }
 
-/** A slash command's typed arguments split like its shell line, or words that are already split (a tool call). */
+/**
+ * A slash command's typed arguments split like its shell line, or words that
+ * are already split (a tool call). On Windows a typed backslash stays, since
+ * it is a path separator there, not an escape.
+ */
 export function wordsOf(args: string | readonly string[]): string[] {
-  return typeof args === 'string' ? splitShellWords(args) : [...args]
+  return typeof args === 'string' ? splitShellWords(args, { windows: onWindows() }) : [...args]
 }
 
 /** The CLI argv for a command, with the user's words passed through unchanged. */
@@ -552,15 +666,19 @@ export function cliArgvFor(kind: Exclude<SessionKind, 'plan'>, args: string | re
     case 'last':
       // `last` takes no words but `--tailscale` (the tool's `tailscale`, or a
       // person who typed it after /plannotator-last).
-      return ['plannotator', 'annotate-last', '--stdin', ...(words.includes('--tailscale') ? ['--tailscale'] : [])]
+      return ['plannotator', 'annotate-last', '--stdin', ...(words.includes('--tailscale') ? ['--tailscale'] : words.includes('--cloudflare-access') ? ['--cloudflare-access'] : [])]
   }
 }
 
 const PR_URL = /^https?:\/\/[^\s/]+\/.+\/(?:pull|pull-requests|merge_requests)\/(\d+)\b/i
 
 function baseName(path: string): string {
-  const trimmed = path.replace(/\/+$/, '')
-  return trimmed.slice(trimmed.lastIndexOf('/') + 1) || trimmed
+  if (!onWindows()) {
+    const trimmed = path.replace(/\/+$/, '')
+    return trimmed.slice(trimmed.lastIndexOf('/') + 1) || trimmed
+  }
+  const trimmed = path.replace(/[\\/]+$/, '')
+  return trimmed.slice(Math.max(trimmed.lastIndexOf('/'), trimmed.lastIndexOf('\\')) + 1) || trimmed
 }
 
 /**
