@@ -8395,7 +8395,7 @@ export class InboxStore {
     return this.pendingWakeItemsFor(new Set([session]), options).get(session) ?? [];
   }
 
-  /** `pendingWakeItems` for many sessions (the Codex, Qwen and T3 wakes), one pass over the messages and one over the sends. */
+  /** `pendingWakeItems` for many sessions (the Codex and Qwen wakes, a poll standing in for the sessions it continues), one pass over the messages and one over the sends. */
   pendingWakeItemsFor(sessions: ReadonlySet<string>, options: { tags?: boolean; together?: boolean; sends?: boolean } = {}): Map<string, InboxWakeItem[]> {
     const messages = sessions.size === 1 ? new Map([[[...sessions][0]!, this.pendingReplies([...sessions][0]!, options)]]) : this.pendingRepliesFor(sessions, options);
     const sends = new Map<string, InboxCommentSend[]>();

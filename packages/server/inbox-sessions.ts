@@ -592,7 +592,7 @@ export function createInboxLiveSessions(options: {
     }
     if (entry.busy !== true && !clocks) return;
     // The person's replies, and the comment sends waiting alone (sent comments on), each by its item id.
-    const sends = options.commentSendsOn?.() === true ? store.pendingWakeItems(session, { tags: entry.tags, sends: true }).filter((item) => !item.message) : [];
+    const sends = options.commentSendsOn?.() === true ? [...store.pendingWakeItemsFor(new Set([session, ...continuations.inheritedBy(session)]), { tags: entry.tags, sends: true }).values()].flat().filter((item) => !item.message) : [];
     const pending: { id: string }[] = [...pendingOf(session, { tags: entry.tags }).map((item) => item.message), ...sends];
     if (clocks) {
       const ids = new Set(pending.map((item) => item.id));
@@ -810,7 +810,13 @@ export function createInboxLiveSessions(options: {
   /** The session `session`'s connection acts as for item `itemId`: itself, or the session it stands in for that the item goes to. */
   const actingFor = (session: string, itemId: string): string => {
     const message = store.message(itemId);
-    if (!message || store.isFor(message, session)) return session;
+    if (!message) {
+      // A comment send waiting alone (`snd_…`, sent comments on): the session it is addressed or tagged to.
+      const send = store.commentSend(itemId);
+      const to = send ? [send.to.session, ...(send.tags ?? []).map((tag) => tag.session)] : [];
+      return to.includes(session) ? session : (continuations.inheritedBy(session).find((old) => to.includes(old)) ?? session);
+    }
+    if (store.isFor(message, session)) return session;
     return continuations.inheritedBy(session).find((old) => store.isFor(message, old)) ?? session;
   };
 
