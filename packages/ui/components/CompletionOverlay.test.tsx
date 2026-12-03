@@ -83,3 +83,8 @@ test.skipIf(!hasDom)('while the review goes on in the tab, the card says so and 
     window.close = close;
   }
 });
+
+test.skipIf(!hasDom)("over the page: the footer (upstream's star card) is drawn in the card, as on the full-screen message", async () => {
+  const host = await draw(<overlay.CompletionOverlay submitted="approved" title="Approved" subtitle="Claude Code will proceed." agentLabel="Claude Code" onDismiss={() => {}} footer={<p data-star-card="">Star the repo</p>} />);
+  expect(host.querySelector('[role="dialog"] [data-star-card]')).not.toBeNull();
+});

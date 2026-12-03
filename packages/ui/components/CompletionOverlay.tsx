@@ -125,6 +125,7 @@ export function CompletionOverlay({ submitted, title, subtitle, agentLabel, link
           enableAndStart={enableAndStart}
           reviewContinues={reviewContinues}
         />
+        {hasFooter && footer}
       </OverPage>
     );
   }
