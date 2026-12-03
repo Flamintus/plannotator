@@ -159,7 +159,8 @@ import { createInboxSearchRoutes, INBOX_SEARCH_RECENT_PATH, recentSearchesQuoted
 import { createInboxCombine } from "./inbox-combine";
 import { createInboxCombineFar, type InboxCombineFar } from "./inbox-combine-far";
 import { combineArchiveAgain, combineArchiveSkip } from "./inbox-combine-guard";
-import { inboxSkillsBlockFor, inboxSkillsRoute } from "./inbox-skills";
+import { inboxSkillEntries, inboxSkillsBlockFor, inboxSkillsRoute } from "./inbox-skills";
+import { listReferenceSkills } from "./review-skill-loader";
 import { assertTestHome } from "./test-home-guard";
 import { isSameOriginOrNoOrigin } from "@plannotator/shared/request-origin";
 import { answerSemDiffRequest, createSemDiffAssets, isSemDiffRequest, type SemDiffSource } from "@plannotator/shared/sem-diff-assets";
@@ -5167,7 +5168,7 @@ export async function startInboxServer(options: InboxServerOptions = {}): Promis
 
   // The person's comment sends ride the same wake (inbox-comment-send-delivery.ts): one command per item.
   const wakeCommand = (item: InboxWakeItem, sendNow: boolean, session: string | null): InboxReplyCommand =>
-    commentWakeCommandOf({ store, codeReviewOn, diagramsOn: () => chapterDiagramsOn() }, item, session, {
+    commentWakeCommandOf({ store, skillCatalog: () => inboxSkillEntries({ codeReview: codeReviewOn(), routines: false }, listReferenceSkills), diagramsOn: () => chapterDiagramsOn() }, item, session, {
       sendNow,
       url: threadPageUrl(baseUrl, item.thread_id),
       messageCommand: (message) => replyCommand(message, sendNow, session),
@@ -5211,13 +5212,16 @@ export async function startInboxServer(options: InboxServerOptions = {}): Promis
       // The sessions this one stands in for (`continues`) too, each item worded for the session it waits for.
       const wake = persistentCommentsOn() ? [...store.pendingWakeItemsFor(new Set([session, ...live.inheritedBy(session)]), { tags, together, sends: true })].flatMap(([as, list]) => list.map((one) => ({ one, as }))) : [];
       const ridingKey = (as: string, messageId: string) => `${as}\n${messageId}`;
+      // A send waiting alone for two of them (to the session this one continues, tagging this one) goes once, as its recipient's.
+      const alone = new Map<string, (typeof wake)[number]>();
+      for (const entry of wake) if (!entry.one.message && (!alone.has(entry.one.id) || entry.as === entry.one.sends[0]?.to.session)) alone.set(entry.one.id, entry);
       const riding = new Map(wake.flatMap(({ one, as }) => (one.message && one.sends.length > 0 ? [[ridingKey(as, one.message.id), one] as const] : [])));
       const list = [
         ...items.map((item) => {
           const rides = riding.get(ridingKey(item.as, item.message.id));
           return rides ? wakeCommand(rides, sendNow, item.as) : replyCommand(item.message, sendNow, item.as);
         }),
-        ...wake.filter(({ one }) => !one.message).map(({ one, as }) => wakeCommand(one, sendNow, as)),
+        ...[...alone.values()].map(({ one, as }) => wakeCommand(one, sendNow, as)),
         ...(tags ? farWakes.pendingFor(session).flatMap((wake) => (t3Thread && t3Wake.holds(session, farWakeItem(wake)) ? [] : [wake.command])) : [])];
       // Handed an item for the running turn: an older connection does not poll again until it goes in.
       if (body[INBOX_STEER_POLLS_POLL_FIELD] !== true && list.some((command) => command.now === true)) live.steerHanded(session);
@@ -5309,7 +5313,7 @@ export async function startInboxServer(options: InboxServerOptions = {}): Promis
       : null;
     const intoTurn = markedAt ? live.deliveredIntoTurn(session, markedAt) : undefined;
     // A command's comment sends (`sends`, from a connection that takes them together) settle with it.
-    const { delivery } = recordWakeDelivery(store, body.id, { host, session: acting, ...(intoTurn !== undefined ? { intoTurn } : {}) }, body.sends, persistentCommentsOn());
+    const { delivery } = recordWakeDelivery(store, body.id, { host, session: acting, ...(intoTurn !== undefined ? { intoTurn } : {}) }, body.sends, persistentCommentsOn(), [session, ...live.inheritedBy(session)]);
     const reply = store.message(body.id);
     // The Claude Code mod in a T3 thread's Claude put it in.
     if (host === INBOX_T3_HOST && reply) noteT3Route({ route: "mod", agent: "claude", thread: reply.thread_id, reply: reply.id });
