@@ -1593,6 +1593,28 @@ describe('a decision claimed but never delivered', () => {
     expect(third.logs.filter((line) => line.includes(UNDELIVERED))).toEqual([])
   })
 
+  test("a reopenable review's claimant that quit while Claude was busy: the report names the decision taken and the later one", async () => {
+    const host = fakeHost()
+    serveOnLaunch(host)
+    host.submit = () => new Promise<void>(() => undefined)
+    const mod = new PlannotatorMod(host, { ...SESSION, reviewLoop: { toolReply: () => true } })
+    await mod.runCommand('annotate', 'notes.md')
+    const [call] = launches(host)
+    const dir = launchDirOf(call!)
+    decide(host, call!, { surface: 'annotate', decision: 'annotated', message: 'please fix', noop: false, reopenable: true })
+    await host.tick()
+    // Taken under its claim; the person reopened the review and decided again meanwhile.
+    expect(host.files.has(`${dir}/settled/result.json`)).toBe(true)
+    decide(host, call!, { surface: 'annotate', decision: 'annotated', message: 'and this', noop: false, reopenable: true })
+    mod.dispose()
+
+    const other = secondProcess(host)
+    await new PlannotatorMod(other, SESSION).restore()
+    const reports = other.logs.filter((line) => line.includes(UNDELIVERED))
+    expect(reports).toHaveLength(1)
+    expect(reports[0]).toContain(`saved in ${dir}/settled/result.json, and a later one in ${dir}/result.json.`)
+  })
+
   test('a claimant still waiting is not reported; once it delivers, nothing is said', async () => {
     const { host, dir, finish } = await claimantWaitingForIdle()
     const other = secondProcess(host)
