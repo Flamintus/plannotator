@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react';
 import { INBOX_HOST_NAMES, type InboxThread } from '@plannotator/core/inbox-types';
 import { InboxApiError, inboxApi, type LiveSession, type LiveSessionsModel } from '../api';
+import { useAgentNames, withGivenLabels } from '../agents/agentNames';
 import { whenTime, tildePath } from '../format';
 import { HostMark, Icon } from '../icons';
 import { INBOX_MESSAGE_SKILL_AUDIENCE, inboxSkillsBlock, withSkillsBlock } from '../skills';
@@ -9,6 +10,8 @@ import { VoiceFootRow } from './VoiceMic';
 import { usePhone } from '../phone';
 import { useVoiceSession } from '../voice';
 import { newUuid } from '../uuid';
+import { useKeptState } from '../data/keptState';
+import { pollWhileShown } from '../data/shownPoll';
 
 /**
  * New message (record 5.x, PLAN step 8; owner Q4: "just another button next
@@ -45,19 +48,26 @@ export function sessionWords(session: LiveSession): string {
   return parts.join(' ');
 }
 
+/** What type-ahead in the session picker matches: the host's name, then "started" and the time ("pi started 10:05 am"). */
+function typeaheadLabel(session: LiveSession): string {
+  return `${hostName(session.host)} started ${whenTime(session.started_at)}`.toLowerCase();
+}
+
 export type NewMessageMode = { kind: 'pick' } | { kind: 'none' } | { kind: 'compose'; target: LiveSession } | null;
 
 /**
  * The project's live sessions, read when the thread opens, every few seconds
  * while it stays open, and on demand. With `asker` (the session that asked,
  * for a host whose sessions poll), also whether that session is still there.
+ * Not while the tab is hidden or the pane `parked` (data/shownPoll.ts): read once
+ * the moment it shows again. An answer the same as the held one draws nothing.
  */
-export function useLiveSessions(threadId: string, asker: string | null = null, enabled = true, refreshMs = REFRESH_MS) {
-  const [model, setModel] = useState<LiveSessionsModel | null>(null);
+export function useLiveSessions(threadId: string, asker: string | null = null, enabled = true, refreshMs = REFRESH_MS, parked = false) {
+  const [model, keepModel, setModel] = useKeptState<LiveSessionsModel | null>(null);
   const load = useCallback(async (): Promise<LiveSessionsModel | null> => {
     try {
       const next = await inboxApi.sessions(threadId, asker);
-      setModel(next);
+      keepModel(next);
       return next;
     } catch {
       return null;
@@ -65,13 +75,20 @@ export function useLiveSessions(threadId: string, asker: string | null = null, e
   }, [threadId, asker]);
   useEffect(() => {
     setModel(null);
-    // `enabled` false: nothing to watch (compose's "Not delivered" asks only while a message waits).
-    if (!enabled) return;
-    void load();
-    const timer = setInterval(() => void load(), refreshMs);
-    return () => clearInterval(timer);
   }, [load, enabled, refreshMs]);
-  return { model, load };
+  useEffect(() => {
+    // `enabled` false: nothing to watch (compose's "Not delivered" asks only while a message waits).
+    if (!enabled || parked) return;
+    return pollWhileShown(() => void load(), refreshMs);
+  }, [load, enabled, refreshMs, parked]);
+  // A session the person named (Rename… in the sidebar) reads by that name; only its id is ever sent.
+  const names = useAgentNames();
+  const named = useMemo(() => {
+    if (!model) return model;
+    const sessions = withGivenLabels(model.sessions, names);
+    return sessions === model.sessions ? model : { ...model, sessions: [...sessions] };
+  }, [model, names]);
+  return { model: named, load };
 }
 
 export function NewMessageButton({ live, mode, onClick }: { live: LiveSessionsModel | null; mode: NewMessageMode; onClick: () => void }) {
@@ -118,6 +135,65 @@ export function NewMessagePopover({
   onClose: () => void;
 }) {
   const ref = useRef<HTMLDivElement>(null);
+  const items = useRef<(HTMLButtonElement | null)[]>([]);
+  // The menu keeps one item in the Tab order and moves focus between items itself (APG menu pattern).
+  const [active, setActive] = useState(0);
+  const typed = useRef({ text: '', at: 0 });
+  const picking = mode?.kind === 'pick' && live !== null;
+  // Opened, focus goes into the menu, on the first item (the thread's own writers are first).
+  useEffect(() => {
+    if (!picking) return;
+    setActive(0);
+    typed.current = { text: '', at: 0 };
+    items.current[0]?.focus();
+  }, [picking]);
+  const focusItem = (index: number) => {
+    const el = items.current[index];
+    if (!el) return;
+    setActive(index);
+    el.focus();
+  };
+  /** Up / Down (wrapping), Home / End and type-ahead on the host and start time, inside the open menu. */
+  const onMenuKey = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (!live) return;
+    const count = live.sessions.length;
+    if (count === 0) return;
+    const at = Math.max(0, items.current.findIndex((el) => el === document.activeElement));
+    if (event.key === 'Escape') {
+      // One layer: the menu closes, focus goes back to New message, and the key stops here.
+      event.preventDefault();
+      event.stopPropagation();
+      const opener = ref.current?.closest('section')?.querySelector<HTMLElement>('[data-new-message]');
+      onClose();
+      opener?.focus();
+      return;
+    }
+    if (event.metaKey || event.ctrlKey || event.altKey) return;
+    let next: number | null = null;
+    if (event.key === 'ArrowDown') next = (at + 1) % count;
+    else if (event.key === 'ArrowUp') next = (at - 1 + count) % count;
+    else if (event.key === 'Home') next = 0;
+    else if (event.key === 'End') next = count - 1;
+    else if (event.key.length === 1 && event.key.trim() !== '') {
+      const now = Date.now();
+      const key = event.key.toLowerCase();
+      const text = now - typed.current.at > 500 ? key : typed.current.text + key;
+      typed.current = { text, at: now };
+      // The same letter pressed again cycles through the items it starts; more letters narrow from the current item.
+      const query = [...text].every((c) => c === key) ? key : text;
+      const from = query === text && text.length > 1 ? at : at + 1;
+      for (let step = 0; step < count; step += 1) {
+        const index = (from + step) % count;
+        if (typeaheadLabel(live.sessions[index]!).startsWith(query)) {
+          next = index;
+          break;
+        }
+      }
+      if (next === null) return;
+    } else return;
+    event.preventDefault();
+    focusItem(next);
+  };
   useEffect(() => {
     if (mode?.kind !== 'pick' && mode?.kind !== 'none') return;
     const onKey = (event: KeyboardEvent) => {
@@ -136,19 +212,33 @@ export function NewMessagePopover({
   }, [mode, onClose]);
 
   if (mode?.kind === 'pick' && live) {
+    // A refresh can take sessions away: the Tab stop stays on an item that is still there.
+    const current = Math.min(active, live.sessions.length - 1);
     return (
-      <div className="ib-menu ib-nmpop" ref={ref} role="menu" aria-label={pickerHeading(live.sessions, thread.project.name)} data-session-picker="">
-        <div className="ib-mh">{pickerHeading(live.sessions, thread.project.name)}</div>
+      <div
+        className="ib-menu ib-nmpop"
+        ref={ref}
+        role="menu"
+        aria-label={pickerHeading(live.sessions, thread.project.name)}
+        data-session-picker=""
+        onKeyDown={onMenuKey}
+      >
+        <div className="ib-mh" aria-hidden="true">{pickerHeading(live.sessions, thread.project.name)}</div>
         {live.sessions.map((session, index) => (
           <button
             type="button"
             role="menuitem"
-            className={`ib-mi${index === 0 ? ' ib-on' : ''}`}
+            ref={(el) => {
+              items.current[index] = el;
+            }}
+            tabIndex={index === current ? 0 : -1}
+            className={`ib-mi${index === current ? ' ib-on' : ''}`}
             key={session.session}
             data-session={session.session}
+            onFocus={() => setActive(index)}
             onClick={() => onPick(session)}
           >
-            <HostMark host={session.host} />
+            <HostMark host={session.host} agent={session.session} />
             <span>
               <span className="ib-t">Started {whenTime(session.started_at)}</span>
               <span className="ib-d">{sessionWords(session)}</span>
@@ -198,6 +288,8 @@ export function NewMessageComposer({
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const key = useRef(newUuid());
+  /** The words the key went with: Send again of the same words replays it, edited words are a new message (never dropped by a replay). */
+  const keyWords = useRef<string | null>(null);
   const textRef = useRef<HTMLTextAreaElement>(null);
   const name = hostName(target.host);
   const phone = usePhone();
@@ -211,6 +303,8 @@ export function NewMessageComposer({
       setError('Write a message first.');
       return;
     }
+    if (keyWords.current !== null && keyWords.current !== body) key.current = newUuid();
+    keyWords.current = body;
     setSending(true);
     setError(null);
     try {
@@ -229,7 +323,8 @@ export function NewMessageComposer({
     <>
       <div className="ib-reply-l" data-new-message-to={target.session}>
         New message to {name} in {thread.project.name}{' '}
-        <span className="ib-mut">(live session, {target.busy ? 'working' : 'idle'})</span>
+        {/* A host that reports nothing about its turns (busy null) is never called idle. */}
+        <span className="ib-mut">(live session{target.busy === true ? ', working' : target.busy === false ? ', idle' : ''})</span>
       </div>
       <div className="ib-rbox">
         <InboxComposerField

@@ -13,13 +13,17 @@
  *  - the owner's report (2026-11-02): the open row (while its look is still
  *    on its way) and the row just left offer Mark unread on hover, and
  *    marking it unread sticks through the close and a reload; the open
- *    thread's header says Mark unread there too.
+ *    thread's header says Mark unread there too;
+ *  - the owner's ask (2026-11-25): an opened thread whose question still
+ *    waits offers Mark unread on hover and in the header's ⋯ (Mark read stays
+ *    there beside it); Mark unread leaves it in Waiting on you, bold, its
+ *    question open; one not opened keeps Mark read.
  *
  * Build the binary first (see inbox.spec.ts), then
  * `bunx playwright test -c tests/e2e/playwright.config.ts inbox-mark-unread.spec.ts`.
  */
 
-import { expect, test, type Browser, type BrowserContext, type Page } from '@playwright/test';
+import { expect, test, type Browser, type BrowserContext, type Page } from './inbox-test';
 import { spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { join, resolve } from 'node:path';
@@ -70,7 +74,7 @@ test.beforeAll(async ({ browser }: { browser: Browser }) => {
   expect(existsSync(binary), `build the binary first: ${binary}`).toBe(true);
   const root = inboxScratch('plannotator-inbox-markunread-e2e-');
   const dataDir = join(root, 'data');
-  const env = { PATH: process.env.PATH ?? '', HOME: root, PLANNOTATOR_DATA_DIR: dataDir, PLANNOTATOR_BROWSER: NO_BROWSER };
+  const env = { PATH: process.env.PATH ?? '', HOME: root, PLANNOTATOR_RELAY_URL: 'http://127.0.0.1:9', PLANNOTATOR_DATA_DIR: dataDir, PLANNOTATOR_BROWSER: NO_BROWSER };
   const started = spawnSync(binary, ['inbox', '--background'], { env, encoding: 'utf8', timeout: 60_000 });
   expect(started.status, started.stderr).toBe(0);
   const url = started.stdout.trim();
@@ -105,17 +109,21 @@ test.afterAll(async () => {
   }
 });
 
-test('Mark read, then the row menu’s Mark unread: the row is back in New and bold, a reload keeps it, and nothing is sent', async () => {
+test('Mark read, then the row menu’s Mark unread: the row is bold in place, back in New after a reload, and nothing is sent', async () => {
   const { page, threads } = world;
   await page.goto(world.url);
   await expect(row(page, threads.nightly)).toBeVisible();
   expect(await sectionOf(page, threads.nightly)).toBe('new');
   await expect(row(page, threads.nightly)).toHaveClass(/\bib-u\b/);
 
-  // Mark read, from the row's hover action: the row leaves for Quiet (folded).
+  // Mark read, from the row's hover action: the row stays in New, read (the list holds still, approval
+  // "inbox-list-view", R7); the list's title tidies it into Quiet (folded).
   await row(page, threads.nightly).hover();
   await page.locator(`.ib-lbody [data-row="${threads.nightly}"] [data-row-mark-read]`).click();
-  await expect(page.locator('[data-inbox-toast]')).toContainText('Moved to Quiet');
+  await expect(page.locator('[data-inbox-toast]')).toContainText('Marked read');
+  await expect(row(page, threads.nightly)).not.toHaveClass(/\bib-u\b/);
+  expect(await sectionOf(page, threads.nightly)).toBe('new');
+  await page.locator('[data-list-refresh]').click();
   await expect.poll(() => sectionOf(page, threads.nightly)).toBe(null);
 
   // The row menu on the read row: Mark unread.
@@ -125,13 +133,15 @@ test('Mark read, then the row menu’s Mark unread: the row is back in New and b
   await row(page, threads.nightly).click({ button: 'right' });
   const item = page.locator(`[data-row-menu="${threads.nightly}"] [data-row-action="mark-unread"]`);
   await expect(item).toHaveText('Mark unread');
-  // Move back stays beside it: only Move back reopens what the Mark read closed.
-  await expect(page.locator(`[data-row-menu="${threads.nightly}"] [data-row-action="unread"]`)).toHaveText('Move back');
+  // No Move back beside it (the owner, 2026-12-01): Mark unread ends the Mark read too.
+  await expect(page.locator(`[data-row-menu="${threads.nightly}"]`)).not.toContainText('Move back');
   await item.click();
 
-  await expect.poll(() => sectionOf(page, threads.nightly)).toBe('new');
+  // Bold where it is, in Quiet (R7), and the toast does not say it moved; the next tidy puts it in New.
   await expect(row(page, threads.nightly)).toHaveClass(/\bib-u\b/);
+  expect(await sectionOf(page, threads.nightly)).toBe('quiet');
   await expect(page.locator('[data-inbox-toast]')).toContainText('Marked unread');
+  await expect(page.locator('[data-inbox-toast]')).not.toContainText('back in New');
   expect(await messageCount(threads.nightly)).toBe(1);
 
   // A reload reads the list from the Inbox: still New, still bold.
@@ -153,13 +163,12 @@ test('a thread read by opening it: the header’s Mark unread closes it, and the
   await openQuiet(page);
   await expect.poll(() => sectionOf(page, threads.deploy)).toBe('quiet');
 
-  // Opened from Quiet: the header's Mark read (nothing waits) is Mark unread.
+  // Opened from Quiet: the header's ⋯ offers Mark unread, and no Mark read (nothing waits).
   await row(page, threads.deploy).click();
-  const button = pane.locator('[data-mark-unread]');
-  await expect(button).toBeVisible();
-  // An icon (approval "inbox-thread-header"): its words are its name.
+  await pane.locator('[data-thread-more]').click();
+  const button = page.locator('[data-thread-menu] [data-thread-unread-item]');
   await expect(button).toHaveAccessibleName('Mark unread');
-  await expect(pane.locator('[data-mark-read]')).toHaveCount(0);
+  await expect(page.locator('[data-thread-menu] [data-thread-read-item]')).toHaveCount(0);
   await button.click();
 
   await expect(pane).toHaveCount(0);
@@ -171,7 +180,7 @@ test('a thread read by opening it: the header’s Mark unread closes it, and the
   expect(world.errors).toEqual([]);
 });
 
-test('the row’s hover action on a read row is Mark unread: the row is back in New, bold, and the thread stays closed', async () => {
+test('the row’s hover action on a read row is Mark unread: the row is bold in place, in New after a tidy, and the thread stays closed', async () => {
   const { page, threads } = world;
   // Read it again by opening it, then leave: Quiet.
   await page.goto(`${world.url}#thread=${threads.nightly}`);
@@ -192,9 +201,13 @@ test('the row’s hover action on a read row is Mark unread: the row is back in 
   await expect(page.locator(`.ib-lbody [data-row="${threads.nightly}"] [data-row-mark-read]`)).toHaveCount(0);
   await action.click();
 
+  // Bold where it is, in Quiet (the list holds still, R7); the list's title tidies it into New.
+  await expect(row(page, threads.nightly)).toHaveClass(/\bib-u\b/);
+  expect(await sectionOf(page, threads.nightly)).toBe('quiet');
+  await expect(page.locator('[data-inbox-toast]')).toContainText('Marked unread');
+  await page.locator('[data-list-refresh]').click();
   await expect.poll(() => sectionOf(page, threads.nightly)).toBe('new');
   await expect(row(page, threads.nightly)).toHaveClass(/\bib-u\b/);
-  await expect(page.locator('[data-inbox-toast]')).toContainText('Marked unread');
   await expect(pane).toHaveCount(0);
   expect(await messageCount(threads.nightly)).toBe(1);
   expect(world.errors).toEqual([]);
@@ -234,9 +247,10 @@ test('the owner’s report (2026-11-02): the open row, and the row just left, of
   await expect(action(first, 'unread')).toBeVisible();
   await expect(action(first, 'read')).toHaveCount(0);
   await expect(row(page, first)).not.toHaveClass(/\bib-u\b/);
-  // The header says the same (the owner, 2026-11-02; before: Mark read).
-  await expect(pane.locator('[data-mark-unread]')).toBeVisible();
-  await expect(pane.locator('[data-mark-read]')).toHaveCount(0);
+  // The header's ⋯ says the same (the owner, 2026-11-02).
+  await pane.locator('[data-thread-more]').click();
+  await expect(page.locator('[data-thread-menu] [data-thread-unread-item]')).toBeVisible();
+  await page.locator('[data-thread-menu]').press('Escape');
   expect(await serverSection(first)).toBe('new');
   releaseLook();
   await expect.poll(() => serverSection(first)).toBe('quiet');
@@ -244,7 +258,9 @@ test('the owner’s report (2026-11-02): the open row, and the row just left, of
   // The look landed; the list still holds the row in New, and it still offers Mark unread (v0.28.45: Mark read).
   await row(page, first).hover();
   await expect(action(first, 'unread')).toBeVisible();
-  await expect(pane.locator('[data-mark-unread]')).toBeVisible();
+  await pane.locator('[data-thread-more]').click();
+  await expect(page.locator('[data-thread-menu] [data-thread-unread-item]')).toBeVisible();
+  await page.locator('[data-thread-menu]').press('Escape');
   expect(await sectionOf(page, first)).toBe('new');
 
   // Move to another thread: the row just left keeps Mark unread (v0.28.45: Mark read).
@@ -270,5 +286,58 @@ test('the owner’s report (2026-11-02): the open row, and the row just left, of
   expect(await sectionOf(page, first)).toBe('new');
   await expect(row(page, first)).toHaveClass(/\bib-u\b/);
   expect(await messageCount(first)).toBe(1);
+  expect(world.errors).toEqual([]);
+});
+
+test('the owner’s ask (2026-11-25): an opened thread whose question waits offers Mark unread, and stays in Waiting on you with its question open', async () => {
+  const { page, threads } = world;
+  const id = threads.search;
+  const pane = page.locator('section.ib-pane');
+  const action = (kind: 'read' | 'unread') => page.locator(`.ib-lbody [data-row="${id}"] [data-row-mark-${kind}]`);
+  const questionStates = async () => {
+    const model = (await (await fetch(new URL(`/api/inbox/threads/${id}`, world.url))).json()) as { thread: { messages: { questions?: { state: string }[] }[] } };
+    return model.thread.messages.flatMap((m) => (m.questions ?? []).map((q) => q.state));
+  };
+  await page.goto(world.url);
+  await expect(row(page, id)).toBeVisible();
+  expect(await sectionOf(page, id)).toBe('waiting');
+  // Not opened yet: bold, Mark read.
+  await expect(row(page, id)).toHaveClass(/\bib-u\b/);
+  await row(page, id).hover();
+  await expect(action('read')).toBeVisible();
+  await expect(action('unread')).toHaveCount(0);
+
+  // Opened: read, still in Waiting on you, and the hover action is Mark unread.
+  await row(page, id).click();
+  await expect(pane.getByRole('heading', { name: 'Search for the docs site' })).toBeVisible();
+  await expect(row(page, id)).not.toHaveClass(/\bib-u\b/);
+  await row(page, id).hover();
+  await expect(action('unread')).toBeVisible();
+  await expect(action('unread')).toHaveText('Mark unread');
+  await expect(action('read')).toHaveCount(0);
+  expect(await sectionOf(page, id)).toBe('waiting');
+  // The header's ⋯ agrees, with Mark read (set the question aside) still beside it.
+  await pane.locator('[data-thread-more]').click();
+  await expect(page.locator('[data-thread-menu] [data-thread-unread-item]')).toBeVisible();
+  await expect(page.locator('[data-thread-menu] [data-thread-read-item]')).toBeVisible();
+  await page.locator('[data-thread-menu]').press('Escape');
+
+  await row(page, id).hover();
+  await action('unread').click();
+  // Only the look moves: the thread closes, the row is bold in Waiting on you, its question open, nothing sent.
+  await expect(pane).toHaveCount(0);
+  await expect(page.locator('[data-inbox-toast]')).toContainText('Marked unread');
+  await expect(page.locator('[data-inbox-toast]')).not.toContainText('back in New');
+  await expect.poll(() => serverSection(id)).toBe('waiting');
+  await expect(row(page, id)).toHaveClass(/\bib-u\b/);
+  expect(await sectionOf(page, id)).toBe('waiting');
+  expect(await questionStates()).toEqual(['open']);
+  expect(await messageCount(id)).toBe(1);
+  await page.reload();
+  await expect(row(page, id)).toBeVisible();
+  expect(await sectionOf(page, id)).toBe('waiting');
+  await expect(row(page, id)).toHaveClass(/\bib-u\b/);
+  await row(page, id).hover();
+  await expect(action('read')).toBeVisible();
   expect(world.errors).toEqual([]);
 });

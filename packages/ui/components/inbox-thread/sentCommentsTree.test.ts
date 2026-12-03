@@ -9,7 +9,7 @@
  * from the host when it holds it.
  */
 import { describe, expect, test } from 'bun:test';
-import type { ReviewReplyNode, ReviewThreadNode, ReviewThreadView } from '@plannotator/core/review-threads';
+import type { ReviewReplyNode, ReviewThreadNode, ReviewThreadView } from '@plannotator/core/review-loop-threads';
 import { placeThreads, sentThreadsFromView } from './sentCommentsTree';
 
 const thread = (id: string, extra: Partial<ReviewThreadNode> = {}): ReviewThreadNode => ({

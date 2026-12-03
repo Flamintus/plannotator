@@ -15,26 +15,23 @@
  */
 
 import {
-  extractSkillReferences,
-  RESERVED_PATH_SEGMENTS,
   renderSkillReferencesBlock,
-  slashTokenReadsAsProse,
   type SkillCatalogEntry,
   type SkillExportContent,
-} from '@plannotator/core/skill-references';
+} from '@plannotator/core/skill-references-render';
+import { extractSkillReferences, RESERVED_PATH_SEGMENTS, slashTokenReadsAsProse } from '@plannotator/core/skill-references';
 
-// The pure rules live in core, so the Inbox's server composes the same block (packages/core/skill-references.ts).
+// The extraction rules live in core, so the Inbox's server reads references as the window does (packages/core/skill-references.ts).
+export { extractSkillReferences, findSkillReferenceTokens, uniqueSkillReferences, type SkillReferenceToken } from '@plannotator/core/skill-references';
+
 export {
-  extractSkillReferences,
-  findSkillReferenceTokens,
   neutralizeSkillMarkerLines,
   renderSkillReferencesBlock,
   type SkillCatalogEntry,
   type SkillExportContent,
   type SkillReferencesBlockOptions,
-  type SkillReferenceToken,
   type SkillRootId,
-} from '@plannotator/core/skill-references';
+} from '@plannotator/core/skill-references-render';
 
 export const SKILL_TRIGGER_CHARS = ['/', '$'] as const;
 export type SkillTriggerChar = (typeof SKILL_TRIGGER_CHARS)[number];
@@ -148,6 +145,7 @@ export function insertSkillReference(
     caret: trigger.start + inserted.length,
   };
 }
+
 
 // ---------------------------------------------------------------------------
 // Export seam

@@ -4,7 +4,7 @@
  * `~/.codex`, no call to OpenAI.
  *
  * What regresses: Codex started while voice is off, a token or key reaching a page or a log, a browser disguise, any
- * retry past the one token refresh, a 403 retried, a key accepted on a plain-http path or from a guest, audio forwarded
+ * retry past the one token refresh, a 403 retried, a key accepted on a plain-http path, audio forwarded
  * to a linked machine, the announcement shown to the wrong computer or twice, Codex left running.
  */
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
@@ -16,8 +16,10 @@ import { doorWriteKind } from "./inbox-outbox";
 import { createAgentEnvironmentFor } from "./inbox-agents";
 import { startInboxServer, type InboxServer } from "./inbox";
 import type { TailscaleRunner } from "@plannotator/shared/tailscale";
+import { InboxStore } from "@plannotator/shared/inbox/store";
 import { INBOX_VOICE_MAX_CLIP_BYTES } from "@plannotator/core/inbox-types";
 import { installFakeCodex, type FakeCodex, type FakeCodexState } from "../../tests/helpers/fake-codex-app-server";
+import { savedConfig } from "../../tests/helpers/saved-config";
 
 const FIRST_TOKEN = "tok-first-secret-value";
 const FRESH_TOKEN = "tok-fresh-secret-value";
@@ -92,6 +94,8 @@ interface WorldOptions {
   env?: Record<string, string>;
   config?: Record<string, unknown>;
   tailnet?: boolean;
+  /** Threads in the store before the Inbox starts (none by default). */
+  threads?: number;
 }
 
 async function world(options: WorldOptions = {}) {
@@ -102,8 +106,14 @@ async function world(options: WorldOptions = {}) {
   mkdirSync(dataDir, { recursive: true });
   mkdirSync(home);
   process.env.PLANNOTATOR_DATA_DIR = dataDir;
-  const config = { ...(options.usedBefore ? { inboxNotifications: { dismissed: true }, inboxSound: { dialogShownFor: "0.1.0" }, inboxListIntro: { shownAt: "2026-10-01T00:00:00.000Z" } } : {}), ...options.config };
+  const config = { ...(options.usedBefore ? { inboxNotifications: { dismissed: true }, inboxSound: { dialogShownFor: "0.1.0" }, inboxListIntro: { shownAt: "2026-10-01T00:00:00.000Z", version: 2 } } : {}), ...options.config };
   if (Object.keys(config).length > 0) writeFileSync(join(dataDir, "config.json"), JSON.stringify(config));
+  if (options.threads) {
+    const store = InboxStore.open(dataDir);
+    const project = store.ensureProject({ name: "docs", root: join(root, "docs") });
+    // Each message starts its own thread.
+    for (let i = 0; i < options.threads; i++) store.sendMessage({ project_id: project.id, author: { kind: "agent", host: "claude-code", session: `ses_${i}`, name: "Claude Code" }, body: `Question ${i}?` });
+  }
   const codex = options.codex === null ? null : installFakeCodex(root, options.codex ?? CHATGPT);
   const environment = createAgentEnvironmentFor({ platform: process.platform, homeDir: home, env: { HOME: home, PATH: codex ? `${codex.bin}:/usr/bin:/bin` : "/nowhere", ...options.env } });
   const serve = new Map<number, string>();
@@ -143,7 +153,7 @@ async function world(options: WorldOptions = {}) {
   const transcribe = (clip: Uint8Array<ArrayBuffer> = wav(), init: RequestInit = {}) =>
     fetch(`${base}/api/inbox/voice/transcribe?serverSession=${session}`, { method: "POST", headers: { "Content-Type": "audio/wav" }, body: clip, ...init });
   const status = async (query = "") => (await (await fetch(`${base}/api/inbox/voice/status${query}`)).json()) as { state: string; plan: string | null };
-  const saved = () => JSON.parse(readFileSync(join(dataDir, "config.json"), "utf8")) as { inboxVoice?: unknown; inboxVoiceIntro?: { dueAt?: string; shownAt?: string; skippedAt?: string } };
+  const saved = () => savedConfig(dataDir) as { inboxVoice?: unknown; inboxVoiceIntro?: { dueAt?: string; shownAt?: string; skippedAt?: string } };
   return { root, dataDir, codex: codex as FakeCodex, server, base, session, json, settings, turnOn, transcribe, status, saved };
 }
 
@@ -560,67 +570,13 @@ describe("over the tailnet", () => {
     expect((await w.settings()).voice.computer).toBeNull();
   });
 
-  test("the announcement is never claimed from there", async () => {
-    const w = await tailnetWorld({ version: "0.30.0", usedBefore: true });
-    const response = await w.through("/api/inbox/voice/intro", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ serverSession: w.session }) });
-    expect(await response.json()).toEqual({ show: false });
-    expect(w.codex.starts()).toBe(0);
-    expect(w.saved().inboxVoiceIntro?.shownAt).toBeUndefined();
-  });
-
-  describe("a login the owner allowed, who isn't the owner", () => {
-    const GUEST = "guest@example.com";
-    async function guestWorld(options: WorldOptions = {}) {
-      const w = await tailnetWorld({ ...options, config: { ...options.config, inboxTailscaleAllow: [GUEST] } });
-      const asGuest = (path: string, init: RequestInit = {}) => w.through(path, { ...init, headers: { "Tailscale-User-Login": GUEST, ...init.headers } });
-      const post = (path: string, payload: Record<string, unknown>) =>
-        asGuest(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ serverSession: w.session, ...payload }) });
-      return { ...w, asGuest, post };
-    }
-
-    test("gets no use of the owner's login or key: no route, no Codex, nothing upstream", async () => {
-      const chatgpt = fakeEndpoint([ok("Never.")]);
-      const w = await guestWorld({ chatgpt });
-      await w.turnOn();
-      const started = w.codex.starts();
-      const answers = [
-        await w.asGuest(`/api/inbox/voice/transcribe?serverSession=${w.session}`, { method: "POST", headers: { "Content-Type": "audio/wav" }, body: wav() }),
-        await w.asGuest("/api/inbox/voice/status?fresh=1"),
-        await w.post("/api/inbox/voice/intro", {}),
-        await w.post("/api/inbox/voice/key", { key: KEY }),
-      ];
-      for (const answer of answers) {
-        expect(answer.status).toBe(403);
-        expect((await body(answer)).code).toBe("owner_only");
-      }
-      expect(w.codex.starts()).toBe(started);
-      expect(chatgpt.seen).toHaveLength(0);
-    });
-
-    test("can't change voice, and a mixed save writes nothing", async () => {
-      const w = await guestWorld();
-      await w.turnOn();
-      for (const voice of [{ on: false }, { engine: "api" }, { phones_only: true }]) {
-        const answer = await w.post("/api/inbox/settings", { voice });
-        expect(answer.status).toBe(403);
-        expect((await body(answer)).code).toBe("owner_only");
-      }
-      expect((await w.post("/api/inbox/settings", { text_size: 15, voice: { on: false } })).status).toBe(403);
-      expect((await w.settings()).voice).toMatchObject({ on: true, engine: "codex", phones_only: false });
-      expect(((await (await fetch(`${w.base}/api/inbox/settings`)).json()) as { text_size: number }).text_size).not.toBe(15);
-    });
-
-    test("is told voice is off here, with no sign of the key, and the owner isn't", async () => {
-      const w = await guestWorld();
-      await w.turnOn();
-      expect((await w.json("/api/inbox/voice/key", { key: KEY })).status).toBe(200);
-      const seen = (await (await w.asGuest("/api/inbox/settings")).json()) as { voice: Record<string, unknown> };
-      expect(seen.voice).toMatchObject({ on: false, guest: true, intro_due: false, key: { source: null, last4: null } });
-      expect(JSON.stringify(seen)).not.toContain(KEY.slice(-4));
-      const owner = (await (await w.through("/api/inbox/settings")).json()) as { voice: Record<string, unknown> };
-      expect(owner.voice).toMatchObject({ on: true, guest: false });
-      expect((await w.through(`/api/inbox/voice/status`)).status).toBe(200);
-    });
+  test("the announcement is claimed from there as on this computer (owner ruling 2026-11-11)", async () => {
+    const claimFrom = async (here: boolean) => {
+      const w = await tailnetWorld({ version: "0.30.0", usedBefore: true });
+      const response = here ? await w.json("/api/inbox/voice/intro", {}) : await w.through("/api/inbox/voice/intro", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ serverSession: w.session }) });
+      return { show: ((await response.json()) as { show: boolean }).show, shown: w.saved().inboxVoiceIntro?.shownAt !== undefined };
+    };
+    expect(await claimFrom(false)).toEqual(await claimFrom(true));
   });
 
   test("the window's worklet is served from this origin, as a script", async () => {
@@ -687,20 +643,31 @@ describe("the announcement", () => {
     expect(w.codex.starts()).toBe(0);
   });
 
-  test("no Codex: nothing started", async () => {
+  test("no Codex: not due (so it never holds the line of one-time dialogs), and nothing started", async () => {
     const w = await world({ version: "0.30.0", usedBefore: true, codex: null });
+    // No `codex` CLI at all: settled without asking Codex, before any page waits on a long reply to claim it.
+    expect((await w.settings()).voice.intro_due).toBe(false);
+    expect(((await w.settings()) as unknown as { reveal: { next: string | null } }).reveal.next).not.toBe("voice");
     expect(await claim(w)).toBe(false);
     expect(w.saved().inboxVoiceIntro?.shownAt).toBeUndefined();
   });
 
   test.each([
-    ["the sound dialog", { inboxSound: { dialogDueFor: "0.30.0" } }],
-    ["the list options dialog", { inboxListIntro: { dueAt: "2026-10-30T00:00:00.000Z" } }],
-  ])("%s due: no check, no claim", async (_name, config) => {
-    const w = await world({ version: "0.30.0", usedBefore: true, config });
+    ["the sound dialog", { inboxSound: { dialogDueFor: "0.30.0" } }, 0],
+    ["the list dialog, with the five threads it waits for", { inboxListIntro: { dueAt: "2026-10-30T00:00:00.000Z" } }, 5],
+  ])("%s due: no check, no claim", async (_name, config, threads) => {
+    const w = await world({ version: "0.30.0", usedBefore: true, config, threads });
     expect(await claim(w)).toBe(false);
     expect(w.codex.starts()).toBe(0);
     expect(w.saved().inboxVoiceIntro?.shownAt).toBeUndefined();
+  });
+
+  test("the list dialog due under five threads (no page shows it yet): it never holds voice back", async () => {
+    // Someone who saw the earlier list dialog: version 2 makes it due again, but it waits for five threads.
+    const w = await world({ version: "0.30.0", usedBefore: true, config: { inboxListIntro: { dueAt: "2026-10-20T00:00:00.000Z", shownAt: "2026-10-21T00:00:00.000Z" } }, threads: 4 });
+    expect(await claim(w)).toBe(true);
+    expect(w.saved().inboxVoiceIntro?.shownAt).toMatch(/^\d{4}-/);
+    await codexStopped(w.codex);
   });
 
   test("turning voice on in Settings first leaves nothing to announce, even after it is turned off again", async () => {

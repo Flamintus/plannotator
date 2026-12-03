@@ -1,38 +1,46 @@
 /**
- * Pull requests (approval "inbox-code-review-direction", items 4 and 5;
- * concept B, take 1): a sidebar row, shown only while Settings →
- * Capabilities → Code review is on. It needs no Board.
+ * Reviews (approval "inbox-reviews-page", on approvals "inbox-code-review-direction", items 4 and 5, and
+ * "pr-page-review-with-agent", the Inline take): a sidebar row, shown only while Settings → Capabilities →
+ * Code review is on. It needs no Board. The list is ReviewsList.tsx; beside a thread, the pane is the Inbox's own.
  *
- * - The list, in the Inbox list's own rows and bands, grouped by whose move
- *   it is: On you (a teammate asked for the person's review, or the
- *   person's agent opened a PR that waits on them), Ready to land, and a
- *   folded "N waiting on others". A stack is one row: its third line is a
- *   small chain of PR marks in landing order. Top left, always the author's
- *   picture (the owner on #2608); the agent that has it is on the third
- *   line, with its mark ("#48201 · Claude Code has it").
- * - The stack view beside it (a phone: in its place): the layers from the
- *   base branch up, the lowest open one marked "Lands next"; the agent
- *   behind it and its thread, or "No agent yet" with the ask, the agent pills
- *   (the project's live sessions; one is picked) and + New agent (compose's
- *   own launch, while the Inbox can launch); a Board chip only when the Board is on and a
- *   card links it; the purple Review hands it to the picked agent, and "Open
- *   the diff" (phase 1's review mode, layer by layer; the whole stack is its
- *   switch) sits beside it in every state, as each layer's row does; Reply at the foot goes
- *   into the agent's thread.
- *   No merge button.
+ * - The stack view beside it (a phone: in its place): the title, then one
+ *   review thread per PR or stack and one button for it, under the title:
+ *   "Review with an agent" (the picker: a running agent of this project, or a
+ *   new one where the Inbox can start one), "Open review thread" once it has
+ *   one, or "Start a new review thread" once its agent ended. "Open the diff"
+ *   (phase 1's review mode, layer by layer; the whole stack is its switch)
+ *   sits beside it in every state, as each layer's row does. Then the layers
+ *   from the base branch up, the lowest open one marked "Lands next"; a Board
+ *   chip only when the Board is on and a card links it; Reply at the foot goes
+ *   into the review thread. No merge button.
+ * - A single open PR opens its launchpad instead (PullLaunchpad.tsx, approval
+ *   "pr-launchpad"): one row of buttons (Open the diff, Guided review, Picture
+ *   it, Start a thread), a line for each
+ *   thing made for it, then its details. Starting a review is this view's: the New review box, filled in
+ *   with the PR. A Reviews row about one open PR opens it, also once an agent
+ *   reviewed that PR (`reviewRowLaunchpad`, the owner's answer, 2026-11-09).
+ *
+ * - System (approval "system-inbox", screens 3, 4a and 4b; only while `systemShown`): the System button beside the
+ *   filter mark lists the drawn projects; one opens its drawing in the pane (`&system=`), with the open PRs that
+ *   change it, and a full window (`&full=1`). The list is never filtered by it. A PR's pane opened from it goes back
+ *   to the drawing when closed.
  *
  * Read only while the page is open (usePulls). No new keyboard shortcuts.
  */
-import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react';
-import { INBOX_PULL_OWNER_KEYS_MAX, inboxPullRepoKey, type InboxPull, type InboxPullItem, type InboxPullLink, type InboxPullsAnswer, type InboxPullStack } from '@plannotator/core/inbox-types';
+import { reviewBoxPull, type ReviewBoxPull, type ReviewBoxRequest } from '../compose/reviewBox';
+import { OnThisComputer } from './OnThisComputer';
+import { LocalDiffPane } from './LocalDiffPane';
+import { LocalReview } from './LocalReview';
+import { closeLocal, openLocal } from './localNav';
+import { localOpenKey, type LocalOpen } from './localRoute';
+/** App's Reviews list reads PullsPage's address props through here (localRoute.ts). */
+export { pullsPageAddress } from './localRoute';
+import { forwardRef, useContext, useEffect, useId, useMemo, useRef, useState } from 'react';
+import { inboxPullIsOpen, type InboxPull, type InboxPullItem, type InboxPullLink, type InboxPullRiskJudgment, type InboxPullsAnswer, type InboxPullStack, type InboxReviewRow } from '@plannotator/core/inbox-types';
 import { formatCount, plural } from '@plannotator/core/inbox-format';
 import { InboxApiError, inboxApi, type ProjectFolder } from '../api';
-import type { InboxComposeSession } from '@plannotator/core/inbox-types';
-import { HostMark, Icon } from '../icons';
-import { hostLabel } from '../compose/model';
-import { builtinSkillContent, composeInboxSkillsBlock, INBOX_MESSAGE_SKILL_AUDIENCE, withSkillsBlock } from '../skills';
+import { Icon } from '../icons';
 import { RefMarkIcon } from '../board/RefMark';
-import { ProjectFilter } from '../board/ProjectFilter';
 import { RowAgentTiles } from '../components/RowAgents';
 import { Tip } from '../components/Tip';
 import { relativeTime, relativeWords, useRelativeClock } from '../relativeTime';
@@ -40,377 +48,445 @@ import { SidebarTrigger } from '../shell/sidebar';
 import { ListColumnEdge } from '../shell/ListColumnEdge';
 import { newUuid } from '../uuid';
 import { matchesShortcutBinding, resolveShortcutBindings } from '@plannotator/ui/shortcuts';
-import { ShortcutHint, useShortcutAria } from '../shortcuts/hint';
+import { useShortcutAria, withShortcut } from '../shortcuts/hint';
+import { inboxAppShortcuts } from '../shortcuts/app.shortcuts';
 import { inboxThreadShortcuts } from '../shortcuts/thread.shortcuts';
 import {
   checksWords,
   findStack,
-  handoffKeys,
   inboxPullLabel,
   ladderHeading,
-  PULL_HANDOFF_CUSTOM_MAX,
   layerPill,
   linkAgentName,
   pullGroups,
-  pullHandoffAskLine,
-  pullHandoffMessage,
-  pullHandoffThreadName,
-  handoffStack,
   openLayers,
   pullNounWord,
-  pullRows,
-  type PullHandoffAsk,
-  rowMeta,
   stackProjects,
   stackTitle,
+  type PullFilter,
 } from './model';
-import { forgeName, initials, repoLabels, repoName } from './labels';
-import { answeredClis, pullsEmptyWords, pullsNotices } from './notices';
-import { chainMarks, landsNextLayer, layerBaseWords, otherLayerAgents, stackLink, startLayer } from './topology';
+import { PullFilterControl, PullScopeLine, useFilterTrigger } from './PullFilter';
+import { ReviewsList, ReviewsMenu, reviewLinksOf } from './ReviewsList';
+import { PageShipLog, ShipsContext, useShipping } from './useShipping';
+import { selectedLayerOf } from './selectedLayer';
+import { reviewRowLaunchpad, reviewRowProjects, reviewRowsIn } from './reviewsModel';
+import { forgeName } from './labels';
+import { answeredClis } from './notices';
+import { PullLaunchpad, PullPaneBack } from './PullLaunchpad';
+import { canStartPullThread, isPullThread } from './startThread';
+import { PULL_THREAD_TAKEN, PullThreadStart } from './PullThreadStart';
+import { untiedPullThread } from './threadStarts';
+import { usePhoneHeadFit } from '../headFit';
+import { useInboxTextSize } from '../textSize';
+import { filterReviewRows, readRiskFilter, riskLevelWord, saveRiskFilter, stackRisk, stackRiskFailure, type RiskFailures, type RiskFilterValue, type RiskJudgments } from './risk';
+import { askRiskPlaces, placesWord, riskPlaceCount } from '../contextNotes/model';
+import { RiskFilter } from './RiskFilter';
+import { COULD_NOT_RANK, RiskMark } from './RiskMark';
+import { RiskRulesDialog } from './RiskRulesDialog';
+import { usePullRisk } from './usePullRisk';
+import { RISK_ASKED, RiskWaitingDialog } from './RiskWaitingDialog';
+import { useClearUnfoundStack, useFocusBackToRow } from './paneClose';
+import { useUnsentPaneWords } from './paneWords';
+import { landsNextLayer, layerBaseWords, stackLink, startLayer } from './topology';
 import type { PullsState } from './usePulls';
+import type { SystemProjectRow } from '@plannotator/core/inbox-system';
+import { SystemButton } from '../system/SystemButton';
+import { SystemPane } from '../system/SystemPane';
+import type { ReactNode } from 'react';
+import type { InboxToastModel } from '../components/Toast';
+import { focusWhenGone, hiddenLabel, hideWithUndo, itemsBy, showRepoWithToast, showWithToast } from './hiddenPulls';
+import { markReviewedWithToast, useReviewedMarks } from './reviewedMarks';
+import { changeDocketWithToast, docketProgress, useDocket } from './docket';
+import { useKeptStack } from './keptStack';
+import { withShipState } from './routePull';
+import { holdsImeEscape } from '@plannotator/ui/utils/commentSubmitKey';
+
+/** System in Reviews: present only while System shows (`systemShown`). */
+export interface PullsSystem {
+  /** The projects with their drawing's state; null until read. */
+  projects: SystemProjectRow[] | null;
+  /** The project whose drawing is open (`&system=`), its sheet (`&sheet=`) and whether it has the whole window (`&full=1`). */
+  open: string | null;
+  sheet: string | null;
+  full: boolean;
+  /** Open a project's drawing (the menu), or close it (null). */
+  onOpen: (project: string | null) => void;
+  onSheet: (sheet: string) => void;
+  onFull: (full: boolean) => void;
+  /** The menu opened: read the projects again. */
+  onMenu: () => void;
+}
 
 export interface PullsPageProps {
   state: PullsState;
   /** The stack open beside the list (its id, or any layer's key), or null. */
   stackId: string | null;
+  /** The layer the list shows selected: the one open, or the one whose diff closed back to its stack or to the list (`Route.backLayer`). */
+  layerId?: string | null;
   project: string | null;
+  /** The list's view (`&view=`): All, Mine, To review or Others. */
+  filter: PullFilter;
   projects: readonly ProjectFolder[];
   projectNames: ReadonlyMap<string, string>;
   phone: boolean;
+  /**
+   * The open PR's pane covers the list: a window too narrow for both side by side (App.tsx `useStack`, stack.ts), the
+   * rule a thread follows. It then leads with `‹ Reviews` and drops Close, as a covering thread leads with `‹ Inbox`.
+   */
+  stacked?: boolean;
+  /** Reviews' thread open beside the list: the page draws only the list, and the window the thread (the Inbox's own pane). */
+  threadId?: string | null;
+  /** Beside that thread, a click on the list's edge hides the list (the thread in full screen); drag still resizes. */
+  onHide?: () => void;
+  /** The header's +, the empty state's New review. */
+  onNew: () => void;
   onOpenStack: (id: string | null) => void;
-  onProject: (id: string | null) => void;
+  /** A new view and project from the filter, in one step. */
+  onScope: (next: { filter: PullFilter; project: string | null }) => void;
   /** Phase 1's review mode on one layer (`scope` layer), or on the stack up to it (`stack`). */
   onReview: (stackId: string, layerKey: string, scope: 'layer' | 'stack') => void;
-  onOpenThread: (threadId: string) => void;
-  onOpenGuide: (threadId: string, messageId: string) => void;
+  /**
+   * `replace`: in place of the PR's page in history (a PR whose page is its thread, `isPullThread`). `reply`: its reply
+   * box open (a thread the person just started from the PR's page); words: also these words in it, not sent (what a
+   * Start a thread's Send did not send).
+   */
+  onOpenThread: (threadId: string, replace?: boolean, reply?: boolean | string) => void;
   /** Absent while the Board is off (no card chip shows then: the answer has no cards). */
   onOpenCard?: (cardId: string) => void;
-  /** Launch an agent: compose's New thread, with the hand-off's words and the PRs it is for. */
-  /** `threadName`: the new thread's name (`pullHandoffThreadName`), compose's chip as it opens. */
-  onLaunch: (keys: readonly string[], projects: readonly string[], body: string, askLine: string, opener: HTMLElement, threadName: string) => void;
-  /** Review sent the hand-off to `session`, the picked agent: the list reads the new thread. */
-  onHanded: (session: string) => void;
+  /** A PR nobody is reviewing: the New review box, filled in with it. */
+  onNewReview: (pick: ReviewBoxPull, opener: HTMLElement, ask?: 'picture_it') => void;
+  /** "On this computer": the row whose diff is open beside the list (`&local=`), or null. */
+  local?: LocalOpen | null;
+  /** An "On this computer" diff's Review with an agent: New review on that branch, or on that project's uncommitted changes. */
+  onReviewLocal?: (review: ReviewBoxRequest, opener: HTMLElement) => void;
+  /** The launchpad's Guided review: that message's guide in its thread. Absent: the thread. */
+  onOpenGuide?: (threadId: string, messageId: string) => void;
+  onOpenPicture?: (threadId: string, attachmentId: string | null, messageId: string) => void;
+  /** System's button and drawing; absent while System does not show. */
+  system?: PullsSystem | null;
+  /**
+   * Pull requests in Reviews (approval "inbox-pr-dashboard", the owner's pick, take C): the board drawn in the right
+   * pane while no review, stack or drawing is open there. A phone has no pane: a row at the top of the list opens the
+   * board's own page (`onPullRequests`), with its counts (`prsSummary`) once read.
+   */
+  prBoard?: ReactNode;
+  onPullRequests?: () => void;
+  prsSummary?: { open: number; needYou: number } | null;
+  /** The window's one toast: Hide's count with Undo (hiddenPulls.ts). Absent: no toast. */
+  onToast?: (toast: Omit<InboxToastModel, 'id'>, ms: number) => void;
 }
 
-/** A layer's state as the Board's mark draws it. */
-function markState(pull: InboxPull): 'open' | 'draft' | 'merged' | 'closed' {
-  return pull.state;
-}
+const NO_JUDGMENTS: RiskJudgments = {};
+const NO_ROWS: readonly InboxReviewRow[] = [];
+const NO_LINKS: InboxPullsAnswer['links'] = {};
+const NO_FAILURES: RiskFailures = {};
 
-export function PullsPage(props: PullsPageProps) {
-  const { state, phone } = props;
-  const model = state.model;
-  const groups = useMemo(() => (model ? pullGroups(model, props.project) : null), [model, props.project]);
-  const open = groups && props.stackId ? findStack(groups, props.stackId) : null;
-  // The filter offers the projects that have a GitHub or GitLab remote here.
+export function PullsPage(given: PullsPageProps) {
+  const model = given.state.model;
+  const answer = given.state.reviews;
+  // The filter offers the projects with a review here, or a GitHub or GitLab remote.
   const offered = useMemo(() => {
-    const ids = new Set(Object.values(model?.projects ?? {}).flat());
-    return props.projects.filter((p) => ids.has(p.id));
-  }, [model, props.projects]);
+    const ids = answer ? reviewRowProjects(answer) : new Set(Object.values(model?.projects ?? {}).flat());
+    return given.projects.filter((p) => ids.has(p.id));
+  }, [answer, model, given.projects]);
+  // A project gone from the list (removed, its remote changed, a stale link) is no filter, as an unknown view is All:
+  // never a line naming no project over an empty list. Before the projects and the first answer, it stands.
+  const gone = !!given.project && !!model && given.projects.length > 0 && !offered.some((p) => p.id === given.project);
+  const props = gone ? { ...given, project: null } : given;
+  const { state, phone } = props;
+  // The person's docket (docket.ts): the Docket view's rows, and its "3 of 7 reviewed".
+  const docket = useDocket();
+  const reviewedMarks = useReviewedMarks();
+  const groups = useMemo(() => (model ? pullGroups(model, props.project, props.filter, docket) : null), [model, props.project, props.filter, docket]);
+  // A stack the address names opens even when the view leaves it out (a link like `view=mine&stack=…`): never a blank pane.
+  const found = useMemo(() => {
+    if (!groups || !model || !props.stackId) return null;
+    return findStack(groups, props.stackId) ?? (props.filter === 'all' ? null : findStack(pullGroups(model, props.project), props.stackId));
+  }, [groups, model, props.stackId, props.filter, props.project]);
+  // The list no longer naming the open stack leaves its pane as it is, its draft too (keptStack.ts).
+  const open = useKeptStack(found, props.stackId, model);
+  // The list a layer's diff closed back to (`#reviews&back=`, no stack open): that layer's stack is the open row.
+  const listed = open ?? (groups && !props.stackId && props.layerId ? findStack(groups, props.layerId) : null);
+  const rows = useMemo(() => (answer ? reviewRowsIn(answer, props.project, props.filter, docket) : null), [answer, props.project, props.filter, docket]);
+  const progress = useMemo(() => (rows && props.filter === 'docket' ? docketProgress(rows, docket, reviewedMarks) : undefined), [rows, props.filter, docket, reviewedMarks]);
+  // Risk ranking (inbox-pull-risk.ts). The filter acts only once rules exist, and never closes the stack open beside the list.
+  const risk = usePullRisk(model);
+  const rulesSet = !!risk.answer?.rules;
+  const judgments: RiskJudgments = risk.answer?.judgments ?? NO_JUDGMENTS;
+  const riskFailed: RiskFailures = risk.answer?.failed ?? NO_FAILURES;
+  const [riskFilter, setRiskFilter] = useState<RiskFilterValue>(readRiskFilter);
+  const [rulesOpen, setRulesOpen] = useState(false);
+  // The window's, not this page's: the page drawn again (a diff closed back to it) never asks about the same PRs again.
+  const riskAsked = { current: RISK_ASKED };
+  /** The Reviews row whose menu is open (ReviewsMenu). */
+  const [menuRow, setMenuRow] = useState<string | null>(null);
+  const activeRisk = rulesSet ? riskFilter : 'all';
+  const ranked = useMemo(() => (rows ? filterReviewRows(rows, activeRisk, judgments, riskFailed) : null), [rows, activeRisk, judgments, riskFailed]);
+  const trigger = useFilterTrigger();
+  const head = useRef<HTMLDivElement>(null);
+  const system = props.system ?? null;
+  // The drawing shows while no PR's pane does: a PR opened from it closes back to it.
+  const systemOpen = system?.open && !open ? system.open : null;
+  // An "On this computer" diff, while no PR's pane is open.
+  const localOpen = !open ? (props.local ?? null) : null;
+  // The drawing closed (its ×, Escape, a phone's "Reviews"): the focus it held returns to the System button.
+  const drawingWas = useRef(system?.open ?? null);
+  useEffect(() => {
+    const was = drawingWas.current;
+    drawingWas.current = system?.open ?? null;
+    if (!was || system?.open) return;
+    requestAnimationFrame(() => {
+      const lost = !document.activeElement || document.activeElement === document.body;
+      if (lost) head.current?.querySelector<HTMLElement>('[data-system-button]')?.focus({ preventScroll: true });
+    });
+  }, [system?.open]);
+  const projectName = props.project ? (props.projectNames.get(props.project) ?? offered.find((p) => p.id === props.project)?.name ?? null) : null;
+  const shipping = useShipping(answer, phone, props.onToast, state.reload);
+  // A pane address the list never had is cleared once the read settles; a closed pane gives focus back to its row.
+  useClearUnfoundStack(props.stackId, open?.stack.id ?? null, model);
+  const opener = useFocusBackToRow(open?.stack.id ?? null, head);
 
   const list = (
-    <section className={`ib-listcol${phone ? '' : ' ib-narrow ib-resizable'} ib-prlist`} aria-label="Pull requests" data-pulls-list="">
-      <div className="ib-lhead">
+    <section className={`ib-listcol${phone ? '' : ' ib-narrow ib-resizable'} ib-prlist`} aria-label="Reviews" data-pulls-list="">
+      <div className="ib-lhead" ref={head}>
         <SidebarTrigger />
         <h1 dir="auto" tabIndex={-1} data-pulls-heading="">
-          Pull requests
+          Reviews
         </h1>
-        {groups && groups.on_you.length > 0 && (
-          <span className="ib-pr-onyou" data-pulls-on-you={groups.on_you.length}>
-            {formatCount(groups.on_you.length)} on you
+        {(model || system) && (
+          <span className="ib-pf-slot">
+            {system && <SystemButton projects={system.projects} open={systemOpen} phone={phone} portalRef={head} onOpen={system.onOpen} onMenu={system.onMenu} />}
+            {/* Shown once a first answer came: before it, there is nothing to filter. */}
+            {model && (
+              <PullFilterControl
+                count={(project, filter) => (answer ? reviewRowsIn(answer, project, filter, docket).length : 0)}
+                filter={props.filter}
+                project={props.project}
+                projects={offered}
+                names={props.projectNames}
+                phone={phone}
+                triggerRef={trigger}
+                onChange={props.onScope}
+              />
+            )}
           </span>
         )}
-        <span className="ib-sp" />
-        {offered.length > 1 && <ProjectFilter projects={offered} names={props.projectNames} value={props.project} phone={phone} onChange={props.onProject} />}
+        {risk.answer && (
+          <RiskFilter
+            value={activeRisk}
+            rulesSet={rulesSet}
+            phone={phone}
+            onChange={(next) => {
+              setRiskFilter(next);
+              saveRiskFilter(next);
+            }}
+            onRules={() => setRulesOpen(true)}
+          />
+        )}
+        <Tip content="New review">
+          <button type="button" className="ib-iconbtn ib-pr-new" onClick={props.onNew} aria-label="New review" data-reviews-new="head">
+            <Icon name="plus" size={18} />
+          </button>
+        </Tip>
       </div>
-      <div className="ib-lbody" aria-busy={state.loading && !model ? true : undefined}>
+      {model && <PullScopeLine filter={props.filter} projectName={projectName} docket={progress} triggerRef={trigger} onClear={() => props.onScope({ filter: 'all', project: null })} />}
+      <ReviewsMenu
+        className="ib-lbody"
+        busy={state.loading && !model}
+        rows={model && answer && ranked ? [...ranked.rows, ...ranked.notRanked] : NO_ROWS}
+        links={model && answer ? reviewLinksOf(model, answer) : NO_LINKS}
+        phone={phone}
+        onTarget={setMenuRow}
+        ship={shipping.handlers}
+        onHide={(pulls) => {
+          // The PR open beside the list leaves with its row.
+          if (open && pulls.some((pull) => open.stack.layers.some((layer) => layer.key === pull.key))) props.onOpenStack(null);
+          void hideWithUndo(pulls, props.onToast);
+        }}
+        onMarkReviewed={(pulls, on) => void markReviewedWithToast(pulls, on, props.onToast)}
+        onDocket={(pulls, on) => void changeDocketWithToast(pulls, on, props.onToast)}
+      >
         {!model && state.error && (
           <div className="ib-error" role="alert" style={{ margin: '8px 2px' }}>
             {state.error}
           </div>
         )}
         {!model && !state.error && <p className="ib-pr-empty">Reading your pull requests…</p>}
-        {model && groups && <PullList model={model} groups={groups} selected={open?.stack.id ?? null} phone={phone} onOpen={(id) => props.onOpenStack(id)} />}
-      </div>
+        {phone && props.onPullRequests && (
+          <button type="button" className="ib-prs-entry" onClick={props.onPullRequests} data-prs-entry="">
+            <Icon name="pullRequest" size={16} />
+            <span className="ib-prs-entry-t">Pull requests</span>
+            {props.prsSummary && (
+              <span className="ib-prs-entry-n">
+                {props.prsSummary.open} open
+                {props.prsSummary.needYou > 0 && <span className="ib-prs-you"> · {props.prsSummary.needYou} need you</span>}
+              </span>
+            )}
+            <Icon name="chevR" size={14} />
+          </button>
+        )}
+        {model && answer && ranked && (
+          <ReviewsList
+            answer={answer}
+            model={model}
+            rows={ranked.rows}
+            filter={props.filter}
+            risk={activeRisk}
+            notJudged={ranked.notJudged}
+            notRanked={ranked.notRanked}
+            judgments={judgments}
+            riskFailed={riskFailed}
+            autoRuns={risk.answer?.auto_runs}
+            projectNames={props.projectNames}
+            selected={props.threadId ?? listed?.stack.id ?? null}
+            selectedLayer={selectedLayerOf(listed?.stack.id ?? null, props)}
+            held={!!props.threadId || !!open || !!localOpen}
+            phone={phone}
+            onOpen={(row) => {
+              opener.current = row.id;
+              // One open PR opens its launchpad, reviewed or not; else a review its thread, a listed stack its page.
+              const launchpad = reviewRowLaunchpad(row);
+              if (launchpad) props.onOpenStack(launchpad);
+              else if (row.reviewed && row.thread_id) props.onOpenThread(row.thread_id);
+              else props.onOpenStack(row.stacks[0]?.id ?? null);
+            }}
+            // A layer's row opens that layer's diff, as the stack's page and the board open one.
+            onOpenLayer={(row, layer) => props.onReview(row.stacks[0]!.id, layer.key, 'layer')}
+            onNew={props.onNew}
+            menuRow={menuRow}
+            ships={shipping.ships}
+            onShowAgain={(hidden) => void showWithToast([hidden.key], [hiddenLabel(hidden)], props.onToast)}
+            onShowRepo={(repo) => void showRepoWithToast(repo, props.onToast)}
+            onOpenThread={props.onOpenThread}
+            project={props.project}
+            localGroup={(fold) => <OnThisComputer project={props.project} projectNames={props.projectNames} openKey={localOpenKey(localOpen)} phone={phone} readAgain={answer} fold={fold} onOpen={(what) => openLocal(what, phone)} />}
+          />
+        )}
+      </ReviewsMenu>
+      {shipping.log}
       <PullsFoot model={model} loading={state.loading} error={model ? state.error : null} onRefresh={state.refresh} />
-      {!phone && <ListColumnEdge />}
+      {!phone && <ListColumnEdge onCollapse={props.threadId ? props.onHide : undefined} />}
+      {rulesOpen && risk.answer && (
+        <RiskRulesDialog
+          answer={risk.answer}
+          onClose={() => setRulesOpen(false)}
+          onAsked={(keys) => keys.forEach((key) => riskAsked.current.add(key))}
+          onSaved={(next) => {
+            risk.setAnswer(next);
+            setRulesOpen(false);
+            // A list read is what starts the judgments of the new rules.
+            state.reload();
+          }}
+        />
+      )}
+      <RiskWaitingDialog answer={risk.answer} pulls={model?.pulls ?? null} blocked={rulesOpen || !!props.threadId} asked={riskAsked.current} onAnswer={risk.setAnswer} />
     </section>
   );
 
+  if (props.threadId) return list;
+  const drawing =
+    system && systemOpen ? (
+      <SystemPane
+        key={systemOpen}
+        project={systemOpen}
+        sheet={system.sheet}
+        full={system.full}
+        phone={phone}
+        pulls={model}
+        onSheet={system.onSheet}
+        onFull={system.onFull}
+        onClose={() => system.onOpen(null)}
+        onOpenStack={(key) => props.onOpenStack(key)}
+      />
+    ) : null;
+  // A row's uncommitted changes or branch (or the last commit): the review page a PR's Open the diff opens, in the
+  // list's place as that one is, with the person's own comments (LocalReview.tsx). A folder's whole work keeps the
+  // read-only pane: New review has no folder to send it to.
+  const localPane = localOpen && !localOpen.folder ? (
+    <LocalReview
+      key={localOpenKey(localOpen)}
+      open={localOpen}
+      projectName={props.projectNames.get(localOpen.project) ?? null}
+      phone={phone}
+      onClose={closeLocal}
+      onSend={props.onReviewLocal ? (comments, opener) => props.onReviewLocal!({ ...(localOpen.branch ? { branch: { name: localOpen.branch, projectId: localOpen.project } } : { project: localOpen.project, changes: localOpen.changes === 'last' ? 'last' : 'uncommitted' }), ...(comments.count > 0 ? { comments } : {}) }, opener) : undefined}
+    />
+  ) : localOpen ? (
+    <LocalDiffPane
+      key={localOpenKey(localOpen)}
+      open={localOpen}
+      projectName={props.projectNames.get(localOpen.project) ?? null}
+      phone={phone}
+      stacked={!!props.stacked}
+      onClose={closeLocal}
+    />
+  ) : null;
   if (phone && open && model) {
-    return <StackView key={open.stack.id} {...props} item={open} model={model} phone onClose={() => props.onOpenStack(null)} />;
+    return (
+      <ShipsContext.Provider value={shipping.handlers}>
+        <StackView key={open.stack.id} {...props} item={open} model={model} judgments={judgments} riskFailed={riskFailed} phone onClose={() => props.onOpenStack(null)} />
+      </ShipsContext.Provider>
+    );
   }
+  // The review page takes the list's place, as a PR's Open the diff does (App's PullReview); a folder's plain diff stays beside it.
+  if (localPane && (phone || !localOpen?.folder)) return localPane;
+  if (phone && drawing) return drawing;
   return (
     <>
       {list}
       {!phone &&
         (open && model ? (
-          <StackView key={open.stack.id} {...props} item={open} model={model} phone={false} onClose={() => props.onOpenStack(null)} />
+          <ShipsContext.Provider value={shipping.handlers}>
+            <StackView key={open.stack.id} {...props} item={open} model={model} judgments={judgments} riskFailed={riskFailed} phone={false} onClose={() => props.onOpenStack(null)} />
+          </ShipsContext.Provider>
+        ) : localPane ? (
+          localPane
+        ) : drawing ? (
+          drawing
         ) : (
-          <div className="ib-pane ib-pempty" data-pulls-pane-empty="">
-            {model && groups && groups.on_you.length + groups.ready.length + groups.waiting.length > 0 ? 'Pick a pull request to see its layers.' : null}
-          </div>
+          props.prBoard ? (
+            props.prBoard
+          ) : (
+            <div className="ib-pane ib-pempty" data-pulls-pane-empty="">
+              {rows && rows.length > 0 ? 'Pick a review to open it.' : null}
+            </div>
+          )
         ))}
     </>
   );
 }
 
-function PullList({ model, groups, selected, phone, onOpen }: { model: InboxPullsAnswer; groups: ReturnType<typeof pullGroups>; selected: string | null; phone: boolean; onOpen: (id: string) => void }) {
-  const [waitingOpen, setWaitingOpen] = useState(false);
-  const now = useRelativeClock(true);
-  const total = groups.on_you.length + groups.ready.length + groups.waiting.length;
-  // A stack opened from the folded group keeps it open.
-  useEffect(() => {
-    if (selected && groups.waiting.some((i) => i.stack.id === selected)) setWaitingOpen(true);
-  }, [selected, groups.waiting]);
-  const notices = pullsNotices(model);
-  if (total === 0) {
-    const empty = pullsEmptyWords(model, notices);
-    return (
-      <div className="ib-pr-empty" data-pulls-empty={empty.kind}>
-        <p className="ib-pr-empty-h">{empty.head}</p>
-        {empty.lines.map((line) => (
-          <p key={line}>{line}</p>
-        ))}
-      </div>
-    );
-  }
-  const labels = repoLabels(pullRows(groups).map((item) => item.stack));
-  const row = (item: InboxPullItem) => (
-    <PullRow
-      key={item.stack.id}
-      item={item}
-      link={stackLink(item.stack, model.links)}
-      links={model.links}
-      repoLabel={labels.get(inboxPullRepoKey(item.stack.host, item.stack.repo)) ?? repoName(item.stack.repo)}
-      selected={item.stack.id === selected}
-      phone={phone}
-      now={now}
-      onOpen={() => onOpen(item.stack.id)}
-    />
-  );
+/** A `#reviews` or `#pulls` link while Settings → Capabilities → Code review is off: what is here, and the way to turn it on. Nothing is read. */
+export function ReviewsOff({ phone, onSettings }: { phone: boolean; onSettings: () => void }) {
   return (
     <>
-      {notices.length > 0 && (
-        <div className="ib-pr-notices" role="status" data-pulls-notices="">
-          {notices.map((n) => (
-            <p key={n.key} className="ib-pr-notice" data-pulls-notice={n.key}>
-              <Icon name="info" size={14} />
-              <span>
-                {n.line}
-                {n.link && (
-                  <>
-                    {' · '}
-                    <a href={n.link.href} target="_blank" rel="noreferrer noopener" data-pulls-notice-link="">
-                      {n.link.label}
-                    </a>
-                  </>
-                )}
-              </span>
-            </p>
-          ))}
+      <section className={`ib-listcol${phone ? '' : ' ib-narrow ib-resizable'} ib-prlist`} aria-label="Reviews" data-reviews-off="">
+        <div className="ib-lhead">
+          <SidebarTrigger />
+          <h1 dir="auto" tabIndex={-1}>
+            Reviews
+          </h1>
         </div>
-      )}
-      {groups.on_you.length > 0 && (
-        <div className="ib-group" role="group" aria-label="On you" data-pulls-group="on_you">
-          <div className="ib-band">
-            On you <span className="ib-n">{formatCount(groups.on_you.length)}</span>
+        <div className="ib-lbody ib-pr-off">
+          <div className="ib-pr-empty">
+            <p className="ib-pr-empty-h">Code review is off</p>
+            <p>Reviews of your local changes and pull requests show here when it’s on.</p>
+            <button type="button" className="ib-btn" onClick={onSettings} data-reviews-off-settings="">
+              Open Settings
+            </button>
           </div>
-          {groups.on_you.map(row)}
         </div>
-      )}
-      {groups.ready.length > 0 && (
-        <div className="ib-group" role="group" aria-label="Ready to land" data-pulls-group="ready">
-          <div className="ib-band">
-            Ready to land <span className="ib-n">{formatCount(groups.ready.length)}</span>
-          </div>
-          {groups.ready.map(row)}
-        </div>
-      )}
-      {groups.waiting.length > 0 && (
-        <div className="ib-group ib-pr-fold" role="group" aria-label="Waiting on others" data-pulls-group="waiting">
-          <button type="button" className="ib-pr-foldbtn" onClick={() => setWaitingOpen((v) => !v)} aria-expanded={waitingOpen} data-pulls-waiting-toggle="">
-            <Icon name={waitingOpen ? 'chevD' : 'chevR'} size={14} />
-            {waitingOpen ? (
-              <>
-                Waiting on others <span className="ib-n">{formatCount(groups.waiting.length)}</span>
-              </>
-            ) : (
-              `${formatCount(groups.waiting.length)} waiting on others`
-            )}
-          </button>
-          {waitingOpen && groups.waiting.map(row)}
-        </div>
-      )}
+        {!phone && <ListColumnEdge />}
+      </section>
+      {!phone && <div className="ib-pane ib-pempty" />}
     </>
-  );
-}
-
-/**
- * Who the row is from: the agent's tile when one is tied to it, else the author's initials (a teammate), an empty tile
- * for a teammate's PR whose account is gone (the column stays even), else nothing (the person's own).
- */
-/** Pictures that failed or drew nothing in this window, so a row drawn again never asks twice. */
-const failedAvatars = new Set<string>();
-
-/**
- * The row's top-left spot: always the PR author's profile picture (the person's own PRs too; a stack's bottom layer's
- * author), read through the Inbox's own route (`GET /api/inbox/pulls/avatar`): the window's CSP never loads a remote
- * image. The initials show while it loads and stay when it cannot; a deleted account is a grey person.
- */
-function RowLead({ item }: { item: InboxPullItem }) {
-  const bottom = item.stack.layers[0]!;
-  const author = bottom.author;
-  const src = author ? inboxApi.pullAvatarUrl(bottom.host, author) : null;
-  const [shown, setShown] = useState(false);
-  const [failed, setFailed] = useState(() => (src ? failedAvatars.has(src) : false));
-  useEffect(() => {
-    setShown(false);
-    setFailed(src ? failedAvatars.has(src) : false);
-  }, [src]);
-  if (!author || !src) {
-    return (
-      <Tip content="A deleted account">
-        <span className="ib-pr-av ib-pr-av-ghost" role="img" aria-label="A deleted account" data-pulls-ghost="">
-          <Icon name="user" size={13} />
-        </span>
-      </Tip>
-    );
-  }
-  const fail = () => {
-    failedAvatars.add(src);
-    setFailed(true);
-  };
-  return (
-    <Tip content={author}>
-      <span className="ib-pr-av" role="img" aria-label={author} data-pulls-author={author} data-pulls-avatar={failed ? 'none' : shown ? 'shown' : 'loading'}>
-        {!shown && <span aria-hidden="true">{initials(author)}</span>}
-        {!failed && (
-          <img
-            src={src}
-            alt=""
-            loading="lazy"
-            decoding="async"
-            referrerPolicy="no-referrer"
-            draggable={false}
-            data-shown={shown ? '' : undefined}
-            onLoad={(event) => {
-              const img = event.currentTarget;
-              if (img.naturalWidth > 1 && img.naturalHeight > 1) setShown(true);
-              else fail();
-            }}
-            onError={fail}
-          />
-        )}
-      </span>
-    </Tip>
-  );
-}
-
-/** The chain of PR marks, bottom (lands first) to top: past five layers, the first two, "+N" and the last two. */
-function Chain({ stack }: { stack: InboxPullStack }) {
-  return (
-    <span className="ib-pr-chain" aria-hidden="true" data-pulls-chain={stack.layers.length}>
-      {chainMarks(stack.layers).map((mark, i) => (
-        <span key={'more' in mark ? 'more' : mark.key} className="ib-pr-link">
-          {i > 0 && <span className="ib-pr-dash" />}
-          {'more' in mark ? (
-            <span className="ib-pr-more" data-pulls-chain-more={mark.more}>
-              +{mark.more}
-            </span>
-          ) : (
-            <span className="ib-bc-mark" data-card-mark={markState(mark)} data-card-mark-kind="pr">
-              <RefMarkIcon kind="pr" state={markState(mark)} size={13} />
-            </span>
-          )}
-        </span>
-      ))}
-    </span>
-  );
-}
-
-function PullRow({
-  item,
-  link,
-  links,
-  repoLabel,
-  selected,
-  phone,
-  now,
-  onOpen,
-}: {
-  item: InboxPullItem;
-  link: InboxPullLink | null;
-  links: InboxPullsAnswer['links'];
-  repoLabel: string;
-  selected: boolean;
-  phone: boolean;
-  now: number;
-  onOpen: () => void;
-}) {
-  const title = stackTitle(item.stack, links);
-  const meta = rowMeta(item, link);
-  const layers = item.stack.layers.length;
-  return (
-    <button
-      type="button"
-      className={`${phone ? 'ib-mrow' : 'ib-nrow'} ib-prrow${item.move === 'on_you' ? ' ib-u' : ''}${selected ? ' ib-sel' : ''}`}
-      onClick={onOpen}
-      aria-current={selected ? 'true' : undefined}
-      data-pulls-row={item.stack.id}
-      data-pulls-move={item.move}
-      data-pulls-layers={layers}
-    >
-      <div className="ib-l1">
-        <span className="ib-from ib-lead">
-          <RowLead item={item} />
-          <span className="ib-p" dir="auto" data-pulls-repo="">
-            {repoLabel}
-          </span>
-        </span>
-        <span className="ib-t">
-          <span aria-hidden="true">{relativeTime(item.updated_at, now)}</span>
-          <span className="ib-sr">{relativeWords(item.updated_at, now)}</span>
-        </span>
-      </div>
-      <div className="ib-l2">
-        <span className="ib-title" dir="auto">
-          {title}
-        </span>
-      </div>
-      <div className="ib-l3 ib-pr-l3">
-        {layers > 1 ? (
-          <Chain stack={item.stack} />
-        ) : (
-          <span className="ib-bc-mark" data-card-mark={markState(item.focus)} data-card-mark-kind="pr" aria-hidden="true">
-            <RefMarkIcon kind="pr" state={markState(item.focus)} size={13} />
-          </span>
-        )}
-        <span className="ib-pv" dir="auto">
-          {layers > 1 && (
-            <span className="ib-sr">
-              A stack of {layers} {pullNounWord(item.stack.platform)}s:{' '}
-            </span>
-          )}
-          {meta.lead}
-          {meta.agent && (
-            <>
-              {' · '}
-              <span className="ib-pr-magent" data-pulls-row-agent={meta.agent.host ?? ''}>
-                <HostMark host={meta.agent.host} />
-                {meta.agent.name} {meta.agent.words}
-              </span>
-            </>
-          )}
-          {meta.rest && ` · ${meta.rest}`}
-        </span>
-      </div>
-    </button>
   );
 }
 
 function PullsFoot({ model, loading, error, onRefresh }: { model: InboxPullsAnswer | null; loading: boolean; error: string | null; onRefresh: () => void }) {
   const now = useRelativeClock(true);
+  // Shift+R runs this ↻ on Reviews (approval "inbox-refresh-key"): its keycap and key name, gone with single keys off.
+  const refreshKeys = useShortcutAria({ scope: inboxAppShortcuts, action: 'refresh' });
   // Only the CLIs that answered: a host that failed is said in the list, by name.
   const answered = model ? answeredClis(model) : [];
   const when = model?.fetched_at ? relativeWords(model.fetched_at, now) : null;
@@ -425,40 +501,56 @@ function PullsFoot({ model, loading, error, onRefresh }: { model: InboxPullsAnsw
           : 'Nothing read on this computer';
   return (
     <div className="ib-pr-foot" data-pulls-foot="">
-      <Tip content="Read again">
-        <button type="button" className="ib-iconbtn ib-pr-refresh" onClick={onRefresh} aria-label="Read the pull requests again" data-refreshing={loading ? '' : undefined} data-pulls-refresh="">
+      {/* As the list's ↻ (the owner, on #2911): "Refresh" with Shift+R's two keycaps, which Shift+R runs here. */}
+      <Tip content={withShortcut('Refresh', { scope: inboxAppShortcuts, action: 'refresh' })}>
+        <button
+          type="button"
+          className="ib-iconbtn ib-pr-refresh"
+          onClick={onRefresh}
+          aria-label="Read the pull requests again"
+          aria-keyshortcuts={refreshKeys}
+          data-refreshing={loading ? '' : undefined}
+          data-pulls-refresh=""
+        >
           <Icon name="refresh" size={14} />
         </button>
       </Tip>
-      <span className="ib-pr-foot-t" aria-live="polite" title={words || undefined} data-pulls-foot-words="">
+      {/* No live region: the time and a read's outcome change with every read, and a read is no news to announce. */}
+      <span className="ib-pr-foot-t" title={words || undefined} data-pulls-foot-words="">
         {words}
       </span>
     </div>
   );
 }
 
-function StackView(props: PullsPageProps & { item: InboxPullItem; model: InboxPullsAnswer; phone: boolean; onClose: () => void }) {
-  const { item, model, phone } = props;
-  const stack = item.stack;
+function StackView(props: PullsPageProps & { item: InboxPullItem; model: InboxPullsAnswer; judgments: RiskJudgments; riskFailed: RiskFailures; phone: boolean; onClose: () => void }) {
+  const { item, model, phone, judgments, riskFailed } = props;
+  // A layer whose ship merged says merged here, as its Reviews row's "Merged <time>" does (the launchpad reads no forge).
+  const ships = useContext(ShipsContext)?.ships;
+  const stack = useMemo(() => withShipState(item.stack, ships), [item.stack, ships]);
+  // The stack's one review thread: its lowest open linked layer's (`stackLink`), whoever else linked a layer above.
   const link = stackLink(stack, model.links);
   const agent = linkAgentName(link);
+  // Start a thread pressed: the page is an empty thread for the PR (`PullThreadStart`) until it is sent or left.
+  const [drafting, setDrafting] = useState(false);
+  // A PR whose thread was started from its page: that thread is its page from then on (mock "V1"), in place of this one.
+  const threadPage = stack.layers.length === 1 && !!startLayer(stack) && isPullThread(link) ? link!.thread_id : null;
+  useEffect(() => {
+    if (threadPage) props.onOpenThread(threadPage, true);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [threadPage]);
   // The Board is optional: a card shows only while the Board is on and one links a layer (the answer has none otherwise).
   const card = stack.layers.map((l) => model.cards?.[l.key]).find((c) => !!c) ?? null;
-  // The agent's guided review for a verdict, when it sent one; until then, what the hand-off asked for.
-  const reviewGuide = link?.guide?.review ? link.guide : null;
-  const asked = link?.via === 'owner' && link.ask && !reviewGuide ? (link.ask === 'custom' ? 'custom curation on the way' : 'guided review on the way') : null;
   const now = useRelativeClock(true);
   // "Lands next" only where the base is one it lands on (a merged layer in the middle, or an unread base, gets none).
   const next = landsNextLayer(stack);
-  // An agent whose session ended stays named, marked ended; Reply gives way to handing it to another agent.
+  // An agent whose session ended stays named, marked ended; a new review thread can start (Reply gives way).
   const ended = link?.agent?.ended === true;
-  // Other agents on the stack: each gets verdicts for its own layers only, and the ladder says whose those are.
-  const others = otherLayerAgents(stack, model.links);
   const start = startLayer(stack);
   const open = openLayers(stack);
-  // What a hand-off is about (`handoffStack`): with no agent yet, the whole stack (a tree: the chain to its top); Hand
-  // again, the layers the agent has. A tree's sibling left out of that chain shows nothing of its own here.
-  const handed = (link ? handoffStack(stack, model.links, link.thread_id) : null) ?? handoffStack(stack, model.links) ?? stack;
+  // What a review thread is about (`handoffStack`): with none yet, the whole stack (a tree: the chain to its top); a new
+  // one after its agent ended, the layers that thread had. A tree's sibling left out of that chain shows nothing of
+  // its own here.
   const top = open[open.length - 1] ?? stack.layers[stack.layers.length - 1]!;
   const titleId = useId();
   const heading = useRef<HTMLHeadingElement>(null);
@@ -468,40 +560,160 @@ function StackView(props: PullsPageProps & { item: InboxPullItem; model: InboxPu
   }, [stack.id, phone]);
   const forge = forgeName(stack);
   const many = open.length > 1;
-  // "Hand to another agent": the two lines open again, under the agent that has it.
-  const [rehand, setRehand] = useState(false);
-  // After a hand-off, focus moves to the status line that says who has it (the hand-off's controls are gone).
-  const said = useRef<HTMLDivElement>(null);
-  const focusSaid = useRef(false);
-  const linkThread = link?.thread_id ?? null;
-  useEffect(() => {
-    if (!focusSaid.current || !linkThread || !said.current) return;
-    focusSaid.current = false;
-    said.current.focus();
-  }, [linkThread]);
+  // A phone's bar gives way as a thread's header does (headFit.ts; the launchpad's bar too).
+  const bar = useRef<HTMLDivElement>(null);
+  usePhoneHeadFit(bar, phone, [!!props.stacked, stack.id, useInboxTextSize()].join('|'));
+  // A thread that only named the PR isn't a review of it: the page's rows say so, the stack stays Open, not reviewed.
+  const mentioned = !!link && !ended && props.state.reviews?.rows.find((row) => row.stacks.some((s) => s.id === stack.id))?.reviewed === false;
+  // One review thread at a time: the picker opens only while there is none, or its agent has ended.
+  const canStart = open.length > 0 && (!link || ended || mentioned);
+  const primary = canStart ? (
+    <button
+      type="button"
+      className="ib-btn ib-pri"
+      onClick={(event) => props.onNewReview(reviewBoxPull(stack, { reviewed: false, thread_id: null, link, review: null }, model.links, projects), event.currentTarget)}
+      data-pulls-primary={link && !mentioned ? 'again' : 'review'}
+    >
+      <Icon name="plus" size={15} />
+      {link && !mentioned ? 'Start a new review thread' : 'Review with an agent'}
+    </button>
+  ) : link && !ended ? (
+    <button type="button" className="ib-btn ib-pri" onClick={() => props.onOpenThread(link.thread_id)} data-pulls-primary="open">
+      <Icon name="questionBubble" size={15} />
+      Open review thread
+    </button>
+  ) : null;
   // The person's own review, in every state: straight into phase 1's review mode (layer by layer for a stack), no stop on the way.
   // A stack's whole diff is the review's own "This layer | Whole stack" switch, not a second button here.
+  const openThread = mentioned ? (
+    <button type="button" className="ib-btn" onClick={() => props.onOpenThread(link!.thread_id)} data-pulls-open-thread="">
+      Open thread
+    </button>
+  ) : null;
   const openDiff = start ? (
     <button type="button" className="ib-btn" onClick={() => props.onReview(stack.id, start.key, 'layer')} data-pulls-open-diff="">
       <Icon name="code" size={15} />
       Open the diff
     </button>
   ) : null;
-  const threadName = pullHandoffThreadName(handed, model.links, stack);
+  const projects = stackProjects(model, stack);
+  const judged = stackRisk(stack, judgments);
+  const riskFailure = stackRiskFailure(stack, judgments, riskFailed);
+  // How the agent ranked the PR's risk against the person's rules (pulls/risk.ts): under the title, on both pages.
+  const riskLines =
+    riskFailure || judged ? (
+      <>
+        {riskFailure && (
+          <p className="ib-pr-riskline" data-pulls-risk-line="failed">
+            <span className="ib-risk" data-risk="failed">
+              {COULD_NOT_RANK}
+            </span>
+            <span dir="auto">{riskFailure}</span>
+          </p>
+        )}
+        {judged && (
+          <p className="ib-pr-riskline" data-pulls-risk-line={judged.level}>
+            <span className="ib-risk" data-risk={judged.level}>
+              {riskLevelWord[judged.level]} risk
+            </span>{' '}
+            <span dir="auto">{judged.why}</span>
+            {/* A high judgment's places (context notes): the diff opens at the first one. */}
+            {riskPlaceCount(judged) > 0 && (
+              <button
+                type="button"
+                className="ib-ctxn-places"
+                data-pulls-risk-places={riskPlaceCount(judged)}
+                onClick={() => {
+                  askRiskPlaces(judged.key);
+                  props.onReview(stack.id, judged.key, 'layer');
+                }}
+              >
+                See the {placesWord(riskPlaceCount(judged))}
+              </button>
+            )}
+          </p>
+        )}
+      </>
+    ) : null;
+  // One open PR opens its launchpad; a stack of several keeps this page. One that merged or closed while its page was
+  // open (held: keptStack.ts) keeps its launchpad, its state mark the forge's, and a thread being started stays.
+  const lone = stack.layers.length === 1 ? (start ?? (open.length === 0 ? stack.layers[0]! : null)) : null;
+  if (lone) {
+    const newReview = (opener: HTMLElement, ask?: 'picture_it') => props.onNewReview(reviewBoxPull(stack, { reviewed: false, thread_id: null, link, review: null }, model.links, projects), opener, ask);
+    const hide = () => {
+      // The pane closes onto a row that leaves with it: focus goes to the Reviews row now in its place.
+      const list = () => document.querySelector('.pn-inbox .ib-lbody');
+      const gone = list()?.querySelector(`[data-pulls-row="${CSS.escape(props.item.stack.id)}"]`)?.getAttribute('data-reviews-row');
+      if (gone) focusWhenGone(itemsBy(list, 'data-reviews-row'), gone, () => document.querySelector<HTMLElement>('[data-pulls-heading]'));
+      props.onClose();
+      void hideWithUndo([lone], props.onToast);
+    };
+    if (drafting && (canStartPullThread(lone, link, projects) || !inboxPullIsOpen(lone))) {
+      return (
+        <PullThreadStart
+          stack={stack}
+          pr={lone}
+          projects={projects}
+          phone={phone}
+          stacked={!phone && !!props.stacked}
+          onClose={props.onClose}
+          onHide={hide}
+          onLeave={() => {
+            setDrafting(false);
+            // Back on the PR's page, on the button that left it.
+            requestAnimationFrame(() => document.querySelector<HTMLElement>(`[data-pulls-stack="${CSS.escape(stack.id)}"] [data-launch-go="start-thread"]`)?.focus());
+          }}
+          onGuide={canStart ? (opener) => newReview(opener) : null}
+          onDiff={() => props.onReview(stack.id, lone.key, 'layer')}
+          onStarted={(threadId, carried) => {
+            props.state.reload();
+            props.onOpenThread(threadId, true, carried || true);
+          }}
+          onTaken={(threadId, carried, detail) => {
+            props.state.reload();
+            props.onOpenThread(threadId, true, carried || undefined);
+            props.onToast?.({ icon: 'check', lead: PULL_THREAD_TAKEN, detail }, 8000);
+          }}
+        />
+      );
+    }
+    return (
+      <PullLaunchpad
+        stack={stack}
+        pr={lone}
+        link={link}
+        mentioned={mentioned}
+        phone={phone}
+        stacked={!phone && !!props.stacked}
+        now={now}
+        heading={heading}
+        start={canStart ? { onStart: (opener) => newReview(opener), onPictureIt: (opener) => newReview(opener, 'picture_it') } : null}
+        startThread={canStartPullThread(lone, link, projects) ? () => setDrafting(true) : null}
+        untiedThread={link ? null : untiedPullThread(lone.key)}
+        risk={riskLines}
+        ship={<PageShipLog pullKey={lone.key} />}
+        onClose={props.onClose}
+        onDiff={() => props.onReview(stack.id, lone.key, 'layer')}
+        onThread={props.onOpenThread}
+        onGuide={(thread, message) => (props.onOpenGuide ? props.onOpenGuide(thread, message) : props.onOpenThread(thread))}
+        onPicture={(thread, page) => (props.onOpenPicture ? props.onOpenPicture(thread, page.attachment_id, page.message_id) : props.onOpenThread(thread))}
+        onAsked={props.state.reload}
+        onHide={hide}
+        onToast={props.onToast}
+        foot={link?.last && !ended ? <StackReply key={link.thread_id} link={link} agent={agent ?? 'the agent'} onOpenThread={() => props.onOpenThread(link.thread_id)} /> : null}
+      />
+    );
+  }
   return (
     <section className="ib-pane ib-prpane" aria-labelledby={titleId} data-pulls-stack={stack.id}>
-      <div className="ib-pr-bar">
-        {phone && (
-          <button type="button" className="ib-iconbtn" onClick={props.onClose} aria-label="Back to pull requests">
-            <Icon name="back" />
-          </button>
-        )}
+      <div ref={bar} className="ib-pr-bar">
+        <PullPaneBack phone={phone} stacked={!phone && !!props.stacked} onClose={props.onClose} />
         <a className="ib-pr-ext" href={(many ? top : (start ?? top)).url} target="_blank" rel="noreferrer noopener" data-pulls-open-forge="">
           <Icon name="external" size={15} />
           {phone ? <span className="ib-sr">Open on {forge}</span> : `Open on ${forge}`}
         </a>
         <span className="ib-sp" />
-        {!phone && (
+        {!phone && !props.stacked && (
           <Tip content="Close">
             <button type="button" className="ib-iconbtn" onClick={props.onClose} aria-label="Close the stack">
               <Icon name="x" />
@@ -515,124 +727,28 @@ function StackView(props: PullsPageProps & { item: InboxPullItem; model: InboxPu
         </h2>
         <div className="ib-pr-meta">
           <span dir="auto">{stack.host === 'github.com' ? stack.repo : `${stack.host}/${stack.repo}`}</span>
-          {agent && link?.agent && (
-            <span className="ib-pr-agent" data-pulls-agent-ended={ended ? '' : undefined}>
-              <RowAgentTiles participants={undefined} agent={{ kind: 'agent', host: link.agent.host }} tip={false} />
-              {agent}
-              {ended && <span className="ib-mut">ended</span>}
-            </span>
-          )}
-          {others.map((other) => (
-            <Tip key={other.link.thread_id} content={`Open ${linkAgentName(other.link) ?? 'the agent'}'s thread: ${other.link.thread_subject ?? 'Untitled'}`}>
-              <button type="button" className="ib-pr-chip" onClick={() => props.onOpenThread(other.link.thread_id)} data-pulls-layer-agents={other.link.thread_id}>
-                <RowAgentTiles participants={undefined} agent={{ kind: 'agent', host: other.link.agent?.host ?? null }} tip={false} />
-                <span>
-                  {linkAgentName(other.link) ?? 'Agent'}
-                  {other.link.agent?.ended ? ' (ended)' : ''}
-                </span>
-                <span className="ib-pr-chip-k">{other.layers.map(inboxPullLabel).join(', ')}</span>
-              </button>
-            </Tip>
-          ))}
-          <span>{plural(stack.layers.length, pullNounWord(stack.platform))}</span>
+          {stack.layers.length > 1 && <span>{plural(stack.layers.length, pullNounWord(stack.platform))}</span>}
           {phone && next && (
             <span data-pulls-lands-next-head="">
               Lands next: <span className="ib-pr-num">{inboxPullLabel(next)}</span>
             </span>
           )}
-          {!link && open.length > 0 && <span data-pulls-no-agent="">No agent yet</span>}
-          {/* Each chip says what it opens ("Thread", "Board"), with its own mark: a thread and its card often share a title. */}
-          {link && (
-            <Tip content="Open the agent's thread">
-              <button type="button" className="ib-pr-chip" onClick={() => props.onOpenThread(link.thread_id)} data-pulls-thread={link.thread_id}>
-                <Icon name="questionBubble" size={13} />
-                <span className="ib-pr-chip-k">Thread</span>
-                <span dir="auto">{link.thread_subject ?? 'Untitled'}</span>
+          {card && props.onOpenCard && (
+            <Tip content="Open its card on the Board">
+              <button type="button" className="ib-pr-chip" onClick={() => props.onOpenCard!(card.id)} data-pulls-card={card.id}>
+                <Icon name="board" size={13} />
+                <span className="ib-pr-chip-k">Board</span>
+                <span dir="auto">{card.title}</span>
               </button>
             </Tip>
           )}
-          {card &&
-            (props.onOpenCard ? (
-              <Tip content="Open its card on the Board">
-                <button type="button" className="ib-pr-chip" onClick={() => props.onOpenCard!(card.id)} data-pulls-card={card.id}>
-                  <Icon name="board" size={13} />
-                  <span className="ib-pr-chip-k">Board</span>
-                  <span dir="auto">{card.title}</span>
-                </button>
-              </Tip>
-            ) : null)}
         </div>
-        {link && (
-          <div ref={said} tabIndex={-1} className="ib-pr-status" data-pulls-said="" data-pulls-said-waiting={link.last ? undefined : ''}>
-            <div className="ib-pr-status-h">
-              {link.agent && <RowAgentTiles participants={undefined} agent={{ kind: 'agent', host: link.agent.host }} tip={false} />}
-              <b>{agent ?? 'Agent'}</b>
-              {ended && (
-                <span className="ib-mut" data-pulls-ended="">
-                  · ended
-                </span>
-              )}
-              {asked ? (
-                <span className="ib-mut" data-pulls-ask={link.ask}>
-                  · {asked}
-                </span>
-              ) : link.last ? (
-                <span className="ib-mut">· {relativeTime(link.last.at, now)}</span>
-              ) : (
-                <span className="ib-mut">· no answer yet</span>
-              )}
-              {open.length > 0 && !rehand && (
-                <>
-                  <span className="ib-mut" aria-hidden="true">
-                    ·
-                  </span>
-                  <button type="button" className="ib-pr-quietlink" aria-expanded={false} onClick={() => setRehand(true)} data-pulls-rehand="">
-                    Hand to another agent
-                  </button>
-                </>
-              )}
-            </div>
-            {link.last && !asked && (
-              <p className="ib-pr-status-p" dir="auto">
-                {link.last.preview}
-              </p>
-            )}
-            {link.guide && !reviewGuide && (
-              <button type="button" className="ib-pr-guide" onClick={() => props.onOpenGuide(link.thread_id, link.guide!.message_id)} data-pulls-guide="">
-                <Icon name="map" size={14} />
-                Guided Review <span className="ib-mut">{plural(link.guide.steps, 'step')}</span>
-              </button>
-            )}
-          </div>
-        )}
-        {open.length > 0 && (!link || rehand) && (
-          <HandLine
-            key={link ? `again:${link.thread_id}` : 'first'}
-            stack={handed}
-            projects={stackProjects(model, stack)}
-            lead={link ? 'Hand again for' : 'Ask for'}
-            owners={link ? [link.agent?.session, link.handed_to].filter((s): s is string => !!s) : []}
-            launch={!link}
-            threadName={threadName}
-            onLaunch={(body, opener) => props.onLaunch(handoffKeys(handed), stackProjects(model, stack), body, pullHandoffAskLine(handed, { kind: 'guide' }), opener, threadName)}
-            onHanded={(session) => {
-              focusSaid.current = true;
-              setRehand(false);
-              props.onHanded(session);
-            }}
-            onCancel={link ? () => setRehand(false) : undefined}
-            onReload={props.state.reload}
-            diff={openDiff}
-          />
-        )}
-        {open.length > 0 && link && !rehand && (
+        {riskLines}
+        {link && <ThreadLine link={link} ended={ended} mentioned={mentioned} now={now} />}
+        {(primary || openDiff) && (
           <div className="ib-pr-actions">
-            {reviewGuide && (
-              // The agent's guided review arrived: it is the review (phase 1's Start review), a stack's chapters its layers.
-              <button type="button" className="ib-btn ib-pri" onClick={() => props.onOpenGuide(link.thread_id, reviewGuide.message_id)} data-pulls-start-review="">
-                Start review
-              </button>
-            )}
+            {primary}
+            {openThread}
             {openDiff}
           </div>
         )}
@@ -642,7 +758,7 @@ function StackView(props: PullsPageProps & { item: InboxPullItem; model: InboxPu
           </div>
           <ol className="ib-pr-ladder" reversed>
             {[...stack.layers].reverse().map((layer) => (
-              <Layer key={layer.key} layer={layer} stack={stack} next={next?.key === layer.key} now={now} onReview={() => props.onReview(stack.id, layer.key, 'layer')} />
+              <Layer key={layer.key} layer={layer} stack={stack} next={next?.key === layer.key} now={now} layerRisk={stack.layers.length > 1 ? judgments[layer.key] : undefined} layerFailed={stack.layers.length > 1 ? riskFailed[layer.key] : undefined} onReview={() => props.onReview(stack.id, layer.key, 'layer')} />
             ))}
             <li className="ib-pr-base" aria-label={`Base branch ${stack.base}`}>
               <span className="ib-pr-dot" aria-hidden="true" />
@@ -652,294 +768,49 @@ function StackView(props: PullsPageProps & { item: InboxPullItem; model: InboxPu
         </div>
       </div>
       {link?.last && !ended && <StackReply key={link.thread_id} link={link} agent={agent ?? 'the agent'} onOpenThread={() => props.onOpenThread(link.thread_id)} />}
-      {link && ended && open.length > 0 && !rehand && (
-        <div className="ib-pr-replyfoot" data-pulls-ended-foot="">
-          <div className="ib-pr-replyrow">
-            <button type="button" className="ib-pr-replybtn" onClick={() => setRehand(true)} data-pulls-rehand-foot="">
-              <Icon name="forward" size={15} />
-              <b>Hand to another agent</b> <span className="ib-mut">{agent ?? 'The agent'} ended</span>
-            </button>
-          </div>
-        </div>
-      )}
     </section>
   );
 }
 
-/** Phase 1's approved /review-curate instructions, as the skills block a Send adds for a `/review-curate` it carries. */
-function reviewCurateBlock(): string {
-  const entry = { name: 'review-curate', root: 'plannotator' as const, humanOnly: true };
-  const content = builtinSkillContent(entry);
-  return content ? composeInboxSkillsBlock([entry], new Map([[entry.name, content]]), INBOX_MESSAGE_SKILL_AUDIENCE) : '';
-}
-
-/** Compose's live sessions, and whether the Inbox can launch an agent (the launch stack's `launch` block, when on). */
-interface HandTargets {
-  sessions: HandSession[];
-  launch: boolean;
-}
-type HandSession = InboxComposeSession & { project_id: string };
-
 /**
- * The hand-off, inline (the owner's pick, take B, with the owner's A2 actions): "Ask for" a guided review (the default)
- * or the person's own curation, then "Agent": the project's live agents, each a pill that picks it (the last one handed
- * to is picked first), and "+ New agent" (compose's launch, shown only while the Inbox can). The purple Review hands it
- * to the picked agent; with no live agent, it launches a new one. It never opens the diff: "Open the diff" beside it
- * does. No menu: every choice shows, nothing opens over the page. Once an agent has the PR, "Hand to another agent"
- * opens it again as "Hand again for", without the agent that has it.
- *
- * A pick is checked with the Inbox first (these PRs, an agent in that project), then the hand-off goes to that session
- * as a new thread, then the thread is kept as the PRs' owner with the ask; a refusal before the send sends nothing.
- * A stack of more open PRs than one hand-off takes is refused before anything is sent. A teammate's PR can be handed
- * over too: its thread is for discussion, and it takes no verdict here.
+ * The review thread's agent, under the title: its tile, "Review thread with Claude Code" and where it stands (the ask
+ * on its way, the last answer's time, or none yet), its last words under it; "Claude Code ended" once its session
+ * ended. No box. Focus lands here when a thread has just started.
  */
-function HandLine({
-  stack,
-  projects,
-  lead,
-  owners,
-  launch,
-  threadName,
-  onLaunch,
-  onHanded,
-  onCancel,
-  onReload,
-  diff,
-}: {
-  stack: InboxPullStack;
-  projects: readonly string[];
-  lead: string;
-  /** The new thread's name (`pullHandoffThreadName`). */
-  threadName: string;
-  /** The sessions that have the PR now (Hand again for): not offered. */
-  owners: readonly string[];
-  launch: boolean;
-  onLaunch: (body: string, opener: HTMLElement) => void;
-  onHanded: (session: string) => void;
-  onCancel?: () => void;
-  onReload: () => void;
-  /** "Open the diff", beside Review. */
-  diff: ReactNode;
-}) {
-  const [targets, setTargets] = useState<HandTargets | null>(null);
-  const [sending, setSending] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  // One idempotency key per send to one agent: a retry to the same agent reuses it, a new pick gets a new one.
-  const keyRef = useRef<{ session: string; key: string; unnamed?: boolean } | null>(null);
-  const projectKey = projects.join('\u0000');
-  // Read again when an agent turns out to have ended, and when the window comes back (agents end while it is away).
-  const [readCount, setReadCount] = useState(0);
-  useEffect(() => {
-    const again = () => setReadCount((n) => n + 1);
-    window.addEventListener('focus', again);
-    return () => window.removeEventListener('focus', again);
-  }, []);
-  useEffect(() => {
-    let live = true;
-    void (async () => {
-      try {
-        const model = await inboxApi.composeSessions();
-        const wanted = new Set(projects);
-        const sessions = model.projects
-          .filter((g) => g.project.id && wanted.has(g.project.id))
-          .flatMap((g) => g.sessions.map((session) => ({ ...session, project_id: g.project.id! })));
-        // Launch rides compose's sessions answer once the Inbox can launch (additive; absent on an Inbox without it).
-        const offer = (model as { launch?: { agents?: unknown[] } }).launch;
-        if (live) setTargets({ sessions, launch: Array.isArray(offer?.agents) && offer.agents.length > 0 });
-      } catch {
-        if (live) setTargets({ sessions: [], launch: false });
-      }
-    })();
-    return () => {
-      live = false;
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [projectKey, readCount]);
-  const keys = handoffKeys(stack);
-  // What the hand-off asks for first: a guided review (the default) or the person's own curation.
-  const [askKind, setAskKind] = useState<'guide' | 'custom'>('guide');
-  const [words, setWords] = useState('');
-  const ask: PullHandoffAsk = askKind === 'custom' ? { kind: 'custom', words } : { kind: 'guide' };
-  const askName = useId();
-  const waiting = askKind === 'custom' && !words.trim();
-  const tooMany = keys.length > INBOX_PULL_OWNER_KEYS_MAX ? `A stack of more than ${INBOX_PULL_OWNER_KEYS_MAX} open pull requests can't be handed over here.` : null;
-  const hand = async (session: HandSession) => {
-    if (sending) return;
-    if (tooMany) {
-      setError(tooMany);
-      return;
-    }
-    setSending(session.session);
-    setError(null);
-    const idempotency = keyRef.current?.session === session.session ? keyRef.current : (keyRef.current = { session: session.session, key: newUuid() });
-    try {
-      // Checked first: a PR the Inbox can't keep for that agent is never sent to it.
-      await inboxApi.pullOwnerCheck(keys, session.project_id);
-      // The ask's instructions are phase 1's /review-curate, carried as the skills block a Send adds for it.
-      const body = withSkillsBlock(pullHandoffMessage(stack, ask), reviewCurateBlock());
-      const to = { host: session.host, session: session.session };
-      const named = (name: string | undefined) => inboxApi.startThread({ to, body, idempotency_key: idempotency.key, ...(name ? { thread_name: name } : {}) });
-      const sent = await named(idempotency.unnamed ? undefined : threadName).catch((cause: unknown) => {
-        // Another open thread of the project has that name (the PR handed again): the thread goes without one, and a
-        // retry with this key does too (the same Send).
-        if (!(cause instanceof InboxApiError) || cause.code !== 'thread_name_taken') throw cause;
-        idempotency.unnamed = true;
-        return named(undefined);
-      });
-      try {
-        await inboxApi.pullOwner(keys, sent.thread_id, ask.kind);
-      } catch (cause) {
-        // The Inbox restarted in between and has not read the list again: read it, then keep the owner once more.
-        if (!(cause instanceof InboxApiError) || cause.code !== 'pull_unknown') throw cause;
-        onReload();
-        await inboxApi.pullOwner(keys, sent.thread_id, ask.kind);
-      }
-      keyRef.current = null;
-      rememberPullAgent(session.session);
-      onHanded(session.session);
-    } catch (cause) {
-      if (cause instanceof InboxApiError && cause.code === 'session_not_live') {
-        // That agent has ended: drop the pick and read the live ones again, so Review goes to one that is there (or a new one).
-        setPickedSession(null);
-        setReadCount((n) => n + 1);
-      }
-      setError(cause instanceof InboxApiError || cause instanceof Error ? cause.message : 'It was not handed over.');
-    } finally {
-      setSending(null);
-    }
-  };
-  const sessions = (targets?.sessions ?? []).filter((s) => !owners.includes(s.session));
-  const canLaunch = launch && targets?.launch === true;
-  // The picked agent: the person's pick, else the last one handed to, else the first live one.
-  const [pickedSession, setPickedSession] = useState<string | null>(null);
-  const picked = sessions.find((s) => s.session === pickedSession) ?? sessions.find((s) => s.session === lastPullAgent()) ?? sessions[0] ?? null;
-  const canReview = targets !== null && (picked !== null || canLaunch);
-  const agentName = useId();
-  const reviewWhere = useId();
+const ThreadLine = forwardRef<HTMLDivElement, { link: InboxPullLink; ended: boolean; mentioned?: boolean; now: number }>(function ThreadLine({ link, ended, mentioned, now }, ref) {
+  const name = linkAgentName(link) ?? 'Agent';
+  // The ask (the person started it), until the agent's guided review arrives in the thread.
+  // A thread started from the PR's page (`thread`) asked for nothing: the launchpad's own rule (`onItsWay`).
+  const asked = link.via === 'owner' && (link.ask === 'guide' || link.ask === 'custom') && !link.guide?.review ? (link.ask === 'custom' ? 'Custom curation on the way' : 'Guided review on the way') : null;
   return (
-    <div
-      className="ib-pr-handoff"
-      data-pulls-handoff={launch ? 'first' : 'again'}
-      onKeyDown={(event) => {
-        if (event.key === 'Escape' && onCancel) {
-          event.stopPropagation();
-          onCancel();
-        }
-      }}
-    >
-      <div className="ib-pr-hgrid">
-        <span className="ib-pr-lab">{lead}</span>
-        <div className="ib-pr-hline" data-pulls-ask-choice={askKind}>
-          <div className="ib-seg ib-seg-sm" role="radiogroup" aria-label="Ask for">
-            {(['guide', 'custom'] as const).map((value) => (
-              <label key={value} className="ib-seg-o" data-on={askKind === value ? '' : undefined} data-pulls-ask-option={value}>
-                <input type="radio" name={askName} checked={askKind === value} onChange={() => setAskKind(value)} />
-                {value === 'guide' ? 'Guided review' : 'Custom curation'}
-              </label>
-            ))}
-          </div>
-          {askKind === 'custom' && (
-            <input
-              type="text"
-              className="ib-pr-askin"
-              value={words}
-              maxLength={PULL_HANDOFF_CUSTOM_MAX}
-              placeholder="/review-curate …"
-              aria-label="Custom curation"
-              onChange={(event) => setWords(event.target.value)}
-              data-pulls-ask-words=""
-            />
-          )}
-        </div>
-        <span className="ib-pr-lab">Agent</span>
-        <div className="ib-pr-hline">
-          {sessions.length > 0 && (
-            <div className="ib-pr-agents" role="radiogroup" aria-label="Agent">
-              {sessions.map((session) => (
-                <label
-                  className="ib-pr-agbtn"
-                  key={session.session}
-                  title={agentWords(session)}
-                  data-pulls-hand-session={session.session}
-                  data-on={picked?.session === session.session ? '' : undefined}
-                  data-disabled={sending !== null ? '' : undefined}
-                >
-                  <input type="radio" name={agentName} checked={picked?.session === session.session} disabled={sending !== null} onChange={() => setPickedSession(session.session)} />
-                  <HostMark host={session.host} />
-                  {/* A long session label is cut on a narrow screen, never past it; the whole label is the pill's title. */}
-                  <span className="ib-pr-agbtn-t">{agentWords(session)}</span>
-                  {session.busy && <i className="ib-pr-busy" title="Working now" aria-label="Working now" />}
-                </label>
-              ))}
-            </div>
-          )}
-          {canLaunch && (
-            <button
-              type="button"
-              className="ib-pr-agbtn ib-new"
-              disabled={sending !== null || waiting}
-              onClick={(event) => onLaunch(pullHandoffMessage(stack, ask), event.currentTarget)}
-              data-pulls-launch=""
-            >
-              <Icon name="plus" size={14} />
-              New agent
-            </button>
-          )}
-          {targets && sessions.length === 0 && !canLaunch && <span className="ib-mut">No live agent in this project</span>}
-        </div>
-        {error && (
-          <div className="ib-error ib-pr-hgrid-err" role="alert">
-            {error}
-          </div>
+    <div ref={ref} tabIndex={-1} className="ib-pr-thread" data-pulls-thread-line={ended ? 'ended' : asked ? 'asked' : 'live'} data-pulls-thread={link.thread_id}>
+      <div className="ib-pr-thread-h">
+        <RowAgentTiles participants={undefined} agent={{ kind: 'agent', host: link.agent?.host ?? null }} tip={false} />
+        {ended ? (
+          <span>
+            <b>{name}</b> ended
+          </span>
+        ) : (
+          <>
+            <span>
+              {mentioned ? 'Thread' : 'Review thread'} with <b>{name}</b>
+            </span>
+            <span className="ib-mut" data-pulls-ask={asked ? link.ask : undefined}>
+              {asked ?? (link.last ? relativeTime(link.last.at, now) : 'No answer yet')}
+            </span>
+          </>
         )}
       </div>
-      <div className="ib-pr-actions">
-        <button
-          type="button"
-          className="ib-btn ib-pri"
-          disabled={sending !== null || waiting || !canReview}
-          aria-busy={sending !== null || undefined}
-          onClick={(event) => {
-            if (picked) void hand(picked);
-            else if (canLaunch) onLaunch(pullHandoffMessage(stack, ask), event.currentTarget);
-          }}
-          data-pulls-review={picked ? picked.session : canLaunch ? 'new' : ''}
-          aria-describedby={reviewWhere}
-        >
-          {sending !== null ? 'Handing it over…' : 'Review'}
-        </button>
-        <span id={reviewWhere} className="ib-sr">
-          {picked ? `With ${agentWords(picked)}` : canLaunch ? 'With a new agent' : 'No live agent'}
-        </span>
-        {diff}
-      </div>
+      {!ended && !asked && link.last && (
+        <p className="ib-pr-thread-p" dir="auto">
+          {link.last.preview}
+        </p>
+      )}
     </div>
   );
-}
+});
 
-/** A live agent as its pill names it: the harness, and the session's label when it has one. */
-function agentWords(session: HandSession): string {
-  return `${hostLabel(session.host)}${session.label ? ` · ${session.label}` : ''}`;
-}
-
-const PULL_AGENT_KEY = 'plannotator-inbox-pr-agent';
-/** The session the person last handed a PR to: picked first next time while it is live. */
-function lastPullAgent(): string | null {
-  try {
-    return window.localStorage.getItem(PULL_AGENT_KEY);
-  } catch {
-    return null;
-  }
-}
-function rememberPullAgent(session: string): void {
-  try {
-    window.localStorage.setItem(PULL_AGENT_KEY, session);
-  } catch {
-    // Private mode: nothing is kept, the first live agent is picked.
-  }
-}
-
-function Layer({ layer, stack, next, now, onReview }: { layer: InboxPull; stack: InboxPullStack; next: boolean; now: number; onReview: () => void }) {
+function Layer({ layer, stack, next, now, layerRisk, layerFailed, onReview }: { layer: InboxPull; stack: InboxPullStack; next: boolean; now: number; layerRisk?: InboxPullRiskJudgment; layerFailed?: string; onReview: () => void }) {
   const pill = layerPill(layer);
   const checks = checksWords(layer);
   const base = layerBaseWords(layer, stack);
@@ -952,6 +823,12 @@ function Layer({ layer, stack, next, now, onReview }: { layer: InboxPull; stack:
       <span className="ib-pr-lmain">
         <span className="ib-pr-l1">
           <span className="ib-pr-num">{inboxPullLabel(layer)}</span>
+          {/* Whose move it is on this PR (Your review, Approved, ...): it sits with the PR's number, not alone at the row's end. */}
+          {pill && (
+            <span className="ib-pr-pill" data-tone={pill.tone}>
+              {pill.text}
+            </span>
+          )}
           <span className="ib-pr-lt" dir="auto">
             {layer.title}
           </span>
@@ -960,6 +837,8 @@ function Layer({ layer, stack, next, now, onReview }: { layer: InboxPull; stack:
               Lands next
             </span>
           )}
+          {layerRisk && <RiskMark judgment={layerRisk} />}
+          {!layerRisk && layerFailed && <RiskMark failed={layerFailed} />}
         </span>
         <span className="ib-pr-l2">
           {merged ? (
@@ -983,11 +862,6 @@ function Layer({ layer, stack, next, now, onReview }: { layer: InboxPull; stack:
           )}
         </span>
       </span>
-      {pill && (
-        <span className="ib-pr-pill" data-tone={pill.tone}>
-          {pill.text}
-        </span>
-      )}
     </>
   );
   return (
@@ -1020,6 +894,9 @@ function StackReply({ link, agent, onOpenThread }: { link: InboxPullLink; agent:
   useEffect(() => {
     if (open) box.current?.focus();
   }, [open]);
+  // Escape never closes the pane over words in the open box (paneWords.ts). Cancelled, the box is shut and holds nothing
+  // back: Escape closes the pane and the words go with it, as they do by its ×.
+  useUnsentPaneWords(open && words.trim() !== '');
   const send = async () => {
     const text = words.trim();
     if (!text || sending || !link.last) return;
@@ -1051,6 +928,7 @@ function StackReply({ link, agent, onOpenThread }: { link: InboxPullLink; agent:
             aria-label={`Reply to ${agent}`}
             onChange={(event) => setWords(event.target.value)}
             onKeyDown={(event) => {
+              if (holdsImeEscape(event)) return;
               // The registry's Send (`inboxThreadShortcuts.send`, Mod+Enter), as the thread's reply box and compose match it.
               if (!event.nativeEvent.isComposing && resolveShortcutBindings(inboxThreadShortcuts.shortcuts.send).some((binding) => matchesShortcutBinding(event.nativeEvent, binding))) {
                 event.preventDefault();
@@ -1075,7 +953,6 @@ function StackReply({ link, agent, onOpenThread }: { link: InboxPullLink; agent:
             </button>
             <button type="button" className="ib-btn ib-pri" onClick={() => void send()} disabled={sending || !words.trim()} aria-keyshortcuts={sendKeys} data-pulls-reply-send="">
               {sending ? 'Sending…' : 'Send'}
-              <ShortcutHint scope={inboxThreadShortcuts} action="send" />
             </button>
           </div>
         </div>

@@ -20,8 +20,8 @@ test("comments alone: a round is not a message, so one line says the round, read
   expect(now).not.toContain(INBOX_WAKE_INSTRUCTION);
   expect(inboxCommentsOnlyWakeLine(comments, "snd_01A")).toContain("round 2 is still open");
   expect(inboxCommentsOnlyWakeLine({ round: 3, mode: "round", count: 2 }, "snd_01A")).toContain("finished round 3");
-  // The tool as the host registered it; an unusable name falls back to the plain one.
-  expect(inboxWakeText({ ...base, id: "snd_01A", comments }, "mcp__plannotator__plannotator_inbox")).toContain("mcp__plannotator__plannotator_inbox read_thread (message_id snd_01A)");
+  // The tool as a host names it (upstream's wake text names no host tool); an unusable name falls back to the plain one.
+  expect(inboxCommentsOnlyWakeLine(comments, "snd_01A", "mcp__plannotator__plannotator_inbox")).toContain("mcp__plannotator__plannotator_inbox read_thread (message_id snd_01A)");
   expect(inboxCommentsOnlyWakeLine(comments, "snd_01A", "no such tool")).toBe(inboxCommentsOnlyWakeLine(comments, "snd_01A"));
   // An older Inbox, whose read_thread does not show a send's comments by its id: the comments line and the body, as before.
   const older = inboxWakeText({ ...base, id: "snd_01A", comments: { ...comments, read: undefined } });

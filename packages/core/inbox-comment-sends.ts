@@ -26,7 +26,7 @@
  *   draw.
  *
  * The rules are the review loop's, shared with every other client
- * (review-threads.ts); the Inbox keeps its names and reads its records
+ * (review-loop-threads.ts); the Inbox keeps its names and reads its records
  * through `INBOX_COMMENT_READING`.
  *
  * Browser-safe and zero-dep.
@@ -66,7 +66,8 @@ import {
   type ReviewSendStatus,
   type ReviewThreadNode,
   type ReviewThreadView,
-} from "./review-threads";
+} from "./review-loop-threads";
+import { inboxWordsRecipient, type WordsTargetMessage } from "./inbox-words-target";
 
 /** `now`: one draft at once, the round stays open; `round`: the person's Finish, every draft left, and the round ends. */
 export type InboxCommentSendMode = InboxCommentRoundSend["mode"];
@@ -168,7 +169,7 @@ export function isInboxCommentLiveSettable(record: Pick<InboxAnnotationRecord, "
  * The live threads, by id: each sent comment or sub-thread the person turned
  * Live on (`live_at`, the store's `setAnnotationLive`), or live by the
  * thread's Live mode (`mode`, the store's `setThreadLiveMode`) unless turned
- * Unlive since: the review loop's rule (review-threads.ts `reviewLiveThreads`).
+ * Unlive since: the review loop's rule (review-loop-threads.ts `reviewLiveThreads`).
  * A sub-thread has its own Live. The person's next replies in a live thread
  * go on their own (`inboxCommentDraftIsLive`).
  */
@@ -179,7 +180,7 @@ export function inboxLiveCommentThreads(
   return reviewLiveThreads(records, mode);
 }
 
-/** Whether a draft goes on its own, as a `now` send, as soon as it is saved (review-threads.ts `reviewDraftIsLive`): a reply under a live thread, or a new comment or sub-thread while the thread's Live mode is on. */
+/** Whether a draft goes on its own, as a `now` send, as soon as it is saved (review-loop-threads.ts `reviewDraftIsLive`): a reply under a live thread, or a new comment or sub-thread while the thread's Live mode is on. */
 export function inboxCommentDraftIsLive(
   draft: Pick<InboxAnnotationRecord, "re" | "parent" | "sent_reply_id" | "removed_at">,
   live: ReadonlySet<string>,
@@ -190,44 +191,6 @@ export function inboxCommentDraftIsLive(
 
 /** The agent session a comment send goes to. */
 export type InboxCommentSendAddress = InboxCommentSend["to"];
-
-/** What routing a press needs of a message of the thread. */
-export interface InboxCommentSendMessage {
-  id: string;
-  author: { kind: string; host?: string | null; session?: string | null };
-  /** The person's message addressed to a session (a New message, a reply sent to another session, a hand-off). */
-  to?: { host: string | null; session: string } | null;
-  handoff?: { undone_at?: string | null } | null;
-}
-
-/**
- * The agent session a message of the thread is for: an agent's, the session
- * that wrote it; the person's, the session it is addressed to (`to`). Null
- * when it names none.
- */
-export function inboxCommentSendAddress(message: InboxCommentSendMessage): InboxCommentSendAddress | null {
-  if (message.author.kind === "agent") return message.author.session ? { host: message.author.host ?? null, session: message.author.session } : null;
-  return message.to ? { host: message.to.host ?? null, session: message.to.session } : null;
-}
-
-/**
- * The message the person's words answer: the latest agent message, except in
- * a thread handed to another session (approval "inbox-tag-handoff"): then the
- * new owner's latest message after the hand-off, else the hand-off reply
- * itself (a reply to it is addressed as it is, to the new owner). So the
- * former owner writing again never takes the person's words back. With no
- * agent message, the thread's first. The window's Send and a comment send
- * read it alike.
- */
-export function inboxWordsMessage<M extends InboxCommentSendMessage>(messages: readonly M[]): M | undefined {
-  for (let index = messages.length - 1; index >= 0; index--) {
-    const handoff = messages[index]!;
-    if (handoff.author.kind !== "person" || !handoff.handoff || handoff.handoff.undone_at || !handoff.to) continue;
-    const owner = handoff.to.session;
-    return messages.slice(index + 1).filter((m) => m.author.kind === "agent" && m.author.session === owner).at(-1) ?? handoff;
-  }
-  return messages.filter((m) => m.author.kind === "agent").at(-1) ?? messages[0];
-}
 
 /**
  * Where the drafts of one press go, one group per agent session, as the
@@ -240,14 +203,14 @@ export function inboxWordsMessage<M extends InboxCommentSendMessage>(messages: r
  */
 export function inboxCommentSendRoutes<R extends Pick<InboxAnnotationRecord, "message" | "message_id">>(
   drafts: readonly R[],
-  messageOf: (id: string) => InboxCommentSendMessage | undefined,
+  messageOf: (id: string) => WordsTargetMessage | undefined,
   words: InboxCommentSendAddress | null,
 ): { to: InboxCommentSendAddress | null; drafts: R[] }[] {
   const keyOf = (to: InboxCommentSendAddress | null) => (to ? `${to.host ?? ""}\0${to.session}` : "");
   const groups = new Map<string, { to: InboxCommentSendAddress | null; drafts: R[] }>();
   for (const draft of drafts) {
     const message = draft.message ? messageOf(draft.message_id) : undefined;
-    const to = (message?.author.kind === "agent" ? inboxCommentSendAddress(message) : null) ?? words;
+    const to = (message?.author.kind === "agent" ? inboxWordsRecipient(message) : null) ?? words;
     const key = keyOf(to);
     const group = groups.get(key) ?? groups.set(key, { to, drafts: [] }).get(key)!;
     group.drafts.push(draft);
@@ -334,7 +297,7 @@ export const INBOX_COMMENT_THREAD_VIEW_VERSION = REVIEW_THREAD_VIEW_VERSION;
 
 /**
  * One reply under a thread in the view, with the sub-threads on its words
- * (review-threads.ts `ReviewReplyNode`): `author_name` names an agent as
+ * (review-loop-threads.ts `ReviewReplyNode`): `author_name` names an agent as
  * people read it, null for the person's; `replies` is for a source whose
  * replies nest (the document editor's `inReplyTo` chains), which the Inbox
  * never fills.
@@ -364,7 +327,7 @@ export function inboxCommentThreadView(input: {
   agentReplies?: readonly InboxCommentReplyRecord[];
   sends?: readonly InboxCommentSend[];
   busy?: (session: string) => boolean;
-  /** The thread's Live mode in force (review-threads.ts `reviewLiveModeOf`); off when absent. */
+  /** The thread's Live mode in force (review-loop-threads.ts `reviewLiveModeOf`); off when absent. */
   liveMode?: ReviewLiveModeNow;
 }): InboxCommentThreadView {
   const agentReplies = input.agentReplies ?? [];

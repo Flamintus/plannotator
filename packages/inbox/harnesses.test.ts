@@ -49,6 +49,13 @@ describe('connect snippets', () => {
     expect(JSON.stringify(panel)).not.toContain('qwen mcp add');
   });
 
+  // Devin CLI 3000.3 and later (and Devin Desktop's Devin Local) read MCP servers from mcp_config.json, not config.json.
+  test("the Devin panel's by-hand entry names the file Devin reads MCP servers from, on each platform", () => {
+    const by = (platform: ConnectContext['platform']) => harnessPanel('windsurf', { ...ctx('/opt/plannotator'), platform }).another;
+    expect(by('mac')?.body).toMatchObject({ kind: 'code', label: '~/.config/devin/mcp_config.json' });
+    expect(by('windows')?.body).toMatchObject({ kind: 'code', label: '%APPDATA%\\devin\\mcp_config.json' });
+  });
+
   // Over MCP the Inbox cannot tell DSH sessions apart (DSH strips DSH_* from MCP servers), and a reply never wakes one.
   test('the DeepSeek Harness panel installs Plannotator\'s plugin and never offers the MCP command', () => {
     expect(HARNESSES.some((h) => h.id === 'dsh' && h.label === 'DeepSeek Harness')).toBe(true);
@@ -57,6 +64,23 @@ describe('connect snippets', () => {
     expect(panel.artefacts[0]).toEqual({ kind: 'code', text: 'dsh plugin --profile <profile> add @plannotator/dsh' });
     expect(text).not.toContain('inbox mcp');
     expect(text).not.toContain('/opt/plannotator');
+  });
+
+  test("the Cline panel installs Plannotator's plugin first, and keeps the MCP server for the extension's Legacy version", () => {
+    expect(HARNESSES.some((h) => h.id === 'cline' && h.label === 'Cline')).toBe(true);
+    const panel = harnessPanel('cline', ctx('/opt/plannotator'));
+    expect(panel.artefacts[0]).toEqual({ kind: 'code', text: 'cline plugin install npm:@plannotator/cline' });
+    const another = JSON.stringify(panel.another);
+    expect(another).toContain('mcpServers');
+    expect(another).toContain('/opt/plannotator');
+  });
+
+  test("the Hermes Agent panel installs Plannotator's plugin and lets it start a turn with the reply, as two commands", () => {
+    expect(HARNESSES.some((h) => h.id === 'hermes' && h.label === 'Hermes Agent')).toBe(true);
+    expect(harnessPanel('hermes', ctx('/opt/plannotator')).artefacts).toEqual([
+      { kind: 'code', text: 'hermes plugins install backnotprop/plannotator/apps/hermes-plugin --enable' },
+      { kind: 'code', text: 'hermes config set plugins.entries.plannotator.allow_gateway_injection true' },
+    ]);
   });
 
   test('every harness has a panel, and every JSON snippet parses', () => {
