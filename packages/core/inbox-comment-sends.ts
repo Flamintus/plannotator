@@ -52,6 +52,7 @@ import { diagramAnchorLocationLine, parseDiagramAnchor } from "./diagram-anchor"
 import type { InboxDeliverNowBy } from "./inbox-delivery";
 import { inboxAgentName, type InboxDelivery, type InboxMessage, type InboxTag } from "./inbox-types";
 import { ulid } from "./ulid";
+import { inboxWordsRecipient, type WordsTargetMessage } from "./inbox-words-target";
 
 /** `now`: one draft at once, the round stays open; `round`: the person's Finish, every draft left, and the round ends. */
 export type InboxCommentSendMode = InboxCommentRoundSend["mode"];
@@ -177,25 +178,6 @@ export function inboxCommentDraftIsLive(draft: Pick<InboxAnnotationRecord, "re" 
 /** The agent session a comment send goes to. */
 export type InboxCommentSendAddress = InboxCommentSend["to"];
 
-/** What routing a press needs of a message of the thread. */
-export interface InboxCommentSendMessage {
-  id: string;
-  author: { kind: string; host?: string | null; session?: string | null };
-  /** The person's message addressed to a session (a New message, a reply sent to another session, a hand-off). */
-  to?: { host: string | null; session: string } | null;
-  handoff?: { undone_at?: string | null } | null;
-}
-
-/**
- * The agent session a message of the thread is for: an agent's, the session
- * that wrote it; the person's, the session it is addressed to (`to`). Null
- * when it names none.
- */
-export function inboxCommentSendAddress(message: InboxCommentSendMessage): InboxCommentSendAddress | null {
-  if (message.author.kind === "agent") return message.author.session ? { host: message.author.host ?? null, session: message.author.session } : null;
-  return message.to ? { host: message.to.host ?? null, session: message.to.session } : null;
-}
-
 /**
  * Where the drafts of one press go, one group per agent session, as the
  * window's Send routes the comments it carries (packages/inbox/sendTargets.ts
@@ -207,14 +189,14 @@ export function inboxCommentSendAddress(message: InboxCommentSendMessage): Inbox
  */
 export function inboxCommentSendRoutes<R extends Pick<InboxAnnotationRecord, "message" | "message_id">>(
   drafts: readonly R[],
-  messageOf: (id: string) => InboxCommentSendMessage | undefined,
+  messageOf: (id: string) => WordsTargetMessage | undefined,
   words: InboxCommentSendAddress | null,
 ): { to: InboxCommentSendAddress | null; drafts: R[] }[] {
   const keyOf = (to: InboxCommentSendAddress | null) => (to ? `${to.host ?? ""}\0${to.session}` : "");
   const groups = new Map<string, { to: InboxCommentSendAddress | null; drafts: R[] }>();
   for (const draft of drafts) {
     const message = draft.message ? messageOf(draft.message_id) : undefined;
-    const to = (message?.author.kind === "agent" ? inboxCommentSendAddress(message) : null) ?? words;
+    const to = (message?.author.kind === "agent" ? inboxWordsRecipient(message) : null) ?? words;
     const key = keyOf(to);
     const group = groups.get(key) ?? groups.set(key, { to, drafts: [] }).get(key)!;
     group.drafts.push(draft);
