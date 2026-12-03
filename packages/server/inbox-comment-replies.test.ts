@@ -12,7 +12,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 import type { InboxAnnotationRecord, InboxCommentReplyRecord } from "@plannotator/core/inbox-types";
-import { inboxAgentTool, parseInboxToolList } from "@plannotator/shared/inbox/connection";
+import { inboxAgentTool, inboxStopNoticeId, parseInboxToolList } from "@plannotator/shared/inbox/connection";
 import { startInboxServer, type InboxServer } from "./inbox";
 import { COMMENT_REPLIES_DESCRIPTION } from "./inbox-mcp";
 
@@ -171,6 +171,16 @@ test("a reply's id answers its comment; a draft, an unknown id or another thread
   const first = (await call(client, "send_message", { project_path: project, body: "Done.", reply_to: replyId, comment_replies: [{ comment_id: "c-msg", text: "Lyon first." }], ...SESSION })).structured;
   const again = (await call(client, "send_message", { project_path: project, body: "More.", reply_to: replyId, comment_replies: [{ comment_id: first.comment_replies[0].reply_id, text: "And Paris after." }], ...SESSION })).structured;
   expect(again.comment_replies[0].comment_id).toBe("c-msg");
+});
+
+test("a reply_to of a stop notice's id reads as its reply: the replies under comments go with it", async () => {
+  const { project, dataDir } = world();
+  const server = await start(dataDir, true);
+  const client = await agent(server);
+  const { sent, replyId } = await roundOne(server, client, project);
+  const answer = await call(client, "send_message", { project_path: project, body: "Done.", reply_to: inboxStopNoticeId(replyId), comment_replies: [{ comment_id: "c-msg", text: "Lyon first." }], ...SESSION });
+  expect(answer.structured.comment_replies.map((r: { comment_id: string }) => r.comment_id)).toEqual(["c-msg"]);
+  expect((await files(server, sent.thread_id)).comment_replies!.map((r) => r.re)).toEqual(["c-msg"]);
 });
 
 test("a retry of the send answers with the replies the first call wrote, writes those it did not get to, and refuses other ones", async () => {
