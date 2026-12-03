@@ -22,12 +22,13 @@
  *
  * Sub-threads, as crit's: words selected in one message of a thread (the
  * comment, a reply, the agent's or the person's, or a sub-thread) offer ui's
- * selection toolbar, and Comment opens a box under that message, the passage
- * at its head. The comment is a draft until the next Send, then a thread of
- * its own, a box in the box under that message, its passage marked in the
- * message's words: replies, Resolve (its own, whatever its parent's) and
- * sub-threads, at any depth, at the same indent at each level. Like a reply,
- * a sub-thread is never painted on the file or the message.
+ * selection toolbar, and Comment opens a box under the block of that
+ * message's words the passage starts in, the passage at its head. The comment
+ * is a draft until the next Send, then a thread of its own, a box in the box
+ * under that block, its passage marked in the message's words: replies,
+ * Resolve (its own, whatever its parent's) and sub-threads, at any depth, at
+ * the same indent at each level. Like a reply, a sub-thread is never painted
+ * on the file or the message.
  *
  * The person resolves a thread, or opens it again, at its head (not on a
  * linked machine's thread: the device door does not forward it). A resolved
@@ -368,6 +369,9 @@ export function useSentComments(input: {
     replies,
     resolved,
     tree,
+    view,
+    /** The boxes drawn on each message (sent comments, and drafts with comment sends): what `slotsFor` draws from. */
+    boxesByMessage,
     commentMessages,
     openMessages,
     slotsFor,
@@ -407,7 +411,8 @@ export function useSentFileComments(input: {
   isCode: boolean;
   /** The file's text as shown, and a key that changes with each read of it. */
   view: { text: string; key: string } | null;
-  setUnanchored: (ids: ReadonlySet<string>) => void;
+  /** The pane's Unanchored set takes what one reporter tried and could not place (unanchoredSet.ts). */
+  report: (found: UnanchoredReport) => void;
   /** No Resolve or Reopen (the pane takes no comments). */
   readOnly: boolean;
   /** Paint comments on the file shown (the viewer's `applySharedAnnotations`; it skips one already painted). */
@@ -419,7 +424,7 @@ export function useSentFileComments(input: {
    */
   inFlow?: boolean;
 }) {
-  const { sent, drafts, path, version, isCode, view, setUnanchored, readOnly, repaint, inFlow = false } = input;
+  const { sent, drafts, path, version, isCode, view, report, readOnly, repaint, inFlow = false } = input;
   const sentRecords = sent?.records;
   const fileRecords = useMemo(
     () => [...drafts, ...(sentRecords ?? NO_RECORDS)].filter((r) => r.path === path && r.version === version),
@@ -590,7 +595,7 @@ export function useSentFileComments(input: {
   const reportUnanchored = useCallback(
     (attempted: readonly string[], ids: Iterable<string>) => {
       const lost = new Set(ids);
-      setUnanchored(lost);
+      report({ attempted, unanchored: [...lost] });
       const { sent: now, sentIds: ofSent, viewKey } = latest.current;
       if (!now) return;
       if (reported.current.key !== viewKey) reported.current = { key: viewKey, ids: new Set() };
@@ -599,7 +604,7 @@ export function useSentFileComments(input: {
       for (const id of fresh) reported.current.ids.add(id);
       now.onUnanchoredReport({ attempted: fresh, unanchored: fresh.filter((id) => lost.has(id)) });
     },
-    [setUnanchored],
+    [report],
   );
 
   /** The person's Reply on a card here: under the card's comment or sub-thread (a reply's own: one list per comment); a failed save keeps the box's words. */

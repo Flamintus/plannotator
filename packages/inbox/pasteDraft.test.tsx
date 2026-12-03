@@ -29,6 +29,7 @@ import { join, resolve } from 'node:path';
 import type { InboxMessage, InboxReplyDraft, InboxUpload } from '@plannotator/core/inbox-types';
 
 import { NO_BROWSER } from '../../tests/helpers/no-browser';
+import { expectFocusOn } from '../../tests/helpers/focus';
 
 const hasDom = typeof document !== 'undefined';
 const { InboxApp } = (hasDom ? await import('./App') : {}) as typeof import('./App');
@@ -128,7 +129,7 @@ class LoopbackXhr {
 beforeAll(async () => {
   if (!hasDom) return;
   dir = realpathSync(mkdtempSync(join(tmpdir(), 'plannotator-inbox-paste-draft-dom-')));
-  // The DOM server keeps its own scratch HOME under the data dir: nothing here names one.
+  // The DOM server uses the scratch HOME it inherits from the preload: nothing here names one.
   child = Bun.spawn(['bun', SERVER_SCRIPT, join(dir, 'data'), join(dir, 'projects'), '12'], {
     env: { ...process.env, DOM_TESTS: '0', PLANNOTATOR_DATA_DIR: join(dir, 'data'), PLANNOTATOR_INBOX_CONNECT: '0', PLANNOTATOR_UPDATE_CHECK: '0', PLANNOTATOR_BROWSER: NO_BROWSER },
     stdout: 'pipe',
@@ -332,7 +333,7 @@ test.skipIf(!hasDom)('the reply draft keeps the tile; after a reload it is back,
   act(() => (tile.querySelector('[data-pasted-put-back]') as HTMLButtonElement).click());
   await until(() => pastedTiles(el).length === 0, 'the words back');
   expect(again.value).toBe(`Hi. ${BEFORE}${LOG}${AFTER}`);
-  expect(document.activeElement).toBe(again);
+  expectFocusOn(again, 'the reply box');
   expect(again.selectionStart).toBe(`Hi. ${BEFORE}${LOG}`.length);
   // The draft holds the words alone now.
   await until(async () => {
@@ -357,7 +358,9 @@ test.skipIf(!hasDom)("another window's save brings its tile into a box with no e
   );
   expect(saved.status).toBe(200);
   await act(async () => emit('drafts', { thread_id: world.waiting }));
+  // Nothing typed in the box yet: it takes the draft, with no Restore draft to press.
   await until(() => pastedTiles(el).length === 1 && replyText(el)?.value === BEFORE + AFTER, 'the other window\'s draft');
+  expect(el.querySelector('[data-draft-restore]')).toBeNull();
   expect(pastedTiles(el)[0]!.querySelector('.ib-pt-nm')?.textContent).toBe('From the other window');
   act(() => (pastedTiles(el)[0]!.querySelector('[data-pasted-put-back]') as HTMLButtonElement).click());
   await until(() => pastedTiles(el).length === 0, 'the words back');
@@ -389,8 +392,8 @@ test.skipIf(!hasDom)('a draft of the paste alone, its box closed, goes with the 
   expect(paste(text, LOG)).toBe(true);
   await until(async () => (await serverDraft())?.files?.length === 1, 'the draft of the paste');
   const name = (await serverDraft())!.files![0]!.name;
-  // Cancel keeps it as the draft; the box closes.
-  act(() => button(el, 'Cancel').click());
+  // Closing the box (its chevron) keeps it as the draft.
+  act(() => (el.querySelector('[data-reply-close]') as HTMLButtonElement).click());
   await until(() => replyBox(el) === null, 'the box closed');
   expect((await serverDraft())?.files?.length).toBe(1);
   // The foot's Send carries the kept paste.
@@ -467,6 +470,8 @@ test.skipIf(!hasDom)("a paste still uploading stays when another window saves th
   const saved = await loopback(`/api/inbox/threads/${world.waiting}/draft`, 'POST', JSON.stringify({ serverSession: await serverSession(), body: theirs, base }));
   expect(saved.status).toBe(200);
   await act(async () => emit('drafts', { thread_id: world.waiting }));
+  await until(() => el.querySelector('[data-draft-restore]') !== null, 'the offer');
+  act(() => (el.querySelector('[data-draft-restore]') as HTMLButtonElement).click());
   await until(() => replyText(el)?.value === theirs, "the other window's words");
   // The paste is still here, still uploading: nothing of it was lost.
   expect(pastedTiles(el).length).toBe(1);

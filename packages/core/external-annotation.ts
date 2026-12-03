@@ -16,6 +16,7 @@ export { validateReplyTarget } from "./annotation-threads";
 
 import {
   parseDiagramAdditionalTargets,
+  DIAGRAM_ANCHOR_EXPECTATION,
   parseDiagramAnchor,
   type DiagramAnchor,
 } from "./diagram-anchor";
@@ -27,7 +28,7 @@ import {
   parseHtmlElementContext,
 } from "./html-anchor";
 
-import type { ReviewThreadView } from "./review-threads";
+import type { ReviewThreadView } from "./review-loop-threads";
 
 // ---------------------------------------------------------------------------
 // Types
@@ -50,6 +51,14 @@ export type ExternalAnnotationEvent<T = unknown> =
    * agent session itself ended (Pi's plan review).
    */
   | { type: "session-closed"; by: "agent" | "session"; unsentAnnotations: number }
+  /**
+   * Not an annotation change: whether the agent that asked for this code
+   * review is gone, so nothing can receive its decision
+   * (packages/shared/review-agent-gone.ts). Sent when it changes, and, once a
+   * host has set it, to every stream that opens. The review stays open: the tab keeps
+   * every comment and its draft, and says so.
+   */
+  | { type: "agent-gone"; gone: boolean }
   /**
    * Not an annotation change: the review loop (experimental
    * "persistent-comments", packages/shared/review-loop.ts) changed: the
@@ -222,7 +231,7 @@ export function transformPlanInput(
     if (obj.diagramAnchor !== undefined) {
       const parsed = parseDiagramAnchor(obj.diagramAnchor);
       if (parsed === null) {
-        return { error: `annotations[${i}] invalid "diagramAnchor" (expected { v: 1, family, kind, id | from + to, label, sourceLine })` };
+        return { error: `annotations[${i}] invalid "diagramAnchor" (${DIAGRAM_ANCHOR_EXPECTATION})` };
       }
       diagramAnchor = parsed;
     }
@@ -712,7 +721,7 @@ const PLAN_PATCH_FIELDS: Record<string, FieldValidator> = {
   endOffset: finiteNumber,
   diagramAnchor: viaParser(
     parseDiagramAnchor,
-    'expected { v: 1, family, kind, id | from + to, label, sourceLine }',
+    DIAGRAM_ANCHOR_EXPECTATION,
   ),
   diagramAdditionalTargets: viaArrayParser((value) =>
     parseDiagramAdditionalTargets(value, MAX_DIAGRAM_ADDITIONAL_TARGETS),

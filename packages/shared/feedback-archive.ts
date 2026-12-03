@@ -220,6 +220,13 @@ export interface FeedbackAnnotationRecord {
    *  annotation kind. This is the "how I answer things" record: the text
    *  also rides `feedback`, this is the structured copy. */
   questionAnswer?: QuestionAnswer;
+  /** A quick label (the annotation's `isQuickLabel`): `text` is then the
+   *  label itself ("🔍 Verify this"), not the person's words. Additive per
+   *  the field contract above; absent for every other annotation. */
+  isQuickLabel?: boolean;
+  /** The label's tip, the instruction the agent got with it (the
+   *  annotation's `quickLabelTip`). Absent when the label has none. */
+  quickLabelTip?: string;
   images?: number;
 }
 
@@ -379,6 +386,11 @@ function normalizeAnnotation(raw: unknown): FeedbackAnnotationRecord {
   if (imageRegion !== null) record.imageRegion = imageRegion;
   const questionAnswer = a.questionAnswer === undefined ? null : parseQuestionAnswer(a.questionAnswer);
   if (questionAnswer !== null) record.questionAnswer = questionAnswer;
+  if (a.isQuickLabel === true) {
+    record.isQuickLabel = true;
+    const quickLabelTip = asString(a.quickLabelTip);
+    if (quickLabelTip) record.quickLabelTip = quickLabelTip;
+  }
   return record;
 }
 
@@ -577,9 +589,13 @@ export function parseFeedbackIndex(contents: string): FeedbackRecord[] {
 export function countChangedFiles(patch: string | null | undefined): number {
   if (!patch) return 0;
   const files = new Set<string>();
-  const re = /^diff --git a\/(.+?) b\/(.+)$/gm;
-  let match: RegExpExecArray | null;
-  while ((match = re.exec(patch)) !== null) files.add(match[2]);
+  // Headers are `\n` lines only, as in code-nav's extractChangedFiles: a
+  // lone `\r`, U+2028 or U+2029 inside a changed line never starts one.
+  for (const line of patch.split("\n")) {
+    if (!line.startsWith("diff --git ")) continue;
+    const match = /^diff --git a\/(.+?) b\/(.+)$/m.exec(line);
+    if (match && match.index === 0) files.add(match[2]);
+  }
   return files.size;
 }
 
