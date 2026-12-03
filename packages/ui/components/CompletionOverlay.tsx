@@ -124,6 +124,7 @@ export function CompletionOverlay({ submitted, title, subtitle, agentLabel, link
           state={state}
           enableAndStart={enableAndStart}
         />
+        {hasFooter && footer}
       </OverPage>
     );
   }
