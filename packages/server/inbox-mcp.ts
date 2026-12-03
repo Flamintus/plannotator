@@ -1427,7 +1427,7 @@ export function createInboxMcpServer(context: InboxMcpContext): McpServer {
         // Replies under comments are checked before anything is sent too, so a message never lands without them.
         // With no body they go alone: no message in the thread (the person is told of them all the same).
         const alone = context.persistentCommentsOn?.() === true && !input.body?.trim();
-        const replies = planCommentReplies(store, (input as { comment_replies?: { comment_id: string; text: string }[] }).comment_replies, input.reply_to, { alone, key: input.idempotency_key });
+        const replies = planCommentReplies(store, (input as { comment_replies?: { comment_id: string; text: string }[] }).comment_replies, ownMessageId(store, input.reply_to), { alone, key: input.idempotency_key });
         // A replay (the same idempotency key) answers the first send and writes nothing: a list the session sent
         // since (the steps action) is never put back to this older one.
         const saveSteps = (threadId: string, replayed: boolean) => {

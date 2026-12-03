@@ -23,7 +23,7 @@
  */
 import React, { useCallback, useMemo } from 'react';
 import type { TextPassage } from '@plannotator/core/passage';
-import type { ReviewThreadNode, ReviewReplyNode } from '@plannotator/core/review-threads';
+import type { ReviewThreadNode, ReviewReplyNode } from '@plannotator/core/review-loop-threads';
 import { SENT_STATUS_WORDS } from '@plannotator/ui/components/inbox-thread/SentThreads';
 import { AnnotationType, type Annotation } from '@plannotator/ui/types';
 import { annotationOwnsHighlight, PASSAGE_ANNOTATION_PREFIX } from '@plannotator/ui/utils/annotationOwnsHighlight';

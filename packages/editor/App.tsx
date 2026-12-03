@@ -293,7 +293,7 @@ import { planRevisionBlocker, usePlanRevisions, type PlanRevisionSnapshot } from
 import { useReviewLoop } from './hooks/useReviewLoop';
 import { useReviewLoopPanel } from './components/ReviewLoopPanel';
 import { mergeHostMessages, reviewLoopCommentInputs, withoutSent, type ReviewLoopCommentInput } from './reviewLoop';
-import type { ReviewAnchor, ReviewThreadNode } from '@plannotator/core/review-threads';
+import type { ReviewAnchor, ReviewThreadNode } from '@plannotator/core/review-loop-threads';
 import { AgentNudgeBanner } from './components/AgentNudgeBanner';
 import { useDocumentWebMcp } from './webmcp/useDocumentWebMcp';
 import { useWebMcpActivity } from '@plannotator/ui/webmcp';

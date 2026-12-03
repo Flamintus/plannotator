@@ -8,7 +8,7 @@
  * pick.
  */
 import { describe, expect, test } from 'bun:test';
-import type { ReviewReplyNode, ReviewThreadNode, ReviewThreadView } from '@plannotator/core/review-threads';
+import type { ReviewReplyNode, ReviewThreadNode, ReviewThreadView } from '@plannotator/core/review-loop-threads';
 import { AnnotationType, type Annotation } from '@plannotator/ui/types';
 import {
   indexReviewLoop,
