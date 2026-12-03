@@ -43,17 +43,18 @@ import { findSkillReferenceTokens, uniqueSkillReferences } from "@plannotator/co
 import type { InboxStore } from "@plannotator/shared/inbox/store";
 import type { SkillCatalogEntry, SkillExportContent } from "@plannotator/core/skill-references-render";
 import { readFileSync } from "node:fs";
-import { inboxSkillEntries } from "./inbox-skills";
-import { listReferenceSkills, readReferenceSkillContent } from "./review-skill-loader";
+import { readReferenceSkillContent } from "./review-skill-loader";
 
 export interface InboxCommentSendDeliveryContext {
   store: InboxStore;
-  /** The person's Code review switch: its skills are in the catalog while on. */
-  codeReviewOn?: () => boolean;
   /** Chapter diagrams: the review skills' texts name a chapter's diagram while on (default on). */
   diagramsOn?: () => boolean;
-  /** The skills a comment may name, and a human-only one's SKILL.md. Default: the global skill folders. */
-  skillCatalog?: () => SkillCatalogEntry[];
+  /**
+   * The skills a comment may name (the server's catalog, inbox-skills.ts, with Code review's while on), and a
+   * human-only one's SKILL.md (default: the global skill folders). The catalog comes from the caller: inbox-skills.ts
+   * reaches "bun", and inbox-mcp.ts, which Playwright loads under Node, imports this module.
+   */
+  skillCatalog: () => SkillCatalogEntry[];
   skillContent?: (name: string) => SkillExportContent | undefined;
 }
 
@@ -94,7 +95,7 @@ function skillsBlock(context: InboxCommentSendDeliveryContext, texts: readonly s
   try {
     // What a comment may match, as the window's composer: a copy of ui's `inboxSkillFilter` (components/inbox-thread/field/skillFilter.ts),
     // never /canvas here; /review-recheck only once reviewed. The server cannot import ui: change both together.
-    catalog = (context.skillCatalog ?? (() => inboxSkillEntries({ codeReview: context.codeReviewOn?.() === true, routines: false }, listReferenceSkills)))().filter(
+    catalog = context.skillCatalog().filter(
       (entry) => entry.root !== INBOX_BUILTIN_SKILL_ROOT || (entry.name !== CANVAS_SKILL.name && (reviewed || inboxReviewSkill(entry.name)?.afterReview !== true)),
     );
   } catch {

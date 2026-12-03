@@ -159,7 +159,8 @@ import { createInboxSearchRoutes, INBOX_SEARCH_RECENT_PATH, recentSearchesQuoted
 import { createInboxCombine } from "./inbox-combine";
 import { createInboxCombineFar, type InboxCombineFar } from "./inbox-combine-far";
 import { combineArchiveAgain, combineArchiveSkip } from "./inbox-combine-guard";
-import { inboxSkillsBlockFor, inboxSkillsRoute } from "./inbox-skills";
+import { inboxSkillEntries, inboxSkillsBlockFor, inboxSkillsRoute } from "./inbox-skills";
+import { listReferenceSkills } from "./review-skill-loader";
 import { assertTestHome } from "./test-home-guard";
 import { isSameOriginOrNoOrigin } from "@plannotator/shared/request-origin";
 import { answerSemDiffRequest, createSemDiffAssets, isSemDiffRequest, type SemDiffSource } from "@plannotator/shared/sem-diff-assets";
@@ -5164,7 +5165,7 @@ export async function startInboxServer(options: InboxServerOptions = {}): Promis
 
   // The person's comment sends ride the same wake (inbox-comment-send-delivery.ts): one command per item.
   const wakeCommand = (item: InboxWakeItem, sendNow: boolean, session: string | null): InboxReplyCommand =>
-    commentWakeCommandOf({ store, codeReviewOn, diagramsOn: () => chapterDiagramsOn() }, item, session, {
+    commentWakeCommandOf({ store, skillCatalog: () => inboxSkillEntries({ codeReview: codeReviewOn(), routines: false }, listReferenceSkills), diagramsOn: () => chapterDiagramsOn() }, item, session, {
       sendNow,
       url: threadPageUrl(baseUrl, item.thread_id),
       messageCommand: (message) => replyCommand(message, sendNow, session),
