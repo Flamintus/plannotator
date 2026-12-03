@@ -950,7 +950,8 @@ export async function startAnnotateServer(
     onReopen: takeDecisionsAgain,
     pageOpen: () => externalAnnotations.openStreams() > 0,
   });
-  // Over the tailnet, served to this machine's tabs and the owner's only (`reviewLoopServed`).
+  // Over the tailnet, served to this machine's tabs and the owner's only (`reviewLoopServed`): a second defense,
+  // behind upstream's refuseTailnetPeer, which already turns away every other peer before any route.
   const reviewLoopTailnet = options.tailnetPublished === true ? sessionTailnetGate : undefined;
 
   // Live app session state, populated after the annotate port is known (the
