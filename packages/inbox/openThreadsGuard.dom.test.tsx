@@ -91,7 +91,7 @@ beforeAll(async () => {
   // The switch is Settings' to turn (config.json): an env var would decide it instead.
   const { PLANNOTATOR_EXPERIMENTAL: _decides, ...env } = process.env;
   child = Bun.spawn(['bun', SERVER_SCRIPT, join(dir, 'data'), join(dir, 'projects'), '6'], {
-    env: { ...env, DOM_TESTS: '0', PLANNOTATOR_DATA_DIR: join(dir, 'data'), HOME: dir, PATH: `${join(dir, 'bin')}:${process.env.PATH}` },
+    env: { ...env, DOM_TESTS: '0', PLANNOTATOR_DATA_DIR: join(dir, 'data'), PLANNOTATOR_RELAY_URL: 'http://127.0.0.1:9', HOME: dir, PATH: `${join(dir, 'bin')}:${process.env.PATH}` },
     stdin: 'pipe',
     stdout: 'pipe',
     stderr: 'inherit',
