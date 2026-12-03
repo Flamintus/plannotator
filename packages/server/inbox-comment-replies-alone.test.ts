@@ -14,6 +14,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 import type { InboxCommentReplyRecord, InboxListRow, InboxListSection } from "@plannotator/core/inbox-types";
+import { inboxStopNoticeId } from "@plannotator/shared/inbox/connection";
 import { startInboxServer, type InboxServer } from "./inbox";
 
 const roots: string[] = [];
@@ -198,11 +199,22 @@ test("on: with neither a body nor replies, or with what goes with a message, the
   expect(await replies(server, thread_id)).toEqual([]);
 });
 
+test("on, with Branch reviews on: a branch report goes with a message too, and is refused with replies alone", async () => {
+  const { project, dataDir } = world();
+  const server = await startInboxServer({ dataDir, persistentComments: true, codeReview: true, branchReviews: true });
+  servers.push(server);
+  const client = await agent(server);
+  const { thread_id } = await sentNow(server, client, project);
+  const result = await raw(client, alone([{ comment_id: "c-1", text: "Done." }], { branch: { name: "feat/stores" } }));
+  expect([result.isError, result.content[0]!.text.startsWith("validation_error: branch:")]).toEqual([true, true]);
+  expect(await replies(server, thread_id)).toEqual([]);
+});
+
 test("on: the comments name their thread; replies across two threads, or a reply_to of another thread, are refused", async () => {
   const { project, dataDir } = world();
   const server = await start(dataDir);
   const client = await agent(server);
-  const { thread_id, sendId } = await sentNow(server, client, project);
+  const { thread_id, message_id, sendId } = await sentNow(server, client, project);
   const other = (await call(client, "send_message", { project_path: project, thread: "other work", body: "Something else.", ...SESSION })).structured;
   expect((await post(server, `/api/inbox/messages/${other.message_id}/annotations`, { annotation: words("c-else", "Something", "Elsewhere.") })).status).toBe(200);
   expect((await post(server, `/api/inbox/threads/${other.thread_id}/comment-sends`, { mode: "now", comment_ids: ["c-else"], idempotency_key: "p-else" })).status).toBe(200);
@@ -212,8 +224,9 @@ test("on: the comments name their thread; replies across two threads, or a reply
   const elsewhere = await raw(client, alone([{ comment_id: "c-1", text: "Fine." }], { reply_to: other.message_id }));
   expect([elsewhere.isError, elsewhere.content[0]!.text.startsWith("validation_error: comment_replies[0].comment_id")]).toEqual([true, true]);
   expect(await replies(server, thread_id)).toEqual([]);
-  // The id a wake names (a comment send's) is a reply_to too.
+  // The id a wake names (a comment send's) is a reply_to too, and a stop notice's (its reply's).
   expect((await call(client, "send_message", alone([{ comment_id: "c-1", text: "Fine." }], { reply_to: sendId }))).structured.thread_id).toBe(thread_id);
+  expect((await call(client, "send_message", alone([{ comment_id: "c-2", text: "Fine." }], { reply_to: inboxStopNoticeId(message_id) }))).structured.thread_id).toBe(thread_id);
 });
 
 test("on: a retry under the same key answers the first call's replies; other replies, or a key a message has, are refused", async () => {
