@@ -51,6 +51,7 @@ import type { InboxAttachment, InboxListRow, InboxLiveSiteRef, InboxMessageWire 
 import { inboxAgentFilesOf, inboxCloudReadMessage } from "./inbox-agent-files";
 import { registerInboxGuideTools } from "./inbox-guides";
 import { commentSendReadText, commentSendReplyTarget } from "./inbox-comment-send-delivery";
+import type { SkillCatalogEntry } from "@plannotator/core/skill-references-render";
 import { inboxSendUploadPictures, type InboxSendUpload } from "./inbox-cloud-pictures";
 import { lastContactOf, noteSessionRead, staleThreadOf, staleThreadText } from "./inbox-session-reads";
 import { INBOX_BODY_CUT_BYTES, INBOX_THREAD_LINES, INBOX_THREAD_WINDOW, clip, inboxFullReadLines, shortTime, sizeText, windowedThread, windowedThreadText } from "./inbox-mcp-read";
@@ -418,6 +419,8 @@ export interface InboxMcpContext extends InboxSnoozeMcpContext, InboxScheduledMc
    * Absent: off.
    */
   codeReviewOn?: () => boolean;
+  /** The skills a comment send's text may name (inbox-skills.ts, which this module never imports: it reaches "bun"). Absent: none. */
+  commentSkillCatalog?: () => SkillCatalogEntry[];
   /**
    * The person's shared Inbox rules and reminder (config.json
    * `prompts.inbox.rules` / `prompts.inbox.reminder`, read on every
@@ -1608,7 +1611,7 @@ export function createInboxMcpServer(context: InboxMcpContext): McpServer {
     async (asked, ctx) =>
       guarded(async () => {
         // A comment send's id (a wake names the person's comments by it) reads its thread, what it carries first.
-        const sendText = context.persistentCommentsOn?.() ? commentSendReadText({ store, codeReviewOn: context.codeReviewOn, diagramsOn: context.chapterDiagramsOn }, asked.message_id, asked.agent_session?.trim() || null) : null;
+        const sendText = context.persistentCommentsOn?.() ? commentSendReadText({ store, skillCatalog: context.commentSkillCatalog ?? (() => []), diagramsOn: context.chapterDiagramsOn }, asked.message_id, asked.agent_session?.trim() || null) : null;
         const withSend = (text: string) => (sendText ? `${sendText}\n\n${text}` : text);
         const input = {
           ...asked,
