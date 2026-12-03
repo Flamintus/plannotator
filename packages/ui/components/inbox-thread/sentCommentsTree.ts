@@ -11,7 +11,7 @@
  * message's words each sub-thread goes under.
  *
  * A host that keeps no records of its own (the screens' review loop, any
- * client of the neutral thread view of `@plannotator/core/review-threads`)
+ * client of the neutral thread view of `@plannotator/core/review-loop-threads`)
  * builds the same props from that view alone, with its own drafts beside it
  * (`sentThreadsFromView`), so every web client draws the same boxes.
  */
