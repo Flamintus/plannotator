@@ -5207,18 +5207,26 @@ export async function startInboxServer(options: InboxServerOptions = {}): Promis
       // With sent comments on (experimental "persistent-comments"): this session's replies carry the comment sends that
       // ride them, and the sends waiting alone go as commands of their own (inbox-comment-send-delivery.ts).
       // The sessions this one stands in for (`continues`) too, each item worded for the session it waits for.
-      const wake = persistentCommentsOn() ? [...store.pendingWakeItemsFor(new Set([session, ...live.inheritedBy(session)]), { tags, together, sends: true })].flatMap(([as, list]) => list.map((one) => ({ one, as }))) : [];
+      // A send for two of them (to the session this one continues, tagging this one) goes once, as its recipient's: it
+      // leaves the tag's item, which goes by its oldest send left, or not at all with no message and no send left.
+      const standsFor = new Set([session, ...live.inheritedBy(session)]);
+      const wake = persistentCommentsOn()
+        ? [...store.pendingWakeItemsFor(standsFor, { tags, together, sends: true })].flatMap(([as, list]) =>
+            list.flatMap((one) => {
+              const sends = one.sends.filter((send) => send.to.session === as || !standsFor.has(send.to.session));
+              if (sends.length === one.sends.length) return [{ one, as }];
+              return one.message || sends.length > 0 ? [{ one: { ...one, sends, id: one.message ? one.id : sends[0]!.id }, as }] : [];
+            }),
+          )
+        : [];
       const ridingKey = (as: string, messageId: string) => `${as}\n${messageId}`;
-      // A send waiting alone for two of them (to the session this one continues, tagging this one) goes once, as its recipient's.
-      const alone = new Map<string, (typeof wake)[number]>();
-      for (const entry of wake) if (!entry.one.message && (!alone.has(entry.one.id) || entry.as === entry.one.sends[0]?.to.session)) alone.set(entry.one.id, entry);
       const riding = new Map(wake.flatMap(({ one, as }) => (one.message && one.sends.length > 0 ? [[ridingKey(as, one.message.id), one] as const] : [])));
       const list = [
         ...items.map((item) => {
           const rides = riding.get(ridingKey(item.as, item.message.id));
           return rides ? wakeCommand(rides, sendNow, item.as) : replyCommand(item.message, sendNow, item.as);
         }),
-        ...[...alone.values()].map(({ one, as }) => wakeCommand(one, sendNow, as)),
+        ...wake.filter(({ one }) => !one.message).map(({ one, as }) => wakeCommand(one, sendNow, as)),
         ...(tags ? farWakes.pendingFor(session).flatMap((wake) => (t3Thread && t3Wake.holds(session, farWakeItem(wake)) ? [] : [wake.command])) : [])];
       // Handed an item for the running turn: an older connection does not poll again until it goes in.
       if (body[INBOX_STEER_POLLS_POLL_FIELD] !== true && list.some((command) => command.now === true)) live.steerHanded(session);
