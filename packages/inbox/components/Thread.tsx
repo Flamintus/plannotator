@@ -4698,7 +4698,7 @@ export function ThreadPane({ inReviews = false, reviewView = null, onInReviews, 
     recipients: rcptBox,
     voice: { handle: voice, parts: replyVoiceParts },
     skills: { onOpen: openSkillsFromBox, noneHint: noSkillsHint, filter: skillFilter, commands: replyCommands },
-    // The Live mode guard (drafts waiting go now) sits where an error does, above Send's row.
+    // The Live mode guard (drafts waiting go now) sits where an error does, under the reply box.
     errorLine: lineError || liveModeGuard ? <>{lineError && errorLine}{liveModeGuard}</> : null, change: changeReply,
     // ⌘/Ctrl+Enter: with the choice open, the shortcut goes to it; else Send (the thread's own Send key never sees it).
     chord: () => {
