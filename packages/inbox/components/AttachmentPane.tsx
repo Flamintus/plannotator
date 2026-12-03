@@ -1412,7 +1412,7 @@ export const AttachmentPane = forwardRef<AttachmentPaneHandle, AttachmentPanePro
   });
   const { annotations, ownAnnotations, sentIds, withSentRound, withSentParts, reportUnanchored } = sentFile;
   // The button's earlier number leaves out a comment it already counts as a card (sent comments kept in view): no comment counted twice.
-  const earlierUncounted = useMemo(() => earlierReplies.reduce((sum, reply) => sum + reply.comments.filter((comment) => !annotations.some((card) => card.id === comment.id)).length, 0), [earlierReplies, annotations]);
+  const earlierUncounted = useMemo(() => { const cards = new Set(annotations.map((card) => card.id)); return earlierReplies.reduce((sum, reply) => sum + reply.comments.filter((comment) => !cards.has(comment.id)).length, 0); }, [earlierReplies, annotations]);
   // The document's blocks keep their identity across saves (the Viewer re-renders on a new array);
   // only code comments, which carry their own lines, derive blocks from the annotations.
   const documentBlocks = useMemo(() => (view && !isCode ? (source.textBlocks ?? attachmentBlocks)(kind, view.text, attachment.name) : []), [view, kind, isCode, attachment.name, source]);
