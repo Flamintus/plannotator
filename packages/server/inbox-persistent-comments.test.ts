@@ -89,8 +89,8 @@ test("off by default: a sent comment leaves the window, read_thread lists none, 
     const client = await agent(server);
     const { sent } = await roundOne(server, client, project);
 
-    const settings = (await (await fetch(`http://127.0.0.1:${server.port}/api/inbox/settings`)).json()) as { experimental: unknown };
-    expect(settings.experimental).toEqual({ decision_mode: { on: false, env: null }, persistent_comments: { on: false, env: null } });
+    const settings = (await (await fetch(`http://127.0.0.1:${server.port}/api/inbox/settings`)).json()) as { experimental: { persistent_comments: unknown } };
+    expect(settings.experimental.persistent_comments).toEqual({ on: false, env: null });
     const model = await files(server, sent.thread_id);
     expect(model.annotations).toEqual([]);
     expect(model.sent_comments).toBeUndefined();
@@ -256,7 +256,7 @@ test("Settings → Experimental turns it on and off at once, and keeps the other
   delete process.env.PLANNOTATOR_EXPERIMENTAL;
   try {
     mkdirSync(dataDir, { recursive: true });
-    writeFileSync(join(dataDir, "config.json"), JSON.stringify({ experimental: { decisionMode: true } }));
+    writeFileSync(join(dataDir, "config.json"), JSON.stringify({ experimental: { grid: true } }));
     const server = await start(dataDir);
     const client = await agent(server);
     const { sent } = await roundOne(server, client, project);
@@ -264,14 +264,14 @@ test("Settings → Experimental turns it on and off at once, and keeps the other
 
     const on = await post(server, "/api/inbox/settings", { experimental: { persistent_comments: true } });
     expect(on.status).toBe(200);
-    expect(((await on.json()) as { experimental: unknown }).experimental).toEqual({ decision_mode: { on: true, env: null }, persistent_comments: { on: true, env: null } });
-    expect(JSON.parse(readFileSync(join(dataDir, "config.json"), "utf8")).experimental).toEqual({ decisionMode: true, persistentComments: true });
+    expect(((await on.json()) as { experimental: unknown }).experimental).toMatchObject({ grid: { on: true, env: null }, persistent_comments: { on: true, env: null } });
+    expect(JSON.parse(readFileSync(join(dataDir, "config.json"), "utf8")).experimental).toEqual({ grid: true, persistentComments: true });
     // The comments the earlier Send carried come back into view.
     expect((await files(server, sent.thread_id)).sent_comments!.map((r) => r.id).sort()).toEqual(["c-file", "c-msg"]);
 
     expect((await post(server, "/api/inbox/settings", { experimental: { persistent_comments: false } })).status).toBe(200);
     expect((await files(server, sent.thread_id)).sent_comments).toBeUndefined();
-    expect((await post(server, "/api/inbox/settings", { experimental: { persistent_comments: true, decision_mode: true } })).status).toBe(422);
+    expect((await post(server, "/api/inbox/settings", { experimental: { persistent_comments: "yes" } })).status).toBe(422);
   } finally {
     if (before.data === undefined) delete process.env.PLANNOTATOR_DATA_DIR;
     else process.env.PLANNOTATOR_DATA_DIR = before.data;
@@ -286,22 +286,22 @@ test("PLANNOTATOR_EXPERIMENTAL decides over config.json, both ways, and Settings
   try {
     mkdirSync(dataDir, { recursive: true });
     writeFileSync(join(dataDir, "config.json"), JSON.stringify({ experimental: { persistentComments: true } }));
-    process.env.PLANNOTATOR_EXPERIMENTAL = "decision-mode, -persistent-comments";
+    process.env.PLANNOTATOR_EXPERIMENTAL = "grid, -persistent-comments";
     const server = await start(dataDir);
-    const experimental = async () => ((await (await fetch(`http://127.0.0.1:${server.port}/api/inbox/settings`)).json()) as { experimental: unknown }).experimental;
-    expect(await experimental()).toEqual({ decision_mode: { on: true, env: true }, persistent_comments: { on: false, env: false } });
+    const experimental = async () => ((await (await fetch(`http://127.0.0.1:${server.port}/api/inbox/settings`)).json()) as { experimental: { persistent_comments: unknown } }).experimental.persistent_comments;
+    expect(await experimental()).toEqual({ on: false, env: false });
     expect((await post(server, "/api/inbox/annotations/c-any/unanchored", { unanchored: true })).status).toBe(409);
     // Saved off in config.json, so "on" can come from the variable alone.
     writeFileSync(join(dataDir, "config.json"), JSON.stringify({ experimental: { persistentComments: false } }));
     process.env.PLANNOTATOR_EXPERIMENTAL = " Persistent-Comments ";
-    expect(await experimental()).toEqual({ decision_mode: { on: false, env: null }, persistent_comments: { on: true, env: true } });
+    expect(await experimental()).toEqual({ on: true, env: true });
     expect((await post(server, "/api/inbox/annotations/c-any/unanchored", { unanchored: true })).status).toBe(404);
     // While the variable decides, the switch is locked: a save is refused and writes nothing.
     const config = readFileSync(join(dataDir, "config.json"), "utf8");
     const locked = await post(server, "/api/inbox/settings", { experimental: { persistent_comments: false } });
     expect([locked.status, ((await locked.json()) as { code: string }).code]).toEqual([409, "experimental_env_decides"]);
     expect(readFileSync(join(dataDir, "config.json"), "utf8")).toBe(config);
-    expect(await experimental()).toEqual({ decision_mode: { on: false, env: null }, persistent_comments: { on: true, env: true } });
+    expect(await experimental()).toEqual({ on: true, env: true });
   } finally {
     if (before.data === undefined) delete process.env.PLANNOTATOR_DATA_DIR;
     else process.env.PLANNOTATOR_DATA_DIR = before.data;

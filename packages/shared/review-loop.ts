@@ -67,7 +67,7 @@ import {
   type ReviewCommentInput,
   type ReviewTarget,
 } from "./review-journal";
-import type { ReviewAgent, ReviewReplyHow, ReviewSend, ReviewSendMode } from "@plannotator/core/review-threads";
+import type { ReviewAgent, ReviewReplyHow, ReviewSend, ReviewSendMode } from "@plannotator/core/review-loop-threads";
 
 export const REVIEW_THREADS_PATH = "/api/threads";
 export const REVIEW_THREADS_SEND_PATH = "/api/threads/send";

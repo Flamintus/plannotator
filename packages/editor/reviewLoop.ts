@@ -19,7 +19,7 @@
  */
 import type { ReviewThreadsState } from '@plannotator/core/external-annotation';
 import { passageOffset } from '@plannotator/ui/utils/passageSelection';
-import type { ReviewAnchor, ReviewReplyNode, ReviewThreadNode, ReviewThreadView } from '@plannotator/core/review-threads';
+import type { ReviewAnchor, ReviewReplyNode, ReviewThreadNode, ReviewThreadView } from '@plannotator/core/review-loop-threads';
 import { AnnotationType, type Annotation } from '@plannotator/ui/types';
 import { PASSAGE_ANNOTATION_PREFIX } from '@plannotator/ui/utils/annotationOwnsHighlight';
 import type { PassageMark } from '@plannotator/ui/utils/passageSelection';

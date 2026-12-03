@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { cleanWindowRecord, debugPageId, debugRoute, isDebugRequestId, resolveInboxDebug } from './debug-log';
+import { cleanWindowRecord, debugPageId, debugRoute, isDebugRequestId, pullCloseFields, pullKeyForLog, resolveInboxDebug } from './debug-log';
 import { inboxId } from '@plannotator/core/inbox-types';
 
 const MSG = 'msg_01J9Z3V5K8Q2W4E6R7T8Y9M0NP';
@@ -15,6 +15,23 @@ describe('what may enter the debug log', () => {
     expect(debugRoute('/api/inbox/ref?url=https%3A%2F%2Fexample.com%2Fprivate')).toBe('/api/inbox/ref');
     expect(debugRoute('/api/inbox/embeds/salary-review.pdf')).toBe('/api/inbox/embeds/*');
     expect(debugRoute('/api/inbox/agents/Secret%20Project')).toBe('/api/inbox/agents/*');
+  });
+
+  test("the board's close and reopen show as themselves, here and on another machine, not as `*/*`", () => {
+    expect(debugRoute('/api/inbox/pulls/close')).toBe('/api/inbox/pulls/close');
+    expect(debugRoute('/api/inbox/pulls/reopen')).toBe('/api/inbox/pulls/reopen');
+    const machine = inboxId('ibx');
+    expect(debugRoute(`/api/inbox/m/${machine}/pulls/close`)).toBe(`/api/inbox/m/${machine}/pulls/close`);
+  });
+
+  test("a close's debug line says what and how it ended, never which PR; the kept line's key is the key or `*`", () => {
+    expect(pullCloseFields('close', 200, undefined, 'local', 'window')).toEqual({ act: 'close', ok: true, status: 200, via: 'local', by: 'window' });
+    expect(pullCloseFields('reopen', 409, 'reopen_not_closed_here', 'tailnet', 'machine')).toEqual({ act: 'reopen', ok: false, status: 409, code: 'reopen_not_closed_here', via: 'tailnet', by: 'machine' });
+    expect(pullCloseFields('close', 0, 'threw', 'local', 'window')).toMatchObject({ ok: false, status: 0, code: 'threw' });
+    expect(pullCloseFields('close', 404, 'something typed', 'local', 'window')).toMatchObject({ code: 'other' });
+    expect(Object.keys(pullCloseFields('close', 200, undefined, 'local', 'window'))).not.toContain('key');
+    expect(pullKeyForLog('gitlab.example.com/group/sub/api!12')).toBe('gitlab.example.com/group/sub/api!12');
+    expect(pullKeyForLog('Fix the salary review page')).toBe('*');
   });
 
   test('every id the Inbox really makes survives in a route', () => {
@@ -54,6 +71,16 @@ describe('what may enter the debug log', () => {
     expect(cleanWindowRecord({ t: 1, ev: 'req_fail', error: 'TypeError', protocol: 'h2', thread: MSG, id: REQUEST })).toEqual({ t: 1, side: 'window', ev: 'req_fail', error: 'TypeError', protocol: 'h2', thread: MSG, id: REQUEST });
     // A thread is a message id, and only that.
     expect(cleanWindowRecord({ t: 1, ev: 'send_press', thread: 'a-0123abcd-2' })).toEqual({ t: 1, side: 'window', ev: 'send_press' });
+  });
+
+  test("a crash breadcrumb keeps the dead page's id, the ids it had open and its memory in MB; words are dropped", () => {
+    const FILE = 'att_01J9Z3V5K8Q2W4E6R7T8Y9M0NP';
+    const gone = { t: 1, ev: 'renderer_gone', last_page: PAGE, ms: 4200, thread: MSG, file: FILE, view: 'full', heap: 912, imgs: 190, discarded: false };
+    expect(cleanWindowRecord(gone)).toEqual({ ...gone, side: 'window' });
+    expect(cleanWindowRecord({ t: 1, ev: 'mem', heap: 455.4, heap_limit: 4295, imgs: 190, nodes: 19499 })).toEqual({ t: 1, side: 'window', ev: 'mem', heap: 455, heap_limit: 4295, imgs: 190, nodes: 19499 });
+    expect(cleanWindowRecord({ t: 1, ev: 'slow_ui', what: 'record-refresh', ms: 208, heap: 600 })).toEqual({ t: 1, side: 'window', ev: 'slow_ui', what: 'record-refresh', ms: 208, heap: 600 });
+    const words = { last_page: 'pmy-private-note', file: 'design/salaries.md', view: 'the layoffs', heap: 'big', imgs: -1, nodes: 'many', discarded: 'yes' };
+    expect(cleanWindowRecord({ t: 1, ev: 'renderer_gone', ...words })).toEqual({ t: 1, side: 'window', ev: 'renderer_gone' });
   });
 
   test('voice lines keep their fixed words and timings; dictated words, a transcript or a free value are dropped', () => {

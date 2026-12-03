@@ -25,8 +25,10 @@ import { INBOX_BRIDGE_POLL_PATH, parseInboxBridgeCommands } from "@plannotator/s
 import { INBOX_AGENT_NAME, INBOX_HOST } from "../hooks/mod/inbox";
 import { OPENCODE_INBOX_AGENT_NAME, OPENCODE_INBOX_HOST } from "../../opencode-plugin/inbox";
 import { DSH_INBOX_AGENT_NAME, DSH_INBOX_HOST } from "../../dsh-plugin/inbox";
-import { detachedInboxEnv } from "./inbox-command";
+import { CLINE_INBOX_AGENT_NAME, CLINE_INBOX_HOST } from "../../cline-plugin/inbox";
+import { detachedInboxEnv, inboxThreadRef } from "./inbox-command";
 import { fillInboxToolArguments, inboxCallHostSession, inboxHostSessionFromEnv, inboxQwenShimContext, INBOX_SESSION_HOST_NAMES, runInboxMcpShim } from "./inbox-mcp-shim";
+import { stubbedAgentClis } from "../../../tests/helpers/agent-cli-guard";
 import { removeStubbedHtml, stubHookDistHtml } from "../../../tests/helpers/hook-dist-stub";
 import { type InboxEntry, inboxEntryOf, mustSignalInbox, signalProvenInbox, stopProvenInboxes } from "../../../tests/helpers/inbox-process";
 
@@ -49,6 +51,8 @@ afterEach(async () => {
   await stopProvenInboxes(started.splice(0), { signal: "SIGKILL" });
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
+// After the cleanup hooks: a stub's failure stops the hooks registered behind it.
+const agents = stubbedAgentClis();
 
 /** Remember the Inbox the sandbox's registry names now, for the teardown. */
 function track(box: Sandbox): void {
@@ -80,9 +84,10 @@ function sandbox(): Sandbox {
     dataDir,
     browserMarker,
     env: {
-      PATH: process.env.PATH ?? "/usr/bin:/bin",
+      ...agents.env,
       HOME: home,
       TMPDIR: tmpdir(),
+      PLANNOTATOR_RELAY_URL: "http://127.0.0.1:9",
       PLANNOTATOR_DATA_DIR: dataDir,
       // Both are ignored by the Inbox: local only, never 19432.
       PLANNOTATOR_REMOTE: "1",
@@ -272,7 +277,8 @@ describe("plannotator inbox mcp (the stdio shim)", () => {
     expect((await inboxStatus(box.dataDir)).state).toBe("running");
     expect(existsSync(box.browserMarker)).toBe(false);
 
-    expect((await client.listTools()).tools.map((t) => t.name).sort()).toEqual([...INBOX_DEFAULT_SERVED_TOOLS].sort());
+    // The CLI's Inbox also serves the guide tool (inbox-command.ts hands it the --help text).
+    expect((await client.listTools()).tools.map((t) => t.name).sort()).toEqual([...INBOX_DEFAULT_SERVED_TOOLS, "inbox_help"].sort());
     const sent = (
       await client.callTool({
         name: "send_message",
@@ -412,6 +418,18 @@ describe("plannotator inbox mcp inside an agent Ask AI started (PLANNOTATOR_ASK_
     expect(fromPerson.PLANNOTATOR_INBOX_TOOL).toBe("0");
     expect(fromPerson.PLANNOTATOR_AGENT_TOOL).toBe("1");
   });
+
+  test("an Inbox started from a Rex pane does not keep that pane: its background agents would report it as theirs", () => {
+    const pane = { REX_SESSION: "session:11111111-2222-4333-8444-555555555555", REX_BLOCK: "block:11111111-2222-4333-8444-666666666666", REX_SERVER: "/tmp/rex.sock", REX_BIN_DIR: "/Applications/Rex.app/Contents/Resources/bin", TERM_PROGRAM: "rex" };
+    const detached = detachedInboxEnv({ PATH: "/bin", ...pane }, "/data");
+    expect(Object.keys(detached).filter((name) => name.startsWith("REX_") || name === "TERM_PROGRAM")).toEqual([]);
+    expect(detached.PATH).toBe("/bin");
+    // Which Rex server is this computer's stays known, under the Inbox's own name (a socket here; never another computer's address).
+    expect(detached.PLANNOTATOR_INBOX_REX_SERVER).toBe("/tmp/rex.sock");
+    expect(detachedInboxEnv({ PATH: "/bin", REX_SERVER: "https://build.example.ts.net" }, "/data").PLANNOTATOR_INBOX_REX_SERVER).toBeUndefined();
+    // As Rex writes it in a tab on a Mac (a percent-encoded URL): kept as the path it names.
+    expect(detachedInboxEnv({ PATH: "/bin", REX_SERVER: "unix:///Users/ada/Library/Application%20Support/rex/server.sock" }, "/data").PLANNOTATOR_INBOX_REX_SERVER).toBe("/Users/ada/Library/Application Support/rex/server.sock");
+  });
 });
 
 describe("plannotator inbox mcp inside an agent session", () => {
@@ -436,6 +454,7 @@ describe("plannotator inbox mcp inside an agent session", () => {
     expect(INBOX_SESSION_HOST_NAMES[INBOX_HOST]).toBe(INBOX_AGENT_NAME);
     expect(INBOX_SESSION_HOST_NAMES[OPENCODE_INBOX_HOST]).toBe(OPENCODE_INBOX_AGENT_NAME);
     expect(INBOX_SESSION_HOST_NAMES[DSH_INBOX_HOST]).toBe(DSH_INBOX_AGENT_NAME);
+    expect(INBOX_SESSION_HOST_NAMES[CLINE_INBOX_HOST]).toBe(CLINE_INBOX_AGENT_NAME);
     // Pi's constants, read from source: apps/pi-extension/inbox.ts imports its generated/ folder, which exists only after vendor.sh.
     const piSource = readFileSync(resolve(import.meta.dir, "../../pi-extension/inbox.ts"), "utf8");
     const piHost = /export const PI_INBOX_HOST = "([^"]+)";/.exec(piSource)?.[1];
@@ -443,14 +462,17 @@ describe("plannotator inbox mcp inside an agent session", () => {
     expect(piHost).toBe("pi");
     expect(piName).toBeDefined();
     expect(INBOX_SESSION_HOST_NAMES[piHost!]).toBe(piName!);
-    // Codex, Qwen Code and T3 Code have no plannotator_inbox tool: the Inbox wakes them itself (`codex queue`, Qwen's
-    // cross-session messaging, T3's MCP API), and the shim sends as their session.
-    expect(Object.keys(INBOX_SESSION_HOST_NAMES).sort()).toEqual(["claude-code", "codex", "dsh", "opencode", "pi", "qwen", "t3"]);
+    // Codex, Qwen Code, T3 Code and Antigravity have no plannotator_inbox tool: the Inbox wakes them itself (`codex queue`,
+    // Qwen's cross-session messaging, T3's MCP API, Antigravity's agentapi), and the shim sends as their session.
+    expect(Object.keys(INBOX_SESSION_HOST_NAMES).sort()).toEqual(["antigravity", "claude-code", "cline", "codex", "dsh", "hermes", "openclaw", "opencode", "pi", "qwen", "t3"]);
     expect(INBOX_SESSION_HOST_NAMES.codex).toBe("Codex");
     expect(INBOX_SESSION_HOST_NAMES.qwen).toBe("Qwen Code");
     // A Qwen session in the tag is a Qwen session id, never anything else.
     expect(inboxHostSessionFromEnv({ PLANNOTATOR_SESSION_TAG: "qwen:8e016be8-5b48-4c13-ad22-1f5326ae64ac" })).toEqual({ host: "qwen", session: "8e016be8-5b48-4c13-ad22-1f5326ae64ac", name: "Qwen Code" });
     expect(inboxHostSessionFromEnv({ PLANNOTATOR_SESSION_TAG: "qwen:ses_01ABC" })).toBeNull();
+    // An Antigravity conversation in the tag is a conversation id (a UUID).
+    expect(inboxHostSessionFromEnv({ PLANNOTATOR_SESSION_TAG: "antigravity:5067117f-74f6-4709-91b3-bb4283355316" })).toEqual({ host: "antigravity", session: "5067117f-74f6-4709-91b3-bb4283355316", name: "Antigravity" });
+    expect(inboxHostSessionFromEnv({ PLANNOTATOR_SESSION_TAG: "antigravity:ses_01ABC" })).toBeNull();
   });
 
   test("the session tag is read strictly; anything malformed is ignored", () => {
@@ -602,8 +624,8 @@ describe("plannotator inbox mcp inside an agent session", () => {
     };
     expect(await author(registry.port, sent.thread_id, 0)).toEqual({ kind: "agent", host: "claude-code", session: CLAUDE_SESSION, name: "Claude Code" });
 
-    // The mod's plannotator_inbox tool fills exactly these (apps/hook/hooks/mod/inbox.ts): its message joins the
-    // same default thread with a byte-identical author, so the store reads both as one session.
+    // The mod's plannotator_inbox tool fills exactly these (apps/hook/hooks/mod/inbox.ts): its reply has a
+    // byte-identical author, so the store reads both as one session.
     const viaTool = await fetch(`http://127.0.0.1:${registry.port}/mcp`, {
       method: "POST",
       headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream" },
@@ -613,16 +635,16 @@ describe("plannotator inbox mcp inside an agent session", () => {
         method: "tools/call",
         params: {
           name: "send_message",
-          arguments: { body: "From the tool.", project_path: project, agent_session: CLAUDE_SESSION, agent_host: INBOX_HOST, agent_name: INBOX_AGENT_NAME },
+          arguments: { body: "From the tool.", reply_to: sent.message_id, project_path: project, agent_session: CLAUDE_SESSION, agent_host: INBOX_HOST, agent_name: INBOX_AGENT_NAME },
         },
       }),
     });
     expect(viaTool.status).toBe(200);
     expect(await viaTool.text()).toContain(sent.thread_id);
 
-    // A second process with the same tag (another command of the same session) joins the same thread.
+    // A second process with the same tag (another command of the same session) writes as the same session.
     const second = await shim(box, join(project, "worker"), tag);
-    const again = (await second.callTool({ name: "send_message", arguments: { body: "And the migration?", idempotency_key: "tag-2" } })).structuredContent as {
+    const again = (await second.callTool({ name: "send_message", arguments: { body: "And the migration?", reply_to: sent.message_id, idempotency_key: "tag-2" } })).structuredContent as {
       message_id: string;
       thread_id: string;
     };
@@ -1029,6 +1051,90 @@ describe("plannotator inbox --open (the /plannotator-inbox commands)", () => {
     expect(readInboxRegistry(box.dataDir)).toBeNull();
     expect(existsSync(box.browserMarker)).toBe(false);
   }, 30_000);
+});
+
+describe("plannotator inbox --open <thread> (issue #2506)", () => {
+  test("takes a thread or message id, or a link with #thread=; nothing else", () => {
+    expect(inboxThreadRef("msg_abc-123")).toBe("msg_abc-123");
+    expect(inboxThreadRef("http://localhost:4111/#thread=msg_abc")).toBe("msg_abc");
+    expect(inboxThreadRef("http://localhost:4111/#thread=msg_abc&msg=msg_def")).toBe("msg_abc");
+    expect(inboxThreadRef("#thread=msg_abc")).toBe("msg_abc");
+    expect(inboxThreadRef("http://localhost:4111/#settings")).toBeNull();
+    expect(inboxThreadRef("not a thread")).toBeNull();
+    expect(inboxThreadRef("")).toBeNull();
+  });
+
+  test("with no window open, opens one at the thread; with one open, that window shows it and no tab opens; an unknown thread fails", async () => {
+    const box = sandbox();
+    const registry = (await background(box)).registry!;
+    const project = gitProject(box);
+    const sent = Bun.spawnSync([process.execPath, "run", entry, "inbox", "call", "send_message", '{"body":"Built.","subject":"Ledger"}'], {
+      cwd: project,
+      env: { ...box.env, PLANNOTATOR_SESSION_TAG: "claude-code:ses_open" },
+    });
+    const { thread_id: thread, message_id: message } = JSON.parse(sent.stdout.toString()) as { thread_id: string; message_id: string };
+    const threadUrl = `${registry.url}#thread=${thread}`;
+
+    // No window open: a new one opens at the thread, as bare --open does today.
+    const none = await cli(box, ["inbox", "--open", thread]);
+    expect(none.code).toBe(0);
+    expect(none.stdout).toBe(`${threadUrl}\n`);
+    expect(await browserOpened(box)).toBe(threadUrl);
+    rmSync(box.browserMarker);
+
+    // A window open on this computer (its event stream, focused): it hears the thread, and no tab opens.
+    const controller = new AbortController();
+    cleanups.push(() => controller.abort());
+    let heard = "";
+    const held: Response[] = [];
+    void fetch(`http://127.0.0.1:${registry.port}/api/inbox/events?cursor=0&window=w-open-test-1&permission=default`, { signal: controller.signal })
+      .then(async (res) => {
+        held.push(res);
+        const reader = res.body!.getReader();
+        for (;;) {
+          const { value, done } = await reader.read();
+          if (done) return;
+          heard += new TextDecoder().decode(value);
+        }
+      })
+      .catch(() => {});
+    const deadline = Date.now() + 5_000;
+    while (!heard.includes("event: hello") && Date.now() < deadline) await Bun.sleep(20);
+    await fetch(`http://127.0.0.1:${registry.port}/api/inbox/window`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ window: "w-open-test-1", permission: "default", used: true }),
+    });
+    const shown = await cli(box, ["inbox", "--open", threadUrl]);
+    expect(shown.code).toBe(0);
+    expect(shown.stdout).toBe(`${threadUrl}\n`);
+    const until = Date.now() + 3_000;
+    while (!heard.includes("event: show") && Date.now() < until) await Bun.sleep(20);
+    expect(heard).toContain(`event: show\ndata: ${JSON.stringify({ thread_id: thread, window: "w-open-test-1" })}`);
+    // The message id names the same thread.
+    expect((await cli(box, ["inbox", "--open", message])).stdout).toBe(`${threadUrl}\n`);
+    await Bun.sleep(300);
+    expect(existsSync(box.browserMarker)).toBe(false);
+
+    // An unknown thread: exit 1, said on stderr, nothing opened.
+    const unknown = await cli(box, ["inbox", "--open", "msg_nothere"]);
+    expect(unknown.code).toBe(1);
+    expect(unknown.stdout).toBe("");
+    expect(unknown.stderr).toContain("msg_nothere");
+    await Bun.sleep(300);
+    expect(existsSync(box.browserMarker)).toBe(false);
+    expect(held.length).toBe(1);
+  }, 60_000);
+
+  test("words that are not a thread (what /plannotator-inbox passes on) open the Inbox as bare --open does", async () => {
+    const box = sandbox();
+    const result = await cli(box, ["inbox", "--open", "offline", "then", "tidy"]);
+    track(box);
+    expect(result.code).toBe(0);
+    const registry = readInboxRegistry(box.dataDir)!;
+    expect(result.stdout).toBe(`${registry.url}\n`);
+    expect(await browserOpened(box)).toBe(registry.url);
+  }, 60_000);
 });
 
 describe("uninstall --purge and the Inbox", () => {

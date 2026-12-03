@@ -37,8 +37,16 @@ interface CompletionOverlayProps {
    * Optional destinations shown under the subtitle as ordinary links (opened
    * in a new tab by a real click, so no popup blocker applies) — e.g. the PR
    * a platform review was just posted to. Omitted or empty renders nothing.
+   * `sameTab` opens the link in this tab instead (a shared plan's way back to
+   * the issue its bot posted it on).
    */
-  links?: ReadonlyArray<{ href: string; label: string }>;
+  links?: ReadonlyArray<{ href: string; label: string; sameTab?: boolean }>;
+  /**
+   * Optional content in place under the done message (Plannotator's "Star the repo" card, `useStarAskDoneScreen`).
+   * With it, the done block moves to the top of the screen (480 px wide) to make room, and the screen scrolls. Omitted
+   * or null: the done screen is exactly as before.
+   */
+  footer?: ReactNode;
   /**
    * The page stays under the message, as crit's review dialog does (the
    * review loop, #1116): the message is a card over the page, and a press
@@ -98,10 +106,11 @@ function OverPage({ state, onDismiss, dismissLabel = 'Back to the page', childre
   );
 }
 
-export function CompletionOverlay({ submitted, title, subtitle, agentLabel, links, onDismiss, dismissLabel }: CompletionOverlayProps) {
+export function CompletionOverlay({ submitted, title, subtitle, agentLabel, links, footer, onDismiss, dismissLabel }: CompletionOverlayProps) {
   const { state, enableAndStart } = useAutoClose(!!submitted);
 
   if (!submitted) return null;
+  const hasFooter = footer !== undefined && footer !== null && footer !== false;
 
   if (onDismiss) {
     return (
@@ -120,8 +129,13 @@ export function CompletionOverlay({ submitted, title, subtitle, agentLabel, link
   }
 
   return (
-    <div className="fixed inset-0 z-[100] bg-background flex items-center justify-center" data-completion-state={submitted}>
-      <div className="text-center space-y-6 max-w-md px-8">
+    <div
+      className={hasFooter
+        ? 'fixed inset-0 z-[100] bg-background flex items-start justify-center overflow-y-auto pt-10 pb-8 sm:pt-[72px] sm:pb-12'
+        : 'fixed inset-0 z-[100] bg-background flex items-center justify-center'}
+      data-completion-state={submitted}
+    >
+      <div className={hasFooter ? 'text-center space-y-6 w-full max-w-[480px] px-8' : 'text-center space-y-6 max-w-md px-8'}>
         <CompletionBody
           submitted={submitted}
           title={title}
@@ -131,6 +145,7 @@ export function CompletionOverlay({ submitted, title, subtitle, agentLabel, link
           state={state}
           enableAndStart={enableAndStart}
         />
+        {hasFooter && footer}
       </div>
     </div>
   );
@@ -145,7 +160,7 @@ function CompletionBody({
   links,
   state,
   enableAndStart,
-}: Omit<CompletionOverlayProps, 'onDismiss' | 'submitted' | 'dismissLabel'> & {
+}: Omit<CompletionOverlayProps, 'onDismiss' | 'submitted' | 'dismissLabel' | 'footer'> & {
   submitted: NonNullable<Exclude<CompletionOverlayProps['submitted'], false>>;
   state: ReturnType<typeof useAutoClose>['state'];
   enableAndStart: () => void;
@@ -159,7 +174,7 @@ function CompletionBody({
           className={`mx-auto w-16 h-16 rounded-full flex items-center justify-center ${
             isApproved ? 'bg-success/20 text-success'
             : isDone ? 'bg-muted text-muted-foreground'
-            : 'bg-accent/20 text-accent'
+            : 'bg-accent/20 text-accent-text'
           }`}
         >
           {isApproved || isDone ? <CheckIcon /> : <ChatBubbleIcon />}
@@ -174,7 +189,7 @@ function CompletionBody({
                 <a
                   key={link.href}
                   href={link.href}
-                  target="_blank"
+                  target={link.sameTab ? undefined : '_blank'}
                   rel="noopener noreferrer"
                   data-completion-link
                   className="text-sm font-medium text-primary underline-offset-4 hover:underline break-all"

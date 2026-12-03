@@ -41,16 +41,15 @@
 
 import {
   inboxCommentDraftIsLive,
-  inboxCommentSendAddress,
   inboxCommentSendRoutes,
   inboxLiveCommentThreads,
   inboxOpenCommentsToName,
-  inboxWordsMessage,
   isInboxCommentSendable,
   type InboxCommentSend,
   type InboxCommentSendMode,
 } from "@plannotator/core/inbox-comment-sends";
 import { inboxCommentRoundNow, inboxCommentRounds, inboxCommentThreads } from "@plannotator/core/inbox-comment-threads";
+import { inboxWordsMessage, inboxWordsRecipient } from "@plannotator/core/inbox-types";
 import type { InboxAnnotationRecord, InboxMessage, InboxTag } from "@plannotator/core/inbox-types";
 import { checkServerSession, INBOX_SERVER_SESSION_MISMATCH_ERROR, serverSessionMismatchBody } from "@plannotator/core/server-session";
 import { InboxError } from "@plannotator/shared/inbox/schema";
@@ -114,9 +113,10 @@ export function sendComments(context: InboxCommentSendsContext, threadId: string
   }
   const messages = store.thread(threadId)?.messages ?? [];
   const byId = new Map(messages.map((message) => [message.id, message]));
-  const wordsAt = inboxWordsMessage(messages);
+  // Upstream's rule for where the words go (core inbox-words-target.ts), with no draft answering a message itself: a press sends comments alone.
+  const wordsAt = inboxWordsMessage(messages, () => false);
   // Where the words go: the reply the press goes with, else the message the words answer.
-  const wordsTo = givenTo ?? (wordsAt ? inboxCommentSendAddress(wordsAt) : null);
+  const wordsTo = givenTo ?? (wordsAt ? inboxWordsRecipient(wordsAt) : null);
   if (mode === "round" && wordsAt && !store.messageAnswerable(wordsAt.id)) throw new InboxError("thread_resolved", "This thread is resolved; reopen it to send.");
   const groups = inboxCommentSendRoutes(drafts, (id) => byId.get(id), wordsTo);
   const sent = store.sentAnnotations(threadId);

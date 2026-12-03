@@ -17,6 +17,7 @@ import React, { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import type { Annotation } from '../../types';
 import type { QuickLabel } from '../../utils/quickLabels';
+import { expectFocusWithin } from '../../../../tests/helpers/focus';
 
 const hasDom = typeof document !== 'undefined';
 // Settings, the Viewer and web-highlighter read the DOM at module scope; load
@@ -141,7 +142,7 @@ describe.if(hasDom)('Settings → Labels: reorder and editable emoji (#1736)', (
     expect(moved.querySelector<HTMLInputElement>('[data-quick-label-emoji]')!.value).toBe(verify.emoji);
     // At the top the up button is disabled; focus stays on this row's controls.
     expect(moved.querySelector<HTMLButtonElement>('[data-quick-label-move="up"]')!.disabled).toBe(true);
-    expect(moved.contains(document.activeElement)).toBe(true);
+    expectFocusWithin(moved, "the moved label's row");
     await unmount();
 
     expect(await labelForAltDigit(1)).toEqual(verify);
@@ -241,6 +242,17 @@ describe.if(hasDom)('Settings → Labels: reorder and editable emoji (#1736)', (
     expect(saved[1]!.emoji).toBe('🔍');
     expect(saved[2]!.text).toBe('Missing overview');
     expect(saved[2]!.tip).toBe(labelsModule!.DEFAULT_QUICK_LABELS[1]!.tip!);
+  });
+
+  test('any number of labels: past twelve, + Add label still adds one, and it is saved', async () => {
+    labelsModule!.saveQuickLabels(Array.from({ length: 14 }, (_, i) => ({ id: `l${i}`, emoji: '🧪', text: `Label ${i + 1}`, color: 'blue' as const })));
+    await openLabelsTab();
+    expect(rows()).toHaveLength(14);
+    const add = Array.from(document.querySelectorAll<HTMLButtonElement>('button')).find((b) => b.textContent?.trim() === '+ Add label');
+    expect(add).toBeDefined();
+    await click(add!);
+    expect(rows()).toHaveLength(15);
+    expect(labelsModule!.getQuickLabels()).toHaveLength(15);
   });
 
   test('labels with the same text render as distinct rows without key collisions', async () => {

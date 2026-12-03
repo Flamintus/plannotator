@@ -22,7 +22,7 @@
 import type { InboxCommentSendStatus } from '@plannotator/core/inbox-comment-sends';
 import { findPassage, type TextPassage } from '@plannotator/core/passage';
 import type { InboxAnnotationRecord } from '@plannotator/core/inbox-types';
-import type { ReviewThreadNode, ReviewThreadView } from '@plannotator/core/review-threads';
+import type { ReviewThreadNode, ReviewThreadView } from '@plannotator/core/review-loop-threads';
 import { AnnotationType } from '../../types';
 import type { PassageMark } from '../../utils/passageSelection';
 

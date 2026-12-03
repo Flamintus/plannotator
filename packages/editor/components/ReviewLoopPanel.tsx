@@ -36,7 +36,7 @@
  */
 import React, { useCallback, useMemo } from 'react';
 import type { TextPassage } from '@plannotator/core/passage';
-import type { ReviewThreadNode, ReviewReplyNode } from '@plannotator/core/review-threads';
+import type { ReviewThreadNode, ReviewReplyNode } from '@plannotator/core/review-loop-threads';
 import { SentListLine } from '@plannotator/ui/components/inbox-thread/CommentListMeta';
 import { SentCardChips, sentThreadSlots, useSentThreadsView } from '@plannotator/ui/components/inbox-thread/SentThreads';
 import type { PassageToolbarOptions } from '@plannotator/ui/components/PassageToolbar';
