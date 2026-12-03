@@ -1178,9 +1178,12 @@ side: "The review loop on the screens" in `server-and-storage.md`):
 - A decision whose record says `reopenable: true` (an `annotate` or `last`
   review ended under the loop, whose server stays up so its tab may reopen
   it) is delivered as any other, but the launch is kept: marked `ended`
-  (stored) before the claim, so its bridge goes on polling while the turn
-  waits for Claude, then `rearmArgv` removes `result.json` and the
-  `settled/` claim, so the review's next decision is claimed afresh. An
+  (stored) before the claim, and its record moved under the claim
+  (`takeResultArgv`: `settled/result.json`), so its bridge goes on polling
+  while the turn waits for Claude (a reopen meanwhile included: `keptWatched`)
+  and a next decision the CLI writes to `result.json` meanwhile stays; then
+  `rearmArgv` removes the `settled/` claim with the record taken under it, so
+  the review's next decision is claimed afresh. An
   ended launch is out of `list` and the status line. A send of mode
   `reopen` (the person reopened it) becomes one line headed "Reopened"
   (`PLANNOTATOR_OUTCOME_REOPENED`, no plan step) and opens the launch again;

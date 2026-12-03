@@ -65,8 +65,11 @@ async function world() {
   };
   const delivered = (session: string, command: InboxReplyCommand) =>
     bridge(INBOX_BRIDGE_EVENT_PATH, { session, host: "claude-code", type: "delivered", id: command.id, ...(command.comments ? { sends: command.comments.sends } : {}) });
-  const annotation = { id: "c-1", blockId: "block-1", startOffset: 0, endOffset: 18, type: "COMMENT", text: "One store first.", originalText: "all stores at once", createdA: 1 };
-  expect((await fetch(`${base}/api/inbox/messages/${asked.message_id}/annotations`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ annotation }) })).status).toBe(200);
+  const comment = async (id: string, mentions?: string[]) => {
+    const annotation = { id, blockId: "block-1", startOffset: 0, endOffset: 18, type: "COMMENT", text: "One store first.", originalText: "all stores at once", createdA: 1, ...(mentions ? { mentions } : {}) };
+    expect((await fetch(`${base}/api/inbox/messages/${asked.message_id}/annotations`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ annotation }) })).status).toBe(200);
+  };
+  await comment("c-1");
   const press = async (body: Record<string, unknown>) => {
     const response = await fetch(`${base}/api/inbox/threads/${asked.thread_id}/comment-sends`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ idempotency_key: "k-1", ...body }) });
     expect(response.status).toBe(200);
@@ -75,7 +78,7 @@ async function world() {
   // ses-old polled once, then went quiet past its grace: ses-new continues it.
   expect(await poll("ses-old")).toEqual([]);
   now += INBOX_ASKER_RESTART_GRACE_MS + INBOX_SESSION_LIVE_MS + 1;
-  return { server, poll, delivered, press };
+  return { server, poll, delivered, press, comment };
 }
 
 test("a Finish round with words: the session that continues the recipient gets the comments with the words, and delivered settles them", async () => {
@@ -98,5 +101,20 @@ test("a send waiting alone goes to the session that continues its recipient, and
   expect(commands.map((command) => command.id)).toEqual([send!.id]);
   expect((await delivered("ses-new", commands[0]!)).status).toBe(200);
   expect(server.store.commentSend(send!.id)!.delivery).toMatchObject({ state: "delivered", session: "ses-old" });
+  expect(await poll("ses-new", ["ses-old"])).toEqual([]);
+});
+
+test("a send to the session continued that tags the one continuing it goes once, as its recipient's, and delivered settles both", async () => {
+  const { server, poll, delivered, press, comment } = await world();
+  // ses-new polls (live, taking tags), then the person tags it on a comment of ses-old's message.
+  expect(await poll("ses-new", ["ses-old"])).toEqual([]);
+  await comment("c-2", ["ses-new"]);
+  const [send] = await press({ mode: "now", comment_ids: ["c-2"] });
+  expect(server.store.commentSend(send!.id)!.tags?.map((tag) => tag.session)).toEqual(["ses-new"]);
+  const commands = await poll("ses-new", ["ses-old"]);
+  expect(commands.map((command) => [command.id, command.tagged ?? null])).toEqual([[send!.id, null]]);
+  expect((await delivered("ses-new", commands[0]!)).status).toBe(200);
+  const settled = server.store.commentSend(send!.id)!;
+  expect([settled.delivery?.session, settled.tags?.[0]?.delivery?.session]).toEqual(["ses-old", "ses-new"]);
   expect(await poll("ses-new", ["ses-old"])).toEqual([]);
 });
