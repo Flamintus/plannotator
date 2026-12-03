@@ -293,7 +293,8 @@ test("the text says what the server knows: a document comment's lines in the ver
   process.env.XDG_CONFIG_HOME = join(home, ".config");
   // Code review on: its built-in skills are in the catalog, human-only, their text Plannotator's own.
   const server = await start(dataDir, true);
-  const sent = await opening(await agent(server), project);
+  const client = await agent(server);
+  const sent = await opening(client, project);
   const saved = await post(server, "/api/inbox/annotations", {
     serverSession: server.serverSession,
     attachment_id: sent.attachments[0]!.id,
@@ -307,6 +308,11 @@ test("the text says what the server knows: a document comment's lines in the ver
   expect(command!.body).toContain("on notes.md line 3 when commented");
   // One block for the skills the comments name, the skill's instructions pasted between markers.
   expect(command!.body).toContain("--- BEGIN SKILL INSTRUCTIONS: review-curate ---");
+  // read_thread on a send's id, before any wake worded it, carries the block too.
+  const again = { serverSession: server.serverSession, attachment_id: sent.attachments[0]!.id, version: "current", annotation: words("c-file-2", "Ship on Friday.", "And /review-curate again.") };
+  expect((await post(server, "/api/inbox/annotations", again)).status).toBe(200);
+  const [second] = (await press(server, sent.thread_id, { mode: "now", comment_ids: ["c-file-2"], idempotency_key: "k-2" })).sends;
+  expect((await call(client, "read_thread", { message_id: second!.id, agent_session: A.agent_session })).text).toContain("--- BEGIN SKILL INSTRUCTIONS: review-curate ---");
 });
 
 test("a send to a Codex thread goes in through codex queue, once, and its id settles it", async () => {
