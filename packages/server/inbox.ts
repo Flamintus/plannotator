@@ -5205,11 +5205,16 @@ export async function startInboxServer(options: InboxServerOptions = {}): Promis
       // Then what a linked computer handed it from a thread there (inbox-far-wakes.ts), to a connection that words a tag.
       // With sent comments on (experimental "persistent-comments"): this session's replies carry the comment sends that
       // ride them, and the sends waiting alone go as commands of their own (inbox-comment-send-delivery.ts).
-      const wake = persistentCommentsOn() ? store.pendingWakeItems(session, { tags, together, sends: true }) : [];
-      const riding = new Map(wake.flatMap((one) => (one.message && one.sends.length > 0 ? [[one.message.id, one] as const] : [])));
+      // The sessions this one stands in for (`continues`) too, each item worded for the session it waits for.
+      const wake = persistentCommentsOn() ? [...store.pendingWakeItemsFor(new Set([session, ...live.inheritedBy(session)]), { tags, together, sends: true })].flatMap(([as, list]) => list.map((one) => ({ one, as }))) : [];
+      const ridingKey = (as: string, messageId: string) => `${as}\n${messageId}`;
+      const riding = new Map(wake.flatMap(({ one, as }) => (one.message && one.sends.length > 0 ? [[ridingKey(as, one.message.id), one] as const] : [])));
       const list = [
-        ...items.map((item) => (item.as === session && riding.has(item.message.id) ? wakeCommand(riding.get(item.message.id)!, sendNow, session) : replyCommand(item.message, sendNow, item.as))),
-        ...wake.filter((one) => !one.message).map((one) => wakeCommand(one, sendNow, session)),
+        ...items.map((item) => {
+          const rides = riding.get(ridingKey(item.as, item.message.id));
+          return rides ? wakeCommand(rides, sendNow, item.as) : replyCommand(item.message, sendNow, item.as);
+        }),
+        ...wake.filter(({ one }) => !one.message).map(({ one, as }) => wakeCommand(one, sendNow, as)),
         ...(tags ? farWakes.pendingFor(session).flatMap((wake) => (t3Thread && t3Wake.holds(session, farWakeItem(wake)) ? [] : [wake.command])) : [])];
       // Handed an item for the running turn: an older connection does not poll again until it goes in.
       if (body[INBOX_STEER_POLLS_POLL_FIELD] !== true && list.some((command) => command.now === true)) live.steerHanded(session);
@@ -5245,7 +5250,7 @@ export async function startInboxServer(options: InboxServerOptions = {}): Promis
       // person's words and a comment send riding them (a Finish round with words) are written in one turn.
       const unsubscribe = store.subscribe((line) => {
         if (line.kind === "message" && line.record.author.kind === "person" && live.pendingOf(session, { tags }).length > 0) queueMicrotask(finish);
-        if (line.kind === "comment_send" && store.pendingWakeItems(session, { tags, sends: persistentCommentsOn() }).some((item) => item.sends.length > 0)) queueMicrotask(finish);
+        if (line.kind === "comment_send" && [...store.pendingWakeItemsFor(new Set([session, ...live.inheritedBy(session)]), { tags, sends: persistentCommentsOn() }).values()].some((list) => list.some((item) => item.sends.length > 0))) queueMicrotask(finish);
       });
       const stopAskWaits = ask.onWaits((waiting) => {
         if (waiting === session) finish();

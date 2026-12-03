@@ -3,7 +3,6 @@ import type { InboxAnnotationRecord, InboxCommentReplyRecord } from './inbox-att
 import {
   INBOX_COMMENT_THREAD_VIEW_VERSION,
   inboxCommentDraftIsLive,
-  inboxCommentSendAddress,
   inboxCommentSendId,
   inboxCommentSendRoutes,
   inboxCommentSendStatus,
@@ -18,9 +17,9 @@ import {
   isInboxCommentSendable,
   isInboxCommentSendRecord,
   type InboxCommentSend,
-  type InboxCommentSendMessage,
 } from './inbox-comment-sends';
 import { INBOX_OPEN_COMMENTS_SENT, inboxCommentRoundNow, inboxCommentRounds, inboxCommentThreads } from './inbox-comment-threads';
+import type { WordsTargetMessage } from './inbox-words-target';
 
 const at = (minute: number) => `2026-11-05T10:${String(minute).padStart(2, '0')}:00.000Z`;
 const agent = (id: string, minute: number, session = 'ses_a') => ({ id, author: { kind: 'agent', session }, created_at: at(minute) });
@@ -456,24 +455,12 @@ describe('the stored record', () => {
 
 describe('where a press goes', () => {
   const by = (session: string, host = 'claude-code') => ({ kind: 'agent', host, session });
-  const handoff = (id: string, session: string, undone = false): InboxCommentSendMessage => ({
-    id,
-    author: { kind: 'person' },
-    to: { host: 'pi', session },
-    handoff: { undone_at: undone ? at(9) : null },
-  });
-
-  // Which message the words answer is upstream's rule (core inbox-words-target.ts `inboxWordsMessage`, tested there).
-  test("a message's address: the person's, the session it is addressed to; an agent's with no session, none", () => {
-    const started: InboxCommentSendMessage = { id: 'p1', author: { kind: 'person' }, to: { host: 'pi', session: 'ses_c' } };
-    expect([inboxCommentSendAddress(started), inboxCommentSendAddress({ id: 'm7', author: { kind: 'agent', session: null } })]).toEqual([{ host: 'pi', session: 'ses_c' }, null]);
-  });
-
   test("a comment on an agent's message goes to that message's session; a file's or a guided review's to the words' session, whose group is last", () => {
-    const messages = new Map<string, InboxCommentSendMessage>([
-      ['m1', { id: 'm1', author: by('ses_a') }],
-      ['m2', { id: 'm2', author: by('ses_b', 'pi') }],
-      ['m3', { id: 'm3', author: { kind: 'agent', session: null } }],
+    const of = (id: string, author: WordsTargetMessage['author']): WordsTargetMessage => ({ id, thread_id: 'm1', reply_to: null, author });
+    const messages = new Map<string, WordsTargetMessage>([
+      ['m1', of('m1', by('ses_a'))],
+      ['m2', of('m2', by('ses_b', 'pi'))],
+      ['m3', of('m3', { kind: 'agent', session: null })],
     ]);
     const words = { host: 'pi', session: 'ses_b' };
     const drafts = [
