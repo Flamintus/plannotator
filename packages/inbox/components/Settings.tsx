@@ -15,6 +15,7 @@ import { LinearKeySettings } from './LinearKeySettings';
 import { AgentsSettings, agentsNeedRestart } from './AgentsSettings';
 import { AgentStatusRow } from '../agents/AgentStatusSwitch';
 import { ContentsDotsRow } from '../parts/ContentsDotsRow';
+import { PersistentCommentsRows } from '../parts/PersistentCommentsRows';
 import { PromptsSection, promptsSummary } from './PromptsSettings';
 import type { InboxPromptsSettings } from '@plannotator/core/inbox-types';
 import type { InboxAgentsModel, InboxNotifyReach } from '@plannotator/core/inbox-types';
@@ -767,28 +768,7 @@ function CapabilitiesSection({
                 </span>
               </div>
             )}
-            {persistentRow && experimental?.persistent_comments && (
-              <div className="ib-prow">
-                <span className="ib-txt">
-                  <span className="ib-l" id="ib-persistent-comments-label">
-                    Comments stay after Send
-                  </span>
-                  <span className="ib-desc">
-                    {experimental.persistent_comments.env !== null
-                      ? `PLANNOTATOR_EXPERIMENTAL turns it ${experimental.persistent_comments.env ? 'on' : 'off'}.`
-                      : 'Comments you sent stay on the file and the message, by round, and fold away once you resolve them. Each round sends the open ones again, and agents read them with their ids.'}
-                  </span>
-                </span>
-                <span className="ib-ctl">
-                  <Switch
-                    on={experimental.persistent_comments.on}
-                    labelledBy="ib-persistent-comments-label"
-                    disabled={experimental.persistent_comments.env !== null}
-                    onClick={() => onToggleExperimental(!experimental.persistent_comments!.on, 'persistent_comments')}
-                  />
-                </span>
-              </div>
-            )}
+            <PersistentCommentsRows experimental={experimental} onToggle={onToggleExperimental} />
             {broRow && (
               <div className="ib-prow" data-settings-bro="">
                 <span className="ib-txt">
