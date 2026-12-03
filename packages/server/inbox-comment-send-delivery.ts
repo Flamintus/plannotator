@@ -92,7 +92,8 @@ function skillsBlock(context: InboxCommentSendDeliveryContext, texts: readonly s
   if (written.length === 0) return "";
   let catalog: SkillCatalogEntry[];
   try {
-    // What a comment may match, as the window's composer (ui's inboxSkillFilter, never /canvas here): /review-recheck only once reviewed.
+    // What a comment may match, as the window's composer: a copy of ui's `inboxSkillFilter` (components/inbox-thread/field/skillFilter.ts),
+    // never /canvas here; /review-recheck only once reviewed. The server cannot import ui: change both together.
     catalog = (context.skillCatalog ?? (() => inboxSkillEntries({ codeReview: context.codeReviewOn?.() === true, routines: false }, listReferenceSkills)))().filter(
       (entry) => entry.root !== INBOX_BUILTIN_SKILL_ROOT || (entry.name !== CANVAS_SKILL.name && (reviewed || inboxReviewSkill(entry.name)?.afterReview !== true)),
     );
