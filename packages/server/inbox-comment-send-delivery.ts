@@ -265,11 +265,6 @@ export function commentSendReplyTarget(store: InboxStore, id: string | undefined
   return send.with_message ?? send.thread_id;
 }
 
-/** What a delivery of a wake item to `session` goes by: a reply's delivery id (`deliveryIdOf`), or a comment send's own id. */
-export function wakeItemId(store: InboxStore, item: InboxWakeItem, session: string): string {
-  return item.message ? store.deliveryIdOf(item.message, session) : item.id;
-}
-
 /**
  * What read_thread shows first when its `message_id` is a comment send's id
  * (a wake on comments alone names them by it and carries none of them: a
@@ -283,6 +278,11 @@ export function commentSendReadText(context: InboxCommentSendDeliveryContext, id
   if (!named) return null;
   const sends = context.store.commentSends(named.thread_id).filter((send) => send.to.session === named.to.session && send.created_at >= named.created_at);
   return commentSendsText(context, sends, "", reader);
+}
+
+/** What a delivery of a wake item to `session` goes by: a reply's delivery id (`deliveryIdOf`), or a comment send's own id. */
+export function wakeItemId(store: InboxStore, item: InboxWakeItem, session: string): string {
+  return item.message ? store.deliveryIdOf(item.message, session) : item.id;
 }
 
 /**
