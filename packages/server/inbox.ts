@@ -429,7 +429,7 @@ import { createThreadPullStates, createThreadPullsRoute, threadPullsChangedForWa
 import { createInboxStepsRoute, inboxStepsStale, inboxStepsWaitOnPerson as stepsListWaitsOnPerson } from "./inbox-steps";
 import type { InboxWakeItem } from "@plannotator/core/inbox-comment-sends";
 import { createInboxCommentSendRoutes } from "./inbox-comment-sends";
-import { clearWakeItemNow, recordWakeDelivery, wakeCommandOf as commentWakeCommandOf } from "./inbox-comment-send-delivery";
+import { clearWakeItemNow, recordWakeDelivery, wakeCommandOf as commentWakeCommandOf, wakeItemId } from "./inbox-comment-send-delivery";
 import { createInboxDebugLog } from "./inbox-debug-log";
 import { keepPullClose } from "./inbox-pull-closes";
 import { createInboxDevices, DOOR_PREFIX, MACHINE_PLATFORM, type InboxDoorCaller, type InboxDoorTimers } from "./inbox-devices";
@@ -5209,11 +5209,14 @@ export async function startInboxServer(options: InboxServerOptions = {}): Promis
       // The sessions this one stands in for (`continues`) too, each item worded for the session it waits for.
       // A send for two of them (to the session this one continues, tagging this one) goes once, as its recipient's: it
       // leaves the tag's item, which goes by its oldest send left, or not at all with no message and no send left.
+      // A T3 thread's send the T3 wake holds leaves its item the same way, as the wake's replies do (one owner per send).
       const standsFor = new Set([session, ...live.inheritedBy(session)]);
       const wake = persistentCommentsOn()
         ? [...store.pendingWakeItemsFor(standsFor, { tags, together, sends: true })].flatMap(([as, list]) =>
             list.flatMap((one) => {
-              const sends = one.sends.filter((send) => send.to.session === as || !standsFor.has(send.to.session));
+              const sends = one.sends.filter(
+                (send) => (send.to.session === as || !standsFor.has(send.to.session)) && !(t3Thread && t3Wake.holds(as, { ...one, id: send.id, message: null, sends: [send] })),
+              );
               if (sends.length === one.sends.length) return [{ one, as }];
               return one.message || sends.length > 0 ? [{ one: { ...one, sends, id: one.message ? one.id : sends[0]!.id }, as }] : [];
             }),
@@ -5546,7 +5549,9 @@ export async function startInboxServer(options: InboxServerOptions = {}): Promis
     store: farHosts.store,
     environment: agentEnvironment,
     commandOf: wakeCommandOf,
+    commentCommandOf: (item, session) => wakeCommand(item, false, session),
     skip: (item) => withdrawnTidy(item),
+    commentSends: persistentCommentsOn,
     hold: offHold,
     ...options.antigravityWake,
   });
@@ -5560,7 +5565,7 @@ export async function startInboxServer(options: InboxServerOptions = {}): Promis
     local: t3Local,
     holdsPoll: (session) => live.holdsPollNow(INBOX_T3_HOST, session),
     polledLately: (session) => live.pollsNow(INBOX_T3_HOST, session),
-    claimed: (item, session) => inboxClaimDirs(store.dir, store.deliveryIdOf(item, session), session).some((dir) => existsSync(dir)),
+    claimed: (item, session) => inboxClaimDirs(store.dir, wakeItemId(store, item, session), session).some((dir) => existsSync(dir)),
     resweep: (ms) => {
       if (t3Resweeps.has(ms)) return;
       const timer = setTimeout(() => {
@@ -5584,6 +5589,7 @@ export async function startInboxServer(options: InboxServerOptions = {}): Promis
     orcaCall: async () => (orcaCallOfLaunch ? orcaCallOfLaunch() : null),
     polls: (session) => live.pollsNow("claude-code", session),
     skip: (item) => withdrawnTidy(item),
+    commentSends: persistentCommentsOn,
     hold: orcaWakeHold(offHold, live),
     // A reply from a thread on a linked computer: the chat's mod gets it as its poll's far wake.
     far: { idsFor: (session) => farWakes.pendingFor(session).map((wake) => wake.command.id), onWake: (listener) => farWakes.onWake(listener) },
@@ -5593,8 +5599,10 @@ export async function startInboxServer(options: InboxServerOptions = {}): Promis
     store: farHosts.store,
     dataDir,
     commandOf: wakeCommandOf,
+    commentCommandOf: (item, session) => wakeCommand(item, false, session),
     // A steps-only Tidy wake with steps off is withdrawn, never handed (a switch turned off in config.json by hand).
-    skip: (item, session) => withdrawnTidy(item) || t3ModDelivers(item, session),
+    skip: (item, session) => (item.message !== null && withdrawnTidy(item.message)) || t3ModDelivers(item, session),
+    commentSends: persistentCommentsOn,
     hold: offHold,
     local: t3Local,
     route: noteT3Route,
@@ -5631,6 +5639,8 @@ export async function startInboxServer(options: InboxServerOptions = {}): Promis
     agents: cloudAgents,
     pin: (session, root, name, host) => live.pinCloud(session, root, name, host),
     threadUrl: (threadId) => threadPageUrl(baseUrl, threadId),
+    commentCommandOf: (item, session) => wakeCommand(item, false, session),
+    commentSends: persistentCommentsOn,
     ...options.cloudWake,
   });
 

@@ -15,6 +15,7 @@ import type { InboxAuthor } from "@plannotator/core/inbox-types";
 import { inboxModClaimDir } from "@plannotator/shared/inbox/claims";
 import { INBOX_OFF_POLL_FIELD, INBOX_ORCA_DOORBELL_BODY, INBOX_SESSION_LIVE_MS, isInboxOrcaDoorbell } from "@plannotator/shared/inbox/connection";
 import { InboxStore } from "@plannotator/shared/inbox/store";
+import { sendComment } from "../../tests/helpers/comment-sends";
 import { makeFakeOrca, type FakeOrcaState } from "../../tests/helpers/fake-orca";
 import { createAgentEnvironmentFor } from "./inbox-agents";
 import { createInboxOrcaWake, LOOK_BACKOFF_MS, LOOK_FRESH_MS, ORCA_RING_GAP_MS, ORCA_RINGS_PER_REPLY, orcaWakeHold, type InboxOrcaWake } from "./inbox-orca-chat-wake";
@@ -56,7 +57,7 @@ function world(orca: Partial<FakeOrcaState> = {}, env: { PATH?: string } = {}) {
    */
   const start = (
     polls: (session: string) => boolean = () => state.polls,
-    extra: Pick<Parameters<typeof createInboxOrcaWake>[0], "orcaCall" | "hold" | "far" | "sendTimeoutMs" | "recheckMs"> = {},
+    extra: Pick<Parameters<typeof createInboxOrcaWake>[0], "orcaCall" | "hold" | "far" | "sendTimeoutMs" | "recheckMs" | "commentSends"> = {},
     justStarted = false,
   ) => {
     const before = clock.ahead;
@@ -296,6 +297,19 @@ describe("a reply to a Claude Code session whose Orca chat sleeps", () => {
     await wake.sweep();
     await Bun.sleep(100);
     expect(w.sends()).toHaveLength(0);
+  });
+
+  test("a comment send waiting alone rings the chat too, once, marking nothing: the mod hands it over", async () => {
+    const w = world();
+    const wake = w.start(undefined, { commentSends: () => true });
+    wake.noteChat(SESSION, CHAT);
+    const alone = sendComment(w.store, w.asked, "c-1", "One store first.");
+    expect(await waitFor(() => w.sends().length === 1)).toBe(true);
+    expect(w.fake.mail()[0]!.body).toBe(INBOX_ORCA_DOORBELL_BODY);
+    await wake.sweep();
+    await Bun.sleep(100);
+    expect(w.sends()).toHaveLength(1);
+    expect(w.store.commentSend(alone.id)!.delivery ?? null).toBeNull();
   });
 });
 

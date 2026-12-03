@@ -67,7 +67,7 @@ import type { InboxReplyCommand } from "@plannotator/shared/inbox/connection";
 import type { InboxStore } from "@plannotator/shared/inbox/store";
 import type { InboxWakeItem } from "@plannotator/core/inbox-comment-sends";
 import { stripJsonComments } from "./agent-files";
-import { commentSendWakes, recordWakeDelivery, wakeItemId } from "./inbox-comment-send-delivery";
+import { commentSendWakes, recordWakeDelivery, wakeItemCommand, wakeItemId } from "./inbox-comment-send-delivery";
 import { codexQueueMessage } from "./inbox-codex-wake";
 import type { AgentEnvironment } from "./inbox-agents";
 import { checkQwenTrust, qwenTrustHome, qwenWakeToken } from "./inbox-qwen-trust";
@@ -440,9 +440,6 @@ export function createInboxQwenWake(options: {
   const isUncertain = (claim: Claim) => claim.state !== "delivered" && claim.state !== "sent";
 
   /** Whether the item goes to `session` through a wake: its owner's message woke, it is addressed to it, or a waking tag. */
-  /** A plain reply's command as the caller words it; one that carries comment sends by the comment sends' words. */
-  const commandFor = (item: InboxWakeItem, session: string): InboxReplyCommand =>
-    item.message && (item.sends.length === 0 || !options.commentCommandOf) ? options.commandOf(item.message, session) : options.commentCommandOf!(item, session);
   const wakesItem = (wakeItem: InboxWakeItem, session: string): boolean => {
     // The person's comment sends waiting alone (inbox-comment-send-delivery.ts).
     if (!wakeItem.message) return commentSendWakes(store, wakeItem, session, INBOX_QWEN_HOST);
@@ -720,7 +717,7 @@ export function createInboxQwenWake(options: {
     claims.set(key, claim);
     byMsgId.set(msgId, key);
     persist(claim);
-    const content = codexQueueMessage(commandFor(item, session));
+    const content = codexQueueMessage(wakeItemCommand(item, session, options.commandOf, options.commentCommandOf));
     const frame = {
       msgV: 1,
       msgId,

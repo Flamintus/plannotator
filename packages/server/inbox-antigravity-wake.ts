@@ -64,11 +64,13 @@ import {
   type InboxAntigravityProduct,
   type InboxMessage,
 } from "@plannotator/core/inbox-types";
+import type { InboxWakeItem } from "@plannotator/core/inbox-comment-sends";
 import { antigravityPidAlive, pruneAntigravityLinks } from "@plannotator/shared/inbox/antigravity-links";
 import type { InboxReplyCommand } from "@plannotator/shared/inbox/connection";
 import type { InboxStore } from "@plannotator/shared/inbox/store";
 import { agentHomeAllowed, type AgentEnvironment } from "./inbox-agents";
 import { codexQueueMessage } from "./inbox-codex-wake";
+import { commentSendWakes, recordWakeDelivery, wakeItemCommand, wakeItemId } from "./inbox-comment-send-delivery";
 
 /** One `agentapi` call may take this long. */
 export const INBOX_ANTIGRAVITY_SEND_TIMEOUT_MS = 30_000;
@@ -197,8 +199,12 @@ export function createInboxAntigravityWake(options: {
   store: InboxStore;
   environment: AgentEnvironment;
   commandOf: (item: InboxMessage, session: string) => InboxReplyCommand;
+  /** A wake item that carries the person's comment sends (inbox-comment-send-delivery.ts): its command. Absent: messages only. */
+  commentCommandOf?: (item: InboxWakeItem, session: string) => InboxReplyCommand;
   /** An item not to hand at all (a steps-only Tidy wake once steps are off: the server withdraws it). */
   skip?: (item: InboxMessage, session: string) => boolean;
+  /** The person's sent comments are on: their comment sends wait here too, one per item (inbox-comment-send-delivery.ts). */
+  commentSends?: () => boolean;
   hold?: (session: string) => boolean;
   now?: () => number;
   log?: (line: string) => void;
@@ -379,7 +385,10 @@ export function createInboxAntigravityWake(options: {
   const found = new Set<string>();
   const dead = new Set<string>();
 
-  const wakesItem = (item: InboxMessage, session: string): boolean => {
+  const wakesItem = (wakeItem: InboxWakeItem, session: string): boolean => {
+    // The person's comment sends waiting alone (inbox-comment-send-delivery.ts): as a reply to the conversation would.
+    if (!wakeItem.message) return commentSendWakes(store, wakeItem, session, INBOX_ANTIGRAVITY_HOST, false);
+    const item = wakeItem.message;
     if (!store.isOwner(item, session)) return item.tags?.some((tag) => tag.session === session && tag.host === INBOX_ANTIGRAVITY_HOST && tag.wakes) ?? false;
     if (item.to) return item.to.host === INBOX_ANTIGRAVITY_HOST;
     const asked = item.reply_to ? store.message(item.reply_to) : null;
@@ -419,7 +428,7 @@ export function createInboxAntigravityWake(options: {
   };
   const delivered = (itemId: string, session: string) => {
     try {
-      store.recordDelivery(itemId, { host: INBOX_ANTIGRAVITY_HOST, session });
+      recordWakeDelivery(store, itemId, { host: INBOX_ANTIGRAVITY_HOST, session }, undefined, options.commentSends?.() === true);
     } catch {
       // Gone, or no longer this session's.
     }
@@ -478,8 +487,8 @@ export function createInboxAntigravityWake(options: {
   };
 
   /** One item: claimed, sent once, recorded. Returns whether it waits on a server that is not there. */
-  const deliverOne = async (item: InboxMessage, session: string): Promise<boolean> => {
-    const id = store.deliveryIdOf(item, session);
+  const deliverOne = async (item: InboxWakeItem, session: string): Promise<boolean> => {
+    const id = wakeItemId(store, item, session);
     const key = keyOf(id, session);
     const retry = retryAt.get(key);
     if (retry && retry.at > now()) return false;
@@ -502,7 +511,7 @@ export function createInboxAntigravityWake(options: {
     }
     found.add(session);
     dead.delete(session);
-    if (id === item.id && !store.handover.hand(item, session, INBOX_ANTIGRAVITY_HOST)) return false;
+    if (item.message && id === item.message.id && !store.handover.hand(item.message, session, INBOX_ANTIGRAVITY_HOST)) return false;
     try {
       mkdirSync(claimRoot, { recursive: true, mode: 0o700 });
       mkdirSync(claimDir(key));
@@ -518,7 +527,7 @@ export function createInboxAntigravityWake(options: {
     } catch {
       // The claim folder alone still keeps it from a second send.
     }
-    const text = codexQueueMessage(options.commandOf(item, session));
+    const text = codexQueueMessage(wakeItemCommand(item, session, options.commandOf, options.commentCommandOf));
     const said = await run(where.server, ["send-message", session, text], options.sendTimeoutMs ?? INBOX_ANTIGRAVITY_SEND_TIMEOUT_MS);
     inFlight.delete(key);
     const answer = answerOf(said.stdout);
@@ -568,14 +577,14 @@ export function createInboxAntigravityWake(options: {
     const ended = await endLinks();
     const sessions = sweptSessions();
     if (sessions.size === 0 && claimed.size === 0) return watchServers(null);
-    const pending = store.pendingRepliesFor(sessions, { tags: true });
+    const pending = store.pendingWakeItemsFor(sessions, { tags: true, sends: options.commentSends?.() === true });
     const pendingKeys = new Set<string>();
-    const work: { item: InboxMessage; session: string }[] = [];
+    const work: { item: InboxWakeItem; session: string }[] = [];
     for (const [session, items] of pending) {
       if (!isAntigravityConversationId(session)) continue;
       for (const item of items) {
-        if (!wakesItem(item, session) || options.skip?.(item, session)) continue;
-        const key = keyOf(store.deliveryIdOf(item, session), session);
+        if (!wakesItem(item, session) || (item.message && options.skip?.(item.message, session))) continue;
+        const key = keyOf(wakeItemId(store, item, session), session);
         pendingKeys.add(key);
         if (options.hold?.(session)) {
           retryAt.delete(key);
@@ -635,12 +644,13 @@ export function createInboxAntigravityWake(options: {
 
   let sweepQueued = false;
   const unsubscribe = store.subscribe((line) => {
-    if (line.kind !== "message") return;
-    const message = line.record as InboxMessage;
-    if (message.author.kind === "agent") {
+    if (line.kind !== "message" && line.kind !== "comment_send") return;
+    // A comment send waits for a conversation its own messages made known: only a moment to look again.
+    const message = line.kind === "message" ? (line.record as InboxMessage) : null;
+    if (message?.author.kind === "agent") {
       if (message.author.host !== INBOX_ANTIGRAVITY_HOST || !isAntigravityConversationId(message.author.session)) return;
       sweptSessions().add(message.author.session);
-    } else {
+    } else if (message) {
       if (message.to?.host === INBOX_ANTIGRAVITY_HOST) sweptSessions().add(message.to.session);
       for (const tag of message.tags ?? []) if (tag.host === INBOX_ANTIGRAVITY_HOST && tag.wakes) sweptSessions().add(tag.session);
     }

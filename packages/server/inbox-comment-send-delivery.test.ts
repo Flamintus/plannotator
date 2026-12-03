@@ -29,6 +29,8 @@ import { startInboxServer, type InboxServer } from "./inbox";
 import { commentSendSkillOffered } from "./inbox-comment-send-delivery";
 import { inboxSkillEntries } from "./inbox-skills";
 import { inboxSkillFilter } from "../ui/components/inbox-thread/field/skillFilter";
+import { sendComment } from "../../tests/helpers/comment-sends";
+import { createT3Claims } from "./inbox-t3-local";
 
 const roots: string[] = [];
 const restores: (() => void)[] = [];
@@ -88,10 +90,10 @@ function bridge(server: InboxServer, path: string, body: unknown): Promise<Respo
 }
 
 /** What the session's connection is handed now; `together`: it posts `sends` back with `delivered`. */
-async function poll(server: InboxServer, session: string, options: { together?: boolean; sendNow?: boolean } = {}): Promise<InboxReplyCommand[]> {
+async function poll(server: InboxServer, session: string, options: { together?: boolean; sendNow?: boolean; host?: string } = {}): Promise<InboxReplyCommand[]> {
   const response = await bridge(server, INBOX_BRIDGE_POLL_PATH, {
     session,
-    host: "claude-code",
+    host: options.host ?? "claude-code",
     waitMs: 0,
     tags: true,
     ...(options.together !== false ? { [INBOX_COMMENTS_POLL_FIELD]: true } : {}),
@@ -336,6 +338,25 @@ test("a send to a Codex thread goes in through codex queue, once, and its id set
   for (let waited = 0; waited < 2000 && !sendOf(server, send!.id).delivery; waited += 25) await Bun.sleep(25);
   expect(sendOf(server, send!.id).delivery).toMatchObject({ host: "codex", session: thread });
   expect(sendOf(server, send!.id).read_at ?? null).toBeNull();
+});
+
+test("a T3 thread's mod is never handed a send the T3 wake holds, though it would ride a Finish's words", async () => {
+  const { project, dataDir } = world();
+  const server = await start(dataDir);
+  const thread = "00000000-0000-4000-8000-000000000001";
+  // The thread's mod polls: the T3 wake leaves the thread's new items to it.
+  await poll(server, thread, { host: "t3" });
+  const sent = await opening(await agent(server), project, { agent_session: thread, agent_name: "T3 Code", agent_host: "t3" });
+  const asked = server.store.message(sent.message_id)!;
+  // A send alone that a `t3 thread send` may have put in (its claim on disk, as after a send cut short).
+  const alone = sendComment(server.store, asked, "c-1", "One store first.");
+  createT3Claims(join(server.store.dir, "t3-send")).make(alone.id, thread, thread);
+  await server.t3Wake.sweep();
+  // The person's Finish with words: the mod's poll takes a thread's sends together, so the held one would ride it.
+  const words = server.store.sendReply(asked.id, { words: "Two changes before Friday.", idempotency_key: "r-1" }).reply!;
+  const riding = sendComment(server.store, asked, "c-2", "No press release yet.", words);
+  const commands = await poll(server, thread, { host: "t3" });
+  expect(commands.map((command) => [command.id, command.comments?.sends])).toEqual([[words.id, [riding.id]]]);
 });
 
 test("off: a send written while it was on waits untouched: nothing hands it, nothing takes its id, its words go as a plain reply", async () => {

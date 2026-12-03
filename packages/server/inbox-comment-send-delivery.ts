@@ -278,6 +278,20 @@ export function commentSendReplyTarget(store: InboxStore, id: string | undefined
   return send.with_message ?? send.thread_id;
 }
 
+/**
+ * What a server-side wake hands for one item: `plain`, the wake's own wording, for a message that carries no comment
+ * send (or with no `commentCommandOf`); else the command the sends are worded in (the person's words, then the
+ * comments; or the comments alone).
+ */
+export function wakeItemCommand<T>(
+  item: InboxWakeItem,
+  session: string,
+  plain: (message: InboxMessage, session: string) => T,
+  commentCommandOf: ((item: InboxWakeItem, session: string) => InboxReplyCommand) | undefined,
+): T | InboxReplyCommand {
+  return item.message && (item.sends.length === 0 || !commentCommandOf) ? plain(item.message, session) : commentCommandOf!(item, session);
+}
+
 /** What a delivery of a wake item to `session` goes by: a reply's delivery id (`deliveryIdOf`), or a comment send's own id. */
 export function wakeItemId(store: InboxStore, item: InboxWakeItem, session: string): string {
   return item.message ? store.deliveryIdOf(item.message, session) : item.id;
@@ -285,16 +299,18 @@ export function wakeItemId(store: InboxStore, item: InboxWakeItem, session: stri
 
 /**
  * Whether a comment send waiting alone goes to `session` through a
- * server-side wake of `host` (Codex, Qwen; the T3, Antigravity, cloud and
- * Orca wakes hand no send yet): to its recipient when that session's newest
- * message in the thread woke, as a reply to it would; to a session it tags
- * when the tag wakes there.
+ * server-side wake of `host`: to its recipient as a reply to it would (with
+ * `woke`, the Codex and Qwen wakes' rule, only when that session's newest
+ * message in the thread woke; the T3, Antigravity and Orca wakes take any
+ * reply to their host); to a session it tags when the tag wakes there. The
+ * cloud wake hands a paired agent all that waits for it.
  */
-export function commentSendWakes(store: InboxStore, item: InboxWakeItem, session: string, host: string): boolean {
+export function commentSendWakes(store: InboxStore, item: InboxWakeItem, session: string, host: string, woke = true): boolean {
   const send = item.sends[0];
   if (!send) return false;
   if (send.to.session !== session) return send.tags?.some((tag) => tag.session === session && tag.host === host && tag.wakes) ?? false;
   if (send.to.host !== host) return false;
+  if (!woke) return true;
   const asked = store.thread(item.thread_id)?.messages.filter((message) => message.author.kind === "agent" && message.author.session === session).at(-1);
   return !!asked && store.message(asked.id)?.wakes === true;
 }

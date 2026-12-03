@@ -20,6 +20,7 @@ import { InboxStore } from "@plannotator/shared/inbox/store";
 import { createAgentEnvironmentFor, type AgentEnvironment } from "./inbox-agents";
 import { createInboxAntigravityWake, unwrapWindowsAgentApiShim, type InboxAntigravityWake } from "./inbox-antigravity-wake";
 import { INBOX_REPLY_ANTIGRAVITY_HANDOVER_TEXT, INBOX_REPLY_ARRIVES_TEXT, INBOX_REPLY_LOOK_TEXT, INBOX_REPLY_READ_LATER_TEXT, antigravityHandsOver, replyNextStepText } from "./inbox-mcp";
+import { commentSendsOn, sendComment } from "../../tests/helpers/comment-sends";
 import { createFakeAgy, type FakeAgy } from "../../tests/helpers/fake-agy";
 
 const CONVERSATION = "6640fa39-c263-49df-b314-312ed85b242f";
@@ -54,7 +55,7 @@ function world(conversation = CONVERSATION) {
   const asked = store.sendMessage({ project_id: project.id, author, body: "Ship the worker today?", wakes: true }).message;
   const environment = createAgentEnvironmentFor({ platform: "linux", homeDir: fake.home, env: { PATH: "/usr/bin:/bin", HOME: fake.home } });
   const logs: string[] = [];
-  const start = (over: { sendTimeoutMs?: number; waitCheckMs?: number; now?: () => number } = {}) => {
+  const start = (over: Partial<Parameters<typeof createInboxAntigravityWake>[0]> = {}) => {
     const wake = createInboxAntigravityWake({ store, environment, commandOf, log: (line) => logs.push(line), appClients: [], waitCheckMs: 50, ...over });
     wakes.push(wake);
     return wake;
@@ -156,6 +157,36 @@ describe("an App conversation, through the App's hub file", () => {
     w.fake.hub("app", 57930, "rotated-token-000000");
     expect(await waitFor(() => !!w.store.message(reply.id)!.delivery)).toBe(true);
     expect(w.fake.sends()).toHaveLength(1);
+  });
+
+  test("the person's comment sends go in too: one alone as a message of its own, a Finish's with its words; each once, and settled", async () => {
+    const w = world();
+    w.fake.server("localhost:57930", { up: true, token: APP_TOKEN, product: "app", conversations: [CONVERSATION] });
+    w.fake.hub("app", 57930, APP_TOKEN);
+    const comments = commentSendsOn(w.store, commandOf);
+    const wake = w.start(comments);
+    const alone = sendComment(w.store, w.asked, "c-1", "One store first.");
+    await wake.sweep();
+    expect(w.fake.sends()).toHaveLength(1);
+    const first = w.fake.sends()[0]!.args[2]!;
+    expect(first.split("\n", 1)[0]).toContain(`(${alone.id})`);
+    expect(first).toContain("One store first.");
+    expect(w.store.commentSend(alone.id)!.delivery).toMatchObject({ state: "delivered", host: "antigravity", session: CONVERSATION });
+
+    const words = w.reply("Two changes before Friday.");
+    const riding = sendComment(w.store, w.asked, "c-2", "No press release yet.", words);
+    await wake.sweep();
+    expect(w.fake.sends()).toHaveLength(2);
+    const second = w.fake.sends()[1]!.args[2]!;
+    expect(second.split("\n", 1)[0]).toContain(`(${words.id})`);
+    expect(second.indexOf("Two changes before Friday.")).toBeLessThan(second.indexOf("No press release yet."));
+    expect(w.store.message(words.id)!.delivery).toMatchObject({ host: "antigravity", session: CONVERSATION });
+    expect(w.store.commentSend(riding.id)!.delivery).toMatchObject({ state: "delivered", host: "antigravity", session: CONVERSATION });
+
+    await wake.sweep();
+    wake.stop();
+    await w.start(comments).sweep();
+    expect(w.fake.sends()).toHaveLength(2);
   });
 });
 

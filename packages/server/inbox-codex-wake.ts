@@ -78,7 +78,7 @@ import { INBOX_BOARD_REQUEST_CLOSE, INBOX_BOARD_REQUEST_OPEN, INBOX_DECISION_ASK
 import type { InboxStore } from "@plannotator/shared/inbox/store";
 import type { InboxWakeItem } from "@plannotator/core/inbox-comment-sends";
 import { agentHomeAllowed, codexHome, type AgentEnvironment } from "./inbox-agents";
-import { commentSendWakes, recordWakeDelivery, wakeItemId } from "./inbox-comment-send-delivery";
+import { commentSendWakes, recordWakeDelivery, wakeItemCommand, wakeItemId } from "./inbox-comment-send-delivery";
 import type { LaunchDelivery } from "./inbox-launch-host";
 import { createT3Claims, INBOX_T3_READ_BACK_AFTER_MS, type T3Local, type T3Route, tryThroughT3 } from "./inbox-t3-local";
 
@@ -528,9 +528,6 @@ export function createInboxCodexWake(options: {
   };
 
   /** Whether the item goes to `session` through a wake: its owner's message woke, it is addressed to it, or a waking tag. */
-  /** A plain reply's command as the caller words it; one that carries comment sends by the comment sends' words. */
-  const commandFor = (item: InboxWakeItem, session: string): InboxReplyCommand =>
-    item.message && (item.sends.length === 0 || !options.commentCommandOf) ? options.commandOf(item.message, session) : options.commentCommandOf!(item, session);
   const wakesItem = (wakeItem: InboxWakeItem, session: string): boolean => {
     // The person's comment sends waiting alone (inbox-comment-send-delivery.ts).
     if (!wakeItem.message) return commentSendWakes(store, wakeItem, session, INBOX_CODEX_HOST);
@@ -573,7 +570,7 @@ export function createInboxCodexWake(options: {
       return;
     }
     claimed.add(key);
-    const text = codexQueueMessage(commandFor(item, session));
+    const text = codexQueueMessage(wakeItemCommand(item, session, options.commandOf, options.commentCommandOf));
     const at = now();
     // An idle thread starts its turn while `codex queue` still runs; that turn's tool call is kept until the call exits 0.
     const flight = { at, session, itemId: id, taken: false };
@@ -745,7 +742,7 @@ export function createInboxCodexWake(options: {
       return false;
     }
     if (!held && item.message && id === item.message.id && !store.handover.hand(item.message, session, "t3")) return false;
-    const command = commandFor(item, session);
+    const command = wakeItemCommand(item, session, options.commandOf, options.commentCommandOf);
     const tried = await tryThroughT3({ local: t3, claims: t3Claims, itemId: id, session, t3Thread: thread, marker: command.id, text: codexQueueMessage(command), now, signal: stopping.signal, log });
     if (tried === "delivered") {
       t3Claims.drop(id, session);

@@ -55,12 +55,14 @@
 
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import type { InboxWakeItem } from "@plannotator/core/inbox-comment-sends";
 import type { InboxMessage } from "@plannotator/core/inbox-types";
 import { inboxClaimDirs } from "@plannotator/shared/inbox/claims";
 import { INBOX_ORCA_DOORBELL_BODY, INBOX_ORCA_DOORBELL_FROM, INBOX_ORCA_DOORBELL_SUBJECT, INBOX_SESSION_LIVE_MS, parseInboxOrcaChat } from "@plannotator/shared/inbox/connection";
 import type { InboxStore } from "@plannotator/shared/inbox/store";
 import { writeAgentFileAtomic } from "./agent-files";
 import type { AgentEnvironment } from "./inbox-agents";
+import { commentSendWakes, wakeItemId } from "./inbox-comment-send-delivery";
 import { orcaAnswerOf, orcaChildEnv, orcaFor } from "./inbox-launch-orca";
 import { noteOrcaOld, orcaUnknownCommandAnswer } from "./inbox-orca-version";
 
@@ -139,6 +141,8 @@ export function createInboxOrcaWake(options: {
   polls: (session: string) => boolean;
   /** An item not to hand at all (a steps-only Tidy wake once steps are off). */
   skip?: (item: InboxMessage, session: string) => boolean;
+  /** The person's sent comments are on: a comment send waiting alone rings too (the mod hands it over, inbox-comment-send-delivery.ts). */
+  commentSends?: () => boolean;
   /** A session never to ring: the person turned the Inbox off for it (`inboxOffHold`). */
   hold?: (session: string) => boolean;
   /**
@@ -231,7 +235,10 @@ export function createInboxOrcaWake(options: {
   };
 
   // ── What waits for a sleeping chat ──
-  const wakesItem = (item: InboxMessage, session: string): boolean => {
+  const wakesItem = (wakeItem: InboxWakeItem, session: string): boolean => {
+    // The person's comment sends waiting alone: as a reply to the session would.
+    if (!wakeItem.message) return commentSendWakes(store, wakeItem, session, CLAUDE, false);
+    const item = wakeItem.message;
     if (!store.isOwner(item, session)) return item.tags?.some((tag) => tag.session === session && tag.host === CLAUDE && tag.wakes) ?? false;
     if (item.to) return item.to.host === CLAUDE;
     const asked = item.reply_to ? store.message(item.reply_to) : null;
@@ -268,8 +275,9 @@ export function createInboxOrcaWake(options: {
   };
 
   /** The delivery ids of what waits for `session` now (`items`: its pending replies, read here when not given). */
-  const idsWaiting = (session: string, items = store.pendingRepliesFor(new Set([session]), { tags: true }).get(session) ?? []): string[] => [
-    ...items.flatMap((item) => (wakesItem(item, session) && !options.skip?.(item, session) ? [store.deliveryIdOf(item, session)] : [])),
+  const pendingFor = (sessions: ReadonlySet<string>) => store.pendingWakeItemsFor(sessions, { tags: true, sends: options.commentSends?.() === true });
+  const idsWaiting = (session: string, items = pendingFor(new Set([session])).get(session) ?? []): string[] => [
+    ...items.flatMap((item) => (wakesItem(item, session) && !(item.message && options.skip?.(item.message, session)) ? [wakeItemId(store, item, session)] : [])),
     // A reply from a thread on a linked computer, handed this session (`far`): its delivery id is its command's.
     ...(options.far?.idsFor(session) ?? []),
   ];
@@ -340,7 +348,7 @@ export function createInboxOrcaWake(options: {
     // A session the person turned off (`hold`: off as its last poll said, or by `plannotator inbox off`) is not rung: what waits for it waits.
     const asleep = new Set([...take.keys()].filter((session) => chats.has(session) && !options.polls(session) && !options.hold?.(session)));
     if (asleep.size === 0) return;
-    const local = store.pendingRepliesFor(asleep, { tags: true });
+    const local = pendingFor(asleep);
     for (const session of asleep) {
       const items = local.get(session) ?? [];
       const chat = chats.get(session);
@@ -395,15 +403,21 @@ export function createInboxOrcaWake(options: {
   };
   // A person's line asks only for the sleeping chat sessions it is for: its addressee (or the agent it answers) and
   // the sessions it tags. Every other write (another host's, another session's) runs nothing.
+  const askFor = (sessions: (string | null | undefined)[], id: string) => {
+    for (const session of new Set(sessions)) {
+      if (session && chats.has(session) && !options.polls(session)) queueSweep(session, id);
+    }
+  };
   const unsubscribe = store.subscribe((line) => {
-    if (line.kind !== "message" || chats.size === 0) return;
+    if (chats.size === 0) return;
+    // A comment send: for its recipient and the sessions it tags.
+    if (line.kind === "comment_send") return askFor([line.record.to.session, ...(line.record.tags ?? []).map((tag) => tag.session)], line.record.id);
+    if (line.kind !== "message") return;
     const message = line.record as InboxMessage;
     if (message.author.kind !== "person") return;
     const asked = !message.to && message.reply_to ? store.message(message.reply_to) : null;
     const owner = message.to?.session ?? (asked?.author.kind === "agent" ? asked.author.session : undefined);
-    for (const session of new Set([owner, ...(message.tags ?? []).map((tag) => tag.session)])) {
-      if (session && chats.has(session) && !options.polls(session)) queueSweep(session, message.id);
-    }
+    askFor([owner, ...(message.tags ?? []).map((tag) => tag.session)], message.id);
   });
   // A linked computer handed one of these sessions a reply from a thread there.
   const unsubscribeFar = options.far?.onWake((session) => {

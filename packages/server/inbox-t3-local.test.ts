@@ -17,11 +17,13 @@ import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { existsSync, mkdirSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import type { InboxWakeItem } from "@plannotator/core/inbox-comment-sends";
 import type { InboxAuthor, InboxMessage } from "@plannotator/core/inbox-types";
 import { inboxModClaimDir } from "@plannotator/shared/inbox/claims";
 import type { InboxReplyCommand } from "@plannotator/shared/inbox/connection";
 import { InboxStore } from "@plannotator/shared/inbox/store";
 import { T3Credentials } from "@plannotator/t3-code/auth";
+import { commentSendsOn, sendComment } from "../../tests/helpers/comment-sends";
 import { createFakeAgents, type FakeAgents } from "../../tests/helpers/fake-agents";
 import { type FakeT3, makeFakeT3Home, startFakeT3 } from "../../tests/helpers/fake-t3";
 import { createAgentEnvironmentFor } from "./inbox-agents";
@@ -89,8 +91,9 @@ function world(options: { t3Home?: boolean; schema?: "0.1.9" | "unknown"; codexT
     stops.push(wake);
     return wake;
   };
-  const startT3 = (o: { skip?: (item: InboxMessage, session: string) => boolean; local?: T3Local } = {}): InboxT3Wake => {
-    const wake = createInboxT3Wake({ store, dataDir, commandOf, local: o.local ?? local(), now: () => clock.now, log: () => {}, route, ...(o.skip ? { skip: o.skip } : {}) });
+  /** `comments`: the person's sent comments are on. */
+  const startT3 = (o: { skip?: (item: InboxWakeItem, session: string) => boolean; local?: T3Local; comments?: boolean } = {}): InboxT3Wake => {
+    const wake = createInboxT3Wake({ store, dataDir, commandOf, local: o.local ?? local(), now: () => clock.now, log: () => {}, route, ...(o.skip ? { skip: o.skip } : {}), ...(o.comments ? commentSendsOn(store, commandOf) : {}) });
     stops.push(wake);
     return wake;
   };
@@ -611,6 +614,56 @@ describe("a Claude thread in T3 Code", () => {
     expect(claims.make("msg_1", `${long}:0`, `${long}:0`)).toBe(true);
     expect(claims.make("msg_1", `${long}:1`, `${long}:1`)).toBe(true);
     expect(claims.has("msg_1", `${long}:1`)).toBe(true);
+  });
+
+  test("the person's comment sends go in too: one alone as a turn of its own, a Finish's with its words; each once, and settled", async () => {
+    const w = world();
+    const wake = w.startT3({ comments: true });
+    const asked = w.ask(CLAUDE_T3, "Claude", "t3");
+    const alone = sendComment(w.store, asked, "c-1", "One store first.");
+    await wake.sweep();
+    expect(w.t3!.turns()).toHaveLength(1);
+    const [, first] = w.t3!.turns()[0]!;
+    expect(first.split("\n", 1)[0]).toContain(`(${alone.id})`);
+    expect(first).toContain("One store first.");
+    expect(w.store.commentSend(alone.id)?.delivery).toMatchObject({ state: "delivered", host: "t3", session: CLAUDE_T3 });
+
+    const words = w.reply(asked, "Two changes before Friday.", "k1");
+    const riding = sendComment(w.store, asked, "c-2", "No press release yet.", words);
+    await wake.sweep();
+    expect(w.t3!.turns()).toHaveLength(2);
+    const [, second] = w.t3!.turns()[1]!;
+    expect(second.split("\n", 1)[0]).toContain(`(${words.id})`);
+    expect(second.indexOf("Two changes before Friday.")).toBeLessThan(second.indexOf("No press release yet."));
+    expect(w.store.message(words.id)?.delivery?.state).toBe("delivered");
+    expect(w.store.commentSend(riding.id)?.delivery).toMatchObject({ state: "delivered", host: "t3", session: CLAUDE_T3 });
+
+    wake.stop();
+    await w.startT3({ comments: true }).sweep();
+    expect(w.sends()).toHaveLength(2);
+    expect(w.claimsIn("t3-send")).toEqual([]);
+  });
+
+  test("the mod took a thread's comment sends together, under the oldest's id: none of them goes in through t3 thread send", async () => {
+    const w = world();
+    const asked = w.ask(CLAUDE_T3, "Claude", "t3");
+    const first = sendComment(w.store, asked, "c-1", "One store first.");
+    sendComment(w.store, asked, "c-2", "No press release yet.");
+    mkdirSync(inboxModClaimDir(w.store.dir, first.id, CLAUDE_T3)!, { recursive: true });
+    await w.startT3({ comments: true }).sweep();
+    expect(w.sends()).toEqual([]);
+  });
+
+  test("the mod took a Finish that a send alone rode, under the words' id: that send never goes in through t3 thread send", async () => {
+    const w = world();
+    const asked = w.ask(CLAUDE_T3, "Claude", "t3");
+    sendComment(w.store, asked, "c-1", "One store first.");
+    const words = w.reply(asked, "Two changes before Friday.", "k1");
+    sendComment(w.store, asked, "c-2", "No press release yet.", words);
+    // It stopped between its claim and `delivered`.
+    mkdirSync(inboxModClaimDir(w.store.dir, words.id, CLAUDE_T3)!, { recursive: true });
+    await w.startT3({ comments: true }).sweep();
+    expect(w.sends()).toEqual([]);
   });
 });
 
