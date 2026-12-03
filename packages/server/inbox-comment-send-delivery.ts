@@ -43,17 +43,18 @@ import { findSkillReferenceTokens, uniqueSkillReferences } from "@plannotator/co
 import type { InboxStore } from "@plannotator/shared/inbox/store";
 import type { SkillCatalogEntry, SkillExportContent } from "@plannotator/core/skill-references-render";
 import { readFileSync } from "node:fs";
-import { inboxSkillEntries } from "./inbox-skills";
-import { listReferenceSkills, readReferenceSkillContent } from "./review-skill-loader";
+import { readReferenceSkillContent } from "./review-skill-loader";
 
 export interface InboxCommentSendDeliveryContext {
   store: InboxStore;
-  /** The person's Code review switch: its skills are in the catalog while on. */
-  codeReviewOn?: () => boolean;
   /** Chapter diagrams: the review skills' texts name a chapter's diagram while on (default on). */
   diagramsOn?: () => boolean;
-  /** The skills a comment may name, and a human-only one's SKILL.md. Default: the global skill folders. */
-  skillCatalog?: () => SkillCatalogEntry[];
+  /**
+   * The skills a comment may name (the server's catalog, inbox-skills.ts, with Code review's while on), and a
+   * human-only one's SKILL.md (default: the global skill folders). The catalog comes from the caller: inbox-skills.ts
+   * reaches "bun", and inbox-mcp.ts, which Playwright loads under Node, imports this module.
+   */
+  skillCatalog: () => SkillCatalogEntry[];
   skillContent?: (name: string) => SkillExportContent | undefined;
 }
 
@@ -87,16 +88,21 @@ function hostName(host: string | null | undefined): string {
 /** A word that starts with `/` or `$`, the only way a text names a skill: no catalog is read without one. */
 const SKILL_TRIGGER_RE = /(^|[\s(])[$/][A-Za-z0-9]/;
 
+/**
+ * What a comment may match, as the window's composer: a copy of ui's `inboxSkillFilter`
+ * (components/inbox-thread/field/skillFilter.ts), never /canvas here; /review-recheck only once reviewed. The server
+ * cannot import ui: change both together (inbox-comment-send-delivery.test.ts holds them equal).
+ */
+export function commentSendSkillOffered(reviewed: boolean): (entry: SkillCatalogEntry) => boolean {
+  return (entry) => entry.root !== INBOX_BUILTIN_SKILL_ROOT || (entry.name !== CANVAS_SKILL.name && (reviewed || inboxReviewSkill(entry.name)?.afterReview !== true));
+}
+
 function skillsBlock(context: InboxCommentSendDeliveryContext, texts: readonly string[], reviewed: boolean): string {
   const written = texts.filter((text) => text.trim() !== "" && SKILL_TRIGGER_RE.test(text));
   if (written.length === 0) return "";
   let catalog: SkillCatalogEntry[];
   try {
-    // What a comment may match, as the window's composer: a copy of ui's `inboxSkillFilter` (components/inbox-thread/field/skillFilter.ts),
-    // never /canvas here; /review-recheck only once reviewed. The server cannot import ui: change both together.
-    catalog = (context.skillCatalog ?? (() => inboxSkillEntries({ codeReview: context.codeReviewOn?.() === true, routines: false }, listReferenceSkills)))().filter(
-      (entry) => entry.root !== INBOX_BUILTIN_SKILL_ROOT || (entry.name !== CANVAS_SKILL.name && (reviewed || inboxReviewSkill(entry.name)?.afterReview !== true)),
-    );
+    catalog = context.skillCatalog().filter(commentSendSkillOffered(reviewed));
   } catch {
     return "";
   }
@@ -215,6 +221,9 @@ function listedSends(store: InboxStore, threadId: string | null, value: unknown)
  * wake): a message's delivery (`recordDelivery`, which also settles the
  * sends its words carry), or the comment send's; and every send of the
  * command's list (`sends`). Refused for an item that is not this session's.
+ * A send's marks for `standsFor`, the other sessions the connection stands
+ * for (the sessions it continues), settle with it: a send to the session it
+ * continues that tags it went in once.
  */
 export function recordWakeDelivery(
   store: InboxStore,
@@ -223,19 +232,24 @@ export function recordWakeDelivery(
   sends: unknown,
   /** Sent comments are on: a message's delivery also settles the sends its words carry. */
   commentSends: boolean,
+  standsFor: readonly string[] = [],
 ): { delivery: unknown } {
+  const settle = (ids: string[]) => {
+    for (const session of standsFor) if (session !== by.session) store.recordCommentSendsDelivery(ids, { host: by.host, session });
+    return store.recordCommentSendsDelivery(ids, by);
+  };
   if (!isInboxCommentSendId(id)) {
     // The sends the command named went in with it, whatever the message's own answer.
     try {
       return { delivery: store.recordDelivery(id, { ...by, commentSends }).delivery };
     } finally {
-      store.recordCommentSendsDelivery(listedSends(store, store.message(id)?.thread_id ?? null, sends), by);
+      settle(listedSends(store, store.message(id)?.thread_id ?? null, sends));
     }
   }
   const send = store.commentSend(id);
   if (!send) throw new InboxError("message_not_found", `No comment send ${id}.`);
   if (!inboxCommentSendMark(send, by.session)) throw new InboxError("validation_error", "session: this comment send goes to another session.", { field: "session" });
-  const done = store.recordCommentSendsDelivery([id, ...listedSends(store, send.thread_id, sends)], by);
+  const done = settle([id, ...listedSends(store, send.thread_id, sends)]);
   return { delivery: inboxCommentSendMark(done.find((next) => next.id === id)!, by.session)?.delivery };
 }
 
