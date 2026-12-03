@@ -676,16 +676,19 @@ export class PlannotatorMod {
    * instance's own), or stranded (its claimant quit while waiting for Claude to
    * go idle), with the file holding the decision.
    */
-  private async claimedState(record: LaunchRecord): Promise<'done' | 'waiting' | { stranded: string }> {
+  private async claimedState(record: LaunchRecord): Promise<'done' | 'waiting' | { stranded: string; later: string | null }> {
     const dir = record.dir
     if (!(await this.host.exists(`${dir}/${SETTLED_DIR}`))) return 'done'
     if (await this.host.exists(`${dir}/${SETTLED_DELIVERED}`)) return 'done'
     if (await this.host.exists(`${dir}/${SETTLED_REPORTED}`)) return 'done'
     if (!(await this.host.exists(fileIn(dir, 'stdin')))) return 'done'
     let decision: string | null = null
-    // A reopenable review's decision is taken under its claim (`takeResultArgv`); a newer one may wait in `result.json`.
-    if (await this.host.exists(`${dir}/${SETTLED_RESULT}`)) decision = `${dir}/${SETTLED_RESULT}`
-    else if (await this.host.exists(fileIn(dir, 'result'))) decision = fileIn(dir, 'result')
+    // A reopenable review's decision is taken under its claim (`takeResultArgv`); a later one may wait in `result.json`.
+    let later: string | null = null
+    if (await this.host.exists(`${dir}/${SETTLED_RESULT}`)) {
+      decision = `${dir}/${SETTLED_RESULT}`
+      if (await this.host.exists(fileIn(dir, 'result'))) later = fileIn(dir, 'result')
+    } else if (await this.host.exists(fileIn(dir, 'result'))) decision = fileIn(dir, 'result')
     else if ((await this.host.readFile(fileIn(dir, 'exit')).catch(() => '')).trim() === '0') decision = fileIn(dir, 'stdout')
     // A claim on a server that stopped without a decision: nothing was lost.
     if (!decision) return 'done'
@@ -694,7 +697,7 @@ export class PlannotatorMod {
     const lease = parseWatcherLease(await this.host.readFile(fileIn(dir, 'watcher')).catch(() => ''))
     const now = await this.host.now()
     if (lease?.owner && lease.owner === by && now - lease.at < UNDELIVERED_AFTER_MS) return 'waiting'
-    return { stranded: decision }
+    return { stranded: decision, later }
   }
 
   /**
@@ -716,7 +719,7 @@ export class PlannotatorMod {
     }
     this.claimedElsewhere.delete(record.id)
     await this.host.writeFile(`${record.dir}/${SETTLED_REPORTED}`, String(await this.host.now())).catch(() => undefined)
-    this.host.log(`A decision for ${record.subject} arrived but wasn't delivered — it's saved in ${state.stranded}.`)
+    this.host.log(`A decision for ${record.subject} arrived but wasn't delivered — it's saved in ${state.stranded}${state.later ? `, and a later one in ${state.later}` : ''}.`)
     this.host.toast(`${record.subject}: a decision wasn't delivered; it is saved on disk`)
   }
 
