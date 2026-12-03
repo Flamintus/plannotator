@@ -78,7 +78,7 @@ async function world() {
   // ses-old polled once, then went quiet past its grace: ses-new continues it.
   expect(await poll("ses-old")).toEqual([]);
   now += INBOX_ASKER_RESTART_GRACE_MS + INBOX_SESSION_LIVE_MS + 1;
-  return { server, poll, delivered, press, comment };
+  return { server, poll, delivered, press, comment, client, project };
 }
 
 test("a Finish round with words: the session that continues the recipient gets the comments with the words, and delivered settles them", async () => {
@@ -116,5 +116,20 @@ test("a send to the session continued that tags the one continuing it goes once,
   expect((await delivered("ses-new", commands[0]!)).status).toBe(200);
   const settled = server.store.commentSend(send!.id)!;
   expect([settled.delivery?.session, settled.tags?.[0]?.delivery?.session]).toEqual(["ses-old", "ses-new"]);
+  expect(await poll("ses-new", ["ses-old"])).toEqual([]);
+});
+
+test("together: two sends to the session continued, the newer tagging the one continuing it, go once, in their recipient's command", async () => {
+  const { server, poll, delivered, press, comment, client, project } = await world();
+  expect(await poll("ses-new", ["ses-old"])).toEqual([]);
+  // ses-new has a reply of its own waiting, in a thread of its own.
+  const own = (await client.callTool({ name: "send_message", arguments: { body: "Mine.", project_path: project, agent_session: "ses-new", agent_host: "claude-code", agent_name: "Claude Code" }, _meta: { [INBOX_WAKES_META_KEY]: true } })).structuredContent as { message_id: string };
+  const [s1] = await press({ mode: "now", comment_ids: ["c-1"] });
+  await comment("c-2", ["ses-new"]);
+  const [s2] = await press({ mode: "now", comment_ids: ["c-2"], idempotency_key: "k-2" });
+  server.store.sendReply(own.message_id, { words: "Yes.", idempotency_key: "kx" });
+  const commands = await poll("ses-new", ["ses-old"]);
+  expect(commands.filter((command) => command.comments).map((command) => [command.id, command.comments!.sends, command.tagged ?? null])).toEqual([[s1!.id, [s1!.id, s2!.id], null]]);
+  for (const command of commands) expect((await delivered("ses-new", command)).status).toBe(200);
   expect(await poll("ses-new", ["ses-old"])).toEqual([]);
 });
