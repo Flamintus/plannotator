@@ -29,14 +29,14 @@
  * Build the binary first (see inbox.spec.ts), then `bun run test:e2e:inbox`.
  */
 
-import { devices, expect, test, webkit, type Browser, type BrowserContext, type Page } from '@playwright/test';
+import { devices, expect, test, webkit, type Browser, type BrowserContext, type Page } from './inbox-test';
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { SimAgent, scratchProject } from '../../scripts/inbox-sim';
 import { NO_BROWSER } from '../helpers/no-browser';
 import { fakeForge } from './fake-forge';
-import { inboxScratch, removeInboxScratch } from './inbox-scratch';
+import { E2E_LAUNCH_OFF, inboxScratch, removeInboxScratch } from './inbox-scratch';
 
 const repo = resolve(__dirname, '../..');
 const binary = resolve(process.env.PLANNOTATOR_E2E_BINARY ?? join(repo, '.local/plannotator'));
@@ -111,8 +111,8 @@ test.beforeAll(async ({ browser }: { browser: Browser }) => {
   const data = join(root, 'data');
   mkdirSync(data, { recursive: true });
   // The Board on, its first-visit dialog already seen (inbox-board.spec.ts proves both).
-  writeFileSync(join(data, 'config.json'), JSON.stringify({ inboxBoard: true, inboxBoardIntro: { shownAt: new Date().toISOString() } }));
-  const env = { PATH: `${forge.dir}:${process.env.PATH ?? ''}`, HOME: root, PLANNOTATOR_DATA_DIR: data, PLANNOTATOR_BROWSER: NO_BROWSER, NO_BROWSER, PLANNOTATOR_INBOX_CONNECT: '0', PLANNOTATOR_UPDATE_CHECK: '0' };
+  writeFileSync(join(data, 'config.json'), JSON.stringify({ ...E2E_LAUNCH_OFF, inboxBoard: true, inboxBoardIntro: { shownAt: new Date().toISOString() } }));
+  const env = { PATH: `${forge.dir}:${process.env.PATH ?? ''}`, HOME: root, PLANNOTATOR_RELAY_URL: 'http://127.0.0.1:9', PLANNOTATOR_DATA_DIR: data, PLANNOTATOR_BROWSER: NO_BROWSER, NO_BROWSER, PLANNOTATOR_INBOX_CONNECT: '0', PLANNOTATOR_UPDATE_CHECK: '0' };
   const started = spawnSync(binary, ['inbox', '--background'], { env, encoding: 'utf8', timeout: 60_000 });
   expect(started.status, started.stderr).toBe(0);
   const src = join(root, 'src');
@@ -299,7 +299,7 @@ test('initiatives: made from the filter, set from a card\'s menu and the opened 
   expect(made.map((i) => i.name)).toEqual(['Design system', 'Onboarding']);
   const design = made[0]!.id;
 
-  // From the card's right-click menu: Initiative ▸ Design system.
+  // From the card's right-click menu: Tag ▸ Design system.
   await cardEl(page, ids.design).locator('[data-card-open]').click({ button: 'right' });
   await page.locator('[data-card-context-menu] [data-card-menu-action="initiative"]').hover();
   await page.locator(`[data-card-initiative-menu] [data-card-initiative-option="${design}"]`).click();
@@ -310,13 +310,13 @@ test('initiatives: made from the filter, set from a card\'s menu and the opened 
   await panel.locator('[data-card-initiative]').click();
   await page.locator(`[data-card-initiative-menu] [data-card-initiative-option="${design}"]`).click();
   await expect(panel.locator('[data-card-initiative]')).toHaveAttribute('data-card-initiative', design);
-  await expect(panel.locator('.ib-crdp-hist')).toContainText('Initiative: Design system by you');
+  await expect(panel.locator('.ib-crdp-hist')).toContainText('Tag: Design system by you');
   await panel.locator('[data-card-close]').click();
 
   // The menu counts workspaces' lanes: two in Design system, none in Onboarding, two in none.
   await filterButton(page).click();
   const counts = page.locator('[data-board-filter-menu] [data-board-initiative-option]');
-  await expect(counts.locator('.ib-pmi-l')).toHaveText(['All initiatives', 'Design system', 'Onboarding', 'No initiative']);
+  await expect(counts.locator('.ib-pmi-l')).toHaveText(['All tags', 'Design system', 'Onboarding', 'No tag']);
   await expect(counts.locator('.ib-bflt-n')).toHaveText(['2', '0', '2']);
   await page.locator(`[data-board-initiative-option="${design}"]`).click();
   expect(await hashOf(page)).toBe(`#board&project=${project.workspaces}&initiative=${design}`);
@@ -348,26 +348,23 @@ test('initiatives: made from the filter, set from a card\'s menu and the opened 
   // No initiative: every lane card but those two.
   await page.goto(`${world.url}#board&initiative=none`);
   await expect(page.locator('.ib-blanes .ib-bcard')).toHaveCount(ON_LANES - 2);
-  expect(await tokenWords(page, 'initiative')).toBe('No initiative');
+  expect(await tokenWords(page, 'initiative')).toBe('No tag');
 
-  // Deleted (asked once): its cards are in none again, and a link to it is no filter.
+  // Deleted in one click, no question: its cards are in none again, and a link to it is no filter.
   const onboarding = made[1]!.id;
   const deleteOf = (id: string) => dialog.locator(`[data-initiative-row="${id}"] [data-initiative-delete]`);
   await filterButton(page).click();
   await page.locator('[data-board-initiative-edit]').click();
-  // The ask takes focus on its Cancel; Cancel gives it back to the row's Delete.
   await deleteOf(design).click();
-  await expect(dialog.locator(`[data-initiative-delete-ask="${design}"] [data-initiative-delete-no]`)).toBeFocused();
-  await page.keyboard.press('Enter');
-  await expect(deleteOf(design)).toBeFocused();
-  await page.keyboard.press('Enter');
-  await expect(dialog.locator(`[data-initiative-delete-ask="${design}"]`)).toContainText('Its 2 cards go to No initiative.');
-  await dialog.locator('[data-initiative-delete-yes]').click();
   await expect(dialog.locator(`[data-initiative-row="${design}"]`)).toHaveCount(0);
-  // Focus on the next row's Delete; the last one gone, on the name field.
+  // Focus on the next row's Delete; the toast's Undo, drawn inside the modal, can be pressed and brings it back.
+  await expect(deleteOf(onboarding)).toBeFocused();
+  await dialog.locator('.ib-toast [data-toast-undo]').click();
+  await expect(dialog.locator(`[data-initiative-row="${design}"]`)).toHaveCount(1);
+  await expect.poll(async () => (await cardsRead()).cards.filter((c) => c.initiative === design).length).toBe(2);
+  await deleteOf(design).click();
   await expect(deleteOf(onboarding)).toBeFocused();
   await page.keyboard.press('Enter');
-  await dialog.locator('[data-initiative-delete-yes]').click();
   await expect(dialog.locator('[data-initiative-row]')).toHaveCount(0);
   await expect(dialog.locator('[data-initiative-new-name]')).toBeFocused();
   await dialog.locator('[data-initiatives-done]').click();
@@ -521,4 +518,33 @@ test.describe('iPhone 15 (WebKit)', () => {
       }
     });
   }
+
+  // A phone's toast is `absolute`: inside the dialog it would anchor to the dialog's foot and cover Done for its 7 s.
+  test('one-click delete on a phone: the toast at the window foot, clear of Done, which closes and hands over the Undo', async () => {
+    const context = await browser!.newContext({ ...device });
+    try {
+      const page = await context.newPage();
+      await page.goto(`${world.url}#board`);
+      // Made here: the initiatives test above deleted its own.
+      await page.evaluate(async () => {
+        const res = await fetch('/api/inbox/initiatives', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: 'Phone toast' }) });
+        if (!res.ok) throw new Error(`initiative: ${res.status}`);
+      });
+      await page.reload();
+      await page.locator('.ib-bhead [data-board-filter-button]').tap();
+      await page.locator('[data-board-initiative-edit]').tap();
+      const dialog = page.locator('[data-dialog="initiatives"]');
+      await dialog.locator('[data-initiative-delete]').first().tap();
+      const toast = dialog.locator('.ib-toast');
+      await expect(toast).toBeVisible();
+      const done = dialog.locator('[data-initiatives-done]');
+      const doneBox = (await done.boundingBox())!;
+      expect((await toast.boundingBox())!.y).toBeGreaterThanOrEqual(doneBox.y + doneBox.height);
+      await done.tap();
+      await expect(dialog).toHaveCount(0);
+      await expect(page.locator('.ib-toast [data-toast-undo]')).toBeVisible();
+    } finally {
+      await context.close();
+    }
+  });
 });

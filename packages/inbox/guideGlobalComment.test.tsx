@@ -23,6 +23,7 @@ import { resolve } from 'node:path';
 import { buildGuideSnapshot } from '@plannotator/core/guide-format';
 import type { InboxMessageWire, InboxProject, InboxThread } from '@plannotator/core/inbox-types';
 
+
 // The window's tsconfig points `#guide-reader` at the reader's type shape (reader-module.d.ts), which Bun
 // would load as the module; the real reader is package.json's `imports` entry (as guideDiffStyle.test.tsx).
 plugin({
@@ -36,6 +37,7 @@ plugin({
 });
 // The review app's worker pool imports Vite's `?worker&inline`, which Bun cannot load.
 mock.module(resolve(import.meta.dir, '../review-editor/workerPool.tsx'), () => ({
+  ReviewWorkerPoolProvider: ({ children }: { children: unknown }) => children,
   useIsWorkerPoolReadyOrDisabled: () => true,
   useWorkerPoolThemeSync: () => {},
 }));
@@ -140,7 +142,7 @@ async function render(id: string) {
     root = createRoot(host!);
     root.render(
       <div className="pn-inbox">
-        <ReviewPane thread={threadOf(message)} message={message} onBack={() => {}} onClose={() => {}} onSent={() => {}} />
+        <ReviewPane thread={threadOf(message)} message={message} codeReview onBack={() => {}} onClose={() => {}} onSent={() => {}} />
       </div>,
     );
   });

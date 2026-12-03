@@ -11,6 +11,7 @@
 // or reorder any of these lines.
 import '@plannotator/ui/utils/math-eager';
 import '@plannotator/ui/utils/identity-tater';
+import '@plannotator/ui/utils/tater-sprites-eager';
 import React, { useState, useEffect, useLayoutEffect, useMemo, useRef, useCallback } from 'react';
 import { shouldPrintOnKey } from './printShortcut';
 import { toast, Toaster } from 'sonner';
@@ -54,9 +55,14 @@ import { ExportModal } from '@plannotator/ui/components/ExportModal';
 import { ImportModal } from '@plannotator/ui/components/ImportModal';
 import { ConfirmDialog } from '@plannotator/ui/components/ConfirmDialog';
 import { Annotation, AnnotationType, Block, EditorMode, type CodeAnnotation, type DocumentRenderAs, type InputMethod, type ImageAttachment, type ActionsLabelMode } from '@plannotator/ui/types';
+import { NativeDiagramProvider } from '@plannotator/ui/components/diagram/NativeDiagramProvider';
 import { ThemeProvider } from '@plannotator/ui/components/ThemeProvider';
 import { RefHoverCards } from '@plannotator/ui/components/RefHoverCard';
 import { refCardRouteTransport, setRefCardTransport } from '@plannotator/ui/utils/refCard';
+import { registerRefCardProvider } from '@plannotator/ui/utils/refCardProviders';
+import { linearLinkCardProvider } from '@plannotator/ui/utils/linearLinkCards';
+import { profileLinkCardProvider } from '@plannotator/ui/utils/profileLinkCards';
+import { xProfileCardProvider } from '@plannotator/ui/utils/xProfileCards';
 import { Tooltip, TooltipProvider } from '@plannotator/ui/components/Tooltip';
 import { AnnotationToolstrip } from '@plannotator/ui/components/AnnotationToolstrip';
 import { StickyHeaderLane } from '@plannotator/ui/components/StickyHeaderLane';
@@ -64,15 +70,16 @@ import { TaterSpriteRunning } from '@plannotator/ui/components/TaterSpriteRunnin
 import { TaterSpritePullup } from '@plannotator/ui/components/TaterSpritePullup';
 import { useSharing } from '@plannotator/ui/hooks/useSharing';
 import { shareableDocumentMarkdown } from '@plannotator/ui/utils/sharing';
-import { getCallbackConfig, CallbackAction, executeCallback } from '@plannotator/ui/utils/callback';
+import { getCallbackConfig, CallbackAction, executeCallback, type ReturnLink } from '@plannotator/ui/utils/callback';
 import { useAgents } from '@plannotator/ui/hooks/useAgents';
 import { useActiveSection } from '@plannotator/ui/hooks/useActiveSection';
 import { tocHeadings } from '@plannotator/ui/utils/annotationHelpers';
-import { storage } from '@plannotator/ui/utils/storage';
 import { getIdentity } from '@plannotator/ui/utils/identity';
 import { copyTextToClipboard } from '@plannotator/ui/utils/clipboard';
 import { configStore, useConfigValue } from '@plannotator/ui/config';
 import { CompletionOverlay } from '@plannotator/ui/components/CompletionOverlay';
+import { useStarAskDoneScreen } from '@plannotator/ui/components/StarAskDoneScreen';
+import { useLaunchAnnouncement } from '@plannotator/ui/components/LaunchAnnouncement';
 import { useUpdateCheck } from '@plannotator/ui/hooks/useUpdateCheck';
 import { useUpdateToast } from '@plannotator/ui/hooks/useUpdateToast';
 import { useUpdateCheckSetting } from '@plannotator/ui/hooks/useUpdateCheckSetting';
@@ -86,8 +93,10 @@ import { getOctarineSettings, isOctarineConfigured } from '@plannotator/ui/utils
 import { getNotionSettings, getNotionParentPageId, isNotionConfigured, setNotionAvailable } from '@plannotator/ui/utils/notion';
 import { getDefaultNotesApp } from '@plannotator/ui/utils/defaultNotesApp';
 import { agentSwitchTargetLabel, getAgentSwitchDefaults, getAgentSwitchSettings, getEffectiveAgentName } from '@plannotator/ui/utils/agentSwitch';
-import { adoptServerSession, noteServerSessionMismatch, withServerSession, withServerSessionQuery } from '@plannotator/ui/utils/serverSession';
-import { assertSendOk, PLAN_REVISED_CODE, refusalCode, throwUnreachable } from '@plannotator/ui/utils/sendFailure';
+import { adoptServerSession, currentServerSession, noteServerSessionMismatch, withServerSession, withServerSessionQuery } from '@plannotator/ui/utils/serverSession';
+import { aiChatStorageKey } from '@plannotator/ui/utils/aiChatPersistence';
+import { assertSendOk, decisionSendSignal, PLAN_REVISED_CODE, refusalCode, throwUnreachable } from '@plannotator/ui/utils/sendFailure';
+import { SharedEventSource } from '@plannotator/ui/utils/sharedEventSource';
 import { dismissSendFailureToast, sendSettled, sendStarted, showSendFailureToast } from '@plannotator/ui/components/SendFailureToast';
 import { ServerSessionReplacedBanner } from '@plannotator/ui/components/ServerSessionReplacedBanner';
 import { getPlanSaveSettings } from '@plannotator/ui/utils/planSave';
@@ -99,6 +108,7 @@ import type { SessionAskAction } from '@plannotator/ui/components/ai/SessionAskN
 import { useAIProviderConfig } from '@plannotator/ui/hooks/useAIProviderConfig';
 import { useDocumentTextSize } from '@plannotator/ui/hooks/useDocumentTextSize';
 import { useDocumentFont } from '@plannotator/ui/hooks/useDocumentFont';
+import { useDocumentSourceLineNumbers } from '@plannotator/ui/hooks/useDocumentSourceLineNumbers';
 import { useAIProviderActivation } from '@plannotator/ui/hooks/useAIProviderActivation';
 import { usePlanLookDialog } from '@plannotator/ui/hooks/usePlanLookDialog';
 import { TerminalToolsAnnouncementDialog } from '@plannotator/ui/components/TerminalToolsAnnouncementDialog';
@@ -134,9 +144,10 @@ import { useAgentToolSetting } from '@plannotator/ui/hooks/useAgentToolSetting';
 import { useLatchedTrue } from '@plannotator/ui/hooks/useLatchedTrue';
 import { buildDefaultPrompt, draftAnnotationsToSend, useAIChat } from '@plannotator/ui/hooks/useAIChat';
 import { askScopeFromContext as askScopeFromContextFor } from './askScope';
-import { getUIPreferences, type UIPreferences, type PlanWidth } from '@plannotator/ui/utils/uiPreferences';
+import { getPlanMaxWidth, type UIPreferences } from '@plannotator/ui/utils/uiPreferences';
+import { goalSetupMaxWidth } from './goalSetupWidth';
 import { getEditorMode, saveEditorMode } from '@plannotator/ui/utils/editorMode';
-import { getInputMethod, refreshInputMethodStamp, saveInputMethod } from '@plannotator/ui/utils/inputMethod';
+import { getInputMethod, refreshInputMethodStamp } from '@plannotator/ui/utils/inputMethod';
 import { getHtmlChromeState, mergeHtmlChromeState, saveHtmlChromeState, shouldRestoreHtmlChrome } from '@plannotator/ui/utils/htmlChrome';
 import {
   buildAnnotationDocumentGroups,
@@ -159,6 +170,10 @@ import {
 import { useScrollKeyRouting } from '@plannotator/ui/hooks/useScrollKeyRouting';
 import { useOverlayViewport } from '@plannotator/ui/hooks/useOverlayViewport';
 import { useCompactTouchLayout, useIsMobile } from '@plannotator/ui/hooks/useIsMobile';
+import { useEdgeSwipe } from '@plannotator/ui/hooks/useEdgeSwipe';
+import { usePanelDrag } from '@plannotator/ui/hooks/usePanelDrag';
+import { usePanelPresence } from '@plannotator/ui/hooks/usePanelPresence';
+import { usePanelScrollLock } from '@plannotator/ui/hooks/usePanelScrollLock';
 import { useViewportEnvironment } from '@plannotator/ui/hooks/useViewportEnvironment';
 import {
   getPermissionModeSettings,
@@ -219,7 +234,7 @@ import { observeActionsLabelMode } from './actionsLabelMode';
 // same env var on the server side so V2/V3 stay paired.
 import { DEMO_PLAN_CONTENT as DEFAULT_DEMO_PLAN_CONTENT } from './demoPlan';
 import { DIFF_DEMO_PLAN_CONTENT } from './demoPlanDiffDemo';
-import { canUseAnnotateWideMode, resolveFocusShortcutAction, resolveWideModeExitLayout, type WideModeLayoutSnapshot, type WideModeType } from '@plannotator/ui/utils/wideMode';
+import { canUseAnnotateWideMode, parseAnnotateOpenView, resolveAnnotateOpenView, resolveFocusShortcutAction, resolveWideModeExitLayout, type AnnotateOpenView, type WideModeLayoutSnapshot, type WideModeType } from '@plannotator/ui/utils/wideMode';
 import { modKey } from '@plannotator/ui/utils/platform';
 import {
   annotateSidebarShortcuts,
@@ -279,7 +294,7 @@ import { useReviewLoop } from './hooks/useReviewLoop';
 import { useReviewLoopPanel } from './components/ReviewLoopPanel';
 import { mergeHostMessages, reviewLoopCommentInputs, reviewLoopDraftGoesNow, reviewLoopEndState, reviewLoopPlaces, reviewLoopSentToDraw, withoutSent, type ReviewLoopCommentInput } from './reviewLoop';
 import { blockAtLine, blockLines, linesText, trackPlace } from '@plannotator/ui/utils/place';
-import type { ReviewAnchor, ReviewThreadNode } from '@plannotator/core/review-threads';
+import type { ReviewAnchor, ReviewThreadNode } from '@plannotator/core/review-loop-threads';
 import { AgentNudgeBanner } from './components/AgentNudgeBanner';
 import { useDocumentWebMcp } from './webmcp/useDocumentWebMcp';
 import { useWebMcpActivity } from '@plannotator/ui/webmcp';
@@ -337,7 +352,7 @@ import {
   computeEditStats,
   isEmptyFeedbackSentinel,
   normalizeEditedMarkdown,
-} from './directEdits';
+} from '@plannotator/shared/direct-edits';
 import {
   buildAnnotateApprovalBody,
   buildCompleteAnnotateFeedback,
@@ -381,10 +396,15 @@ import {
 import { pickRestoredSingleFileDraftToDisplay } from './draftRestoreSelection';
 import { scrollableEditSurface } from './editScroll';
 import { configurePlannotatorUI } from '@plannotator/ui/configure';
+import { flushToolbarCounts } from '@plannotator/ui/utils/usageCount';
+import { isImeCompositionKey } from '@plannotator/ui/utils/commentSubmitKey';
 
 // Plannotator's own plan review and annotate: the selection toolbar's Copy
-// copies rich text; @plannotator/ui hosts keep plain Copy unless they opt in.
-configurePlannotatorUI({ richCopy: true });
+// copies rich text, and on a touch screen the toolbar sits below the selection
+// (clear of iOS's edit menu), inside the screen, with thumb-sized buttons;
+// @plannotator/ui hosts keep both unchanged unless they opt in.
+// A click on a #12 or a pasted PR / issue URL in the text opens its card pinned (utils/refCardClick).
+configurePlannotatorUI({ richCopy: true, touchSelectionToolbar: true, refCardClick: true });
 
 type NoteAutoSaveResults = {
   obsidian?: boolean;
@@ -609,7 +629,6 @@ const App: React.FC = () => {
   const [showSourceFileEditWarning, setShowSourceFileEditWarning] = useState(false);
   const [sourceFileEditWarningAction, setSourceFileEditWarningAction] = useState<SourceFileEditWarningAction>('send-feedback');
   const sourceFileEditWarningContinuationRef = useRef<(() => void | Promise<void>) | null>(null);
-  const [showAgentWarning, setShowAgentWarning] = useState(false);
   // The decision-control note flow (#1436 mechanism): the note is committed
   // into `annotations` as a GLOBAL_COMMENT and submitted one render later,
   // because the payload builders close over `allAnnotations`. The route is
@@ -636,25 +655,23 @@ const App: React.FC = () => {
   // render-assigned ref (same pattern as headerHandlersRef) so keyboard and
   // header share literally one submitPrimaryDecision.
   const submitPrimaryDecisionRef = useRef<() => void>(() => {});
+  const [decisionNoteRequest, setDecisionNoteRequest] = useState(0);
   // The `document-view` scope is registered above `handleEditToggle`; the
   // handler is read through a render-assigned ref (same pattern as above) so
   // the chord and the card's `Edit` control share one enter path.
   const handleEditToggleRef = useRef<() => void>(() => {});
-  const [agentWarningMessage, setAgentWarningMessage] = useState('');
   const [isPanelOpen, setIsPanelOpen] = useState(() => window.innerWidth >= 768);
   const [rightSidebarTab, setRightSidebarTab] = useState<'annotations' | 'ai'>('annotations');
   const [mobileSettingsOpen, setMobileSettingsOpen] = useState(false);
   const [editorMode, setEditorMode] = useState<EditorMode>(getEditorMode);
   const [inputMethod, setInputMethod] = useState<InputMethod>(getInputMethod);
   const [compactInputMethod, setCompactInputMethod] = useState<InputMethod>(getInputMethod);
-  const [taterMode, setTaterMode] = useState(() => {
-    const stored = storage.getItem('plannotator-tater-mode');
-    return stored === 'true';
-  });
+  const taterMode = useConfigValue('taterMode');
   const gridEnabled = useConfigValue('gridEnabled');
   // Settings → Display → Text size and Document font: the document's blocks only.
   useDocumentTextSize();
   useDocumentFont();
+  useDocumentSourceLineNumbers();
   const vimModeEnabled = useConfigValue('vimModeEnabled');
   const vimHudEnabled = useConfigValue('vimHudEnabled');
   const vimHudKeyPanelEnabled = useConfigValue('vimHudKeyPanelEnabled');
@@ -662,7 +679,25 @@ const App: React.FC = () => {
     configStore.set('vimHudKeyPanelEnabled', enabled);
     requestVimDocumentFocus();
   }, []);
-  const [uiPrefs, setUiPrefs] = useState(() => getUIPreferences());
+  // Settings → Display's Auto-open Sidebar, Sticky Actions and Plan Width, read
+  // from the config registry so a config.json value applies once init() runs.
+  // Settings also reports file-browser changes through onUIPreferencesChange;
+  // the nonce gives uiPrefs a new identity then, so the memos keyed on it
+  // (vault path, Files tab) recompute as they did before.
+  const tocEnabledSetting = useConfigValue('tocEnabled');
+  const stickyActionsEnabledSetting = useConfigValue('stickyActionsEnabled');
+  const planWidthSetting = useConfigValue('planWidth');
+  const [uiPrefsNonce, setUiPrefsNonce] = useState(0);
+  const uiPrefs = useMemo<UIPreferences>(
+    () => ({
+      tocEnabled: tocEnabledSetting,
+      stickyActionsEnabled: stickyActionsEnabledSetting,
+      planWidth: planWidthSetting,
+    }),
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- uiPrefsNonce only forces a new identity
+    [tocEnabledSetting, stickyActionsEnabledSetting, planWidthSetting, uiPrefsNonce],
+  );
+  const handleUIPreferencesChange = useCallback(() => setUiPrefsNonce((n) => n + 1), []);
 
   // Plan-area width (inside the OverlayScrollArea, after sidebar/panel
   // shrinkage) drives the action button label compactness. ResizeObserver
@@ -685,6 +720,7 @@ const App: React.FC = () => {
   // Hover cards for issue, PR and MR links (ui RefHoverCard): the server reads them with this
   // computer's gh / glab (GET /api/ref, ref-cards.ts). Only when a Plannotator server serves
   // the page, never on a share link. A card shows only when the forge answered (`onlyWithData`).
+  // Linear issue links get one too, read with the Linear API key (ui linearLinkCards); without a key they stay plain.
   // (The transport is installed further down, once `isSharedSession` exists.)
   const refCardRootRef = useRef<HTMLDivElement>(null);
   const [origin, setOrigin] = useState<Origin | null>(null);
@@ -797,8 +833,7 @@ const App: React.FC = () => {
   // captures clicks for pinpoint annotation; disarmed (Interact) = clicks are
   // fully native while committed markers stay visible/clickable and text
   // drag-selection commenting stays live. Session-only, never persisted.
-  // BOTH surface kinds start armed; Esc (or the header pen) drops to
-  // Interact.
+  // Annotate sessions apply their startup preference when /api/plan loads.
   const [htmlAnnotateArmed, setHtmlAnnotateArmed] = useState(true);
   const handleHtmlAnnotateToggle = useCallback(() => setHtmlAnnotateArmed((v) => !v), []);
   const handleHtmlToolsToggle = useCallback(() => setHtmlToolsHidden((v) => !v), []);
@@ -876,6 +911,12 @@ const App: React.FC = () => {
   const agentTerminalRef = useRef<AnnotateAgentTerminalPanelHandle>(null);
   const [wideModeType, setWideModeType] = useState<WideModeType | null>(null);
   const wideModeSnapshotRef = useRef<WideModeLayoutSnapshot | null>(null);
+  // config.json `annotateView`: the view an annotate session opens in. Decided
+  // once, when the session's document first loads; a choice the person makes
+  // before that (or any time after) wins, and nothing is written back.
+  const [configuredAnnotateView, setConfiguredAnnotateView] = useState<AnnotateOpenView | null>(null);
+  const [pendingAnnotateOpenView, setPendingAnnotateOpenView] = useState<AnnotateOpenView | null>(null);
+  const annotateOpenViewSettledRef = useRef(false);
   const initialSidebarPreferenceAppliedRef = useRef(false);
   const lastAppliedTocEnabledRef = useRef(uiPrefs.tocEnabled);
   const goalSetupMode = goalSetupBundle !== null;
@@ -963,6 +1004,7 @@ const App: React.FC = () => {
   const [compactPlanSurface, setCompactPlanSurface] = useState<CompactPlanSurface>(COMPACT_PLAN_ARTIFACT);
   const compactPlanSurfaceTriggerRef = useRef<HTMLElement | null>(null);
   const [compactNavigatorTab, setCompactNavigatorTab] = useState<SidebarTab>('toc');
+  const navigationScrollPositions = useRef(new Map<string, number>());
   const [compactPendingFilePath, setCompactPendingFilePath] = useState<string | null>(null);
   const compactPendingFileRef = useRef<string | null>(null);
   const isCompactNavigatorOpen = isCompactTouchLayout && compactPlanSurface.type === 'navigator';
@@ -973,6 +1015,17 @@ const App: React.FC = () => {
   const isCompactAnnotationsOpen = isCompactTouchLayout && compactPlanSurface.type === 'annotations';
   const isCompactAIOpen = isCompactTouchLayout && compactPlanSurface.type === 'ai';
   const isCompactReviewOpen = isCompactTouchLayout && compactPlanSurface.type === 'review';
+  const navigatorSelector = '#pn-compact-plan-navigator';
+  const navigatorDrag = usePanelDrag({
+    selector: navigatorSelector,
+    onClose: () => closeCompactNavigator(),
+  });
+  const navigatorPresence = usePanelPresence(isCompactNavigatorOpen, isCompactTouchLayout);
+  const annotationsPresence = usePanelPresence(isCompactAnnotationsOpen, isCompactTouchLayout);
+  const aiPresence = usePanelPresence(isCompactAIOpen, isCompactTouchLayout);
+  usePanelScrollLock(isCompactTouchLayout && (
+    navigatorPresence.present || annotationsPresence.present || aiPresence.present || isCompactReviewOpen
+  ));
   const effectivePanelOpen = shouldPresentDesktopPlanPanel(isCompactTouchLayout, isPanelOpen);
 
   // Resolved high, not at render time, because `isRightPanelVisible` is what
@@ -1462,7 +1515,7 @@ const App: React.FC = () => {
   useEffect(() => {
     if (!isPlanDiffActive) return;
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !e.defaultPrevented) {
+      if (e.key === 'Escape' && !e.defaultPrevented && !isImeCompositionKey(e)) {
         setIsPlanDiffActive(false);
       }
     };
@@ -1789,6 +1842,7 @@ const App: React.FC = () => {
   }, [canUseWideMode, hideAgentTerminal, isAgentTerminalOpen, isPanelOpen, wideModeType, sidebar.activeTab, sidebar.close, sidebar.isOpen]);
 
   const toggleViewMode = useCallback((type: WideModeType) => {
+    annotateOpenViewSettledRef.current = true;
     if (wideModeType === type) {
       exitWideMode();
     } else {
@@ -1822,7 +1876,7 @@ const App: React.FC = () => {
     if (document.querySelector('[data-plannotator-confirm-dialog="true"]')) return true;
     if (showExport || showImport ||
         showSourceFileEditWarning ||
-        showExitWarning || showAgentWarning || showPermissionModeSetup || pendingPasteImage) return true;
+        showExitWarning || showPermissionModeSetup || pendingPasteImage) return true;
     return submitted || isSubmitting || isExiting;
   }, [
     archive.archiveMode,
@@ -1831,7 +1885,6 @@ const App: React.FC = () => {
     showImport,
     showSourceFileEditWarning,
     showExitWarning,
-    showAgentWarning,
     showPermissionModeSetup,
     pendingPasteImage,
     submitted,
@@ -1884,6 +1937,7 @@ const App: React.FC = () => {
   // available everywhere: a linked-doc navigation can flip the surface to HTML
   // while focus mode is active, and without the exit path that layout is stuck.
   const handleToggleFocusMode = useCallback(() => {
+    annotateOpenViewSettledRef.current = true;
     const action = resolveFocusShortcutAction({
       canUseWideMode: canUseWideMode && !isHtmlSurface,
       wideModeType,
@@ -2894,7 +2948,15 @@ const App: React.FC = () => {
   useEffect(() => {
     if (!isApiMode || isSharedSession) return;
     setRefCardTransport(refCardRouteTransport('/api/ref'));
-    return () => setRefCardTransport(null);
+    const removeLinearCards = registerRefCardProvider(linearLinkCardProvider);
+    const removeProfileCards = registerRefCardProvider(profileLinkCardProvider);
+    const removeXCards = registerRefCardProvider(xProfileCardProvider);
+    return () => {
+      removeLinearCards();
+      removeProfileCards();
+      removeXCards();
+      setRefCardTransport(null);
+    };
   }, [isApiMode, isSharedSession]);
 
   // The user's current direct-edit text: the open editor buffer, else the
@@ -2990,7 +3052,7 @@ const App: React.FC = () => {
   );
 
   // Auto-save annotation drafts
-  const { draftBanner, restoreDraft, scheduleDraftSave, scheduleDraftSaveAfterSubmitFailure, getDraftGeneration, dismissDraft, flushPendingSave: flushSessionDraft } = useAnnotationDraft({
+  const annotateDraft = useAnnotationDraft({
     annotations: draftAnnotations,
     codeAnnotations,
     globalAttachments: draftGlobalAttachments,
@@ -3004,6 +3066,7 @@ const App: React.FC = () => {
     // banner into the next session for this plan. Saving resumes if it fails.
     submitted: !!submitted || isSubmitting,
   });
+  const { draftBanner, draftChecked, restoreDraft, scheduleDraftSave, scheduleDraftSaveAfterSubmitFailure, getDraftGeneration, dismissDraft, flushPendingSave: flushSessionDraft } = annotateDraft;
   flushPendingDraftsRef.current = () => {
     flushSessionDraft();
     flushDocumentDrafts();
@@ -3444,6 +3507,7 @@ const App: React.FC = () => {
   }, [isEditingMarkdown, usesDocumentScroll]);
 
   const handleEditToggle = useCallback(() => {
+    annotateOpenViewSettledRef.current = true;
     captureEditScroll();
     if (isEditingMarkdown) {
       commitMarkdownEdits();
@@ -3475,6 +3539,33 @@ const App: React.FC = () => {
     setIsEditingMarkdown(true);
   }, [activeEditableDocument, displayedMarkdown, editableDocuments, isEditingMarkdown, commitMarkdownEdits, captureEditScroll]);
   handleEditToggleRef.current = handleEditToggle;
+
+  // Open the annotate session in its configured view (config.json
+  // `annotateView`), once. A view the toolbar does not offer here falls back
+  // to today's default; Edit also waits for the saved-draft lookup and stays
+  // off when a draft is offered, so restoring it is never refused.
+  useEffect(() => {
+    if (annotateOpenViewSettledRef.current || isLoading || !isApiMode) return;
+    if (configuredAnnotateView === 'edit' && !draftChecked) return;
+    annotateOpenViewSettledRef.current = true;
+    const view = resolveAnnotateOpenView(configuredAnnotateView, {
+      toolbarShown: annotateMode && !isCompactTouchLayout && !isPlanDiffActive && !archive.archiveMode && !isHtmlSurface
+        && !goalSetupMode && !(annotateSource === 'folder' && !markdown && !linkedDocHook.isActive),
+      canUseWideMode,
+      canEditMarkdown,
+    });
+    if (view === 'edit' && draftBanner) return;
+    // Applied on the next render, after the initial sidebar effect's own
+    // update, so leaving the view restores the layout the session opened with.
+    if (view) setPendingAnnotateOpenView(view);
+  }, [annotateMode, annotateSource, archive.archiveMode, canEditMarkdown, canUseWideMode, configuredAnnotateView, draftBanner, draftChecked, goalSetupMode, isApiMode, isCompactTouchLayout, isHtmlSurface, isLoading, isPlanDiffActive, linkedDocHook.isActive, markdown]);
+  useEffect(() => {
+    if (!pendingAnnotateOpenView) return;
+    setPendingAnnotateOpenView(null);
+    if (wideModeType !== null || isEditingMarkdown) return;
+    if (pendingAnnotateOpenView === 'edit') handleEditToggle();
+    else enterViewMode(pendingAnnotateOpenView);
+  }, [enterViewMode, handleEditToggle, isEditingMarkdown, pendingAnnotateOpenView, wideModeType]);
 
   // Restore after the swap has committed. Two timing facts decide the shape:
   // the editor publishes its handle, and establishes its height, in its own
@@ -3929,7 +4020,7 @@ const App: React.FC = () => {
 
     const dirs = sourceWatchSubscription.dirs;
     const timers = new Map<string, ReturnType<typeof setTimeout>>();
-    const source = new EventSource(`/api/reference/files/stream?${sourceWatchSubscription.query}`);
+    const source = new SharedEventSource(`/api/reference/files/stream?${sourceWatchSubscription.query}`);
 
     const schedule = (dir?: string) => {
       const key = dir ?? '*';
@@ -3963,8 +4054,7 @@ const App: React.FC = () => {
   }, [sourceWatchSubscription.key]);
 
   const handleTaterModeChange = useCallback((enabled: boolean) => {
-    setTaterMode(enabled);
-    storage.setItem('plannotator-tater-mode', String(enabled));
+    configStore.set('taterMode', enabled);
   }, []);
 
   const handleEditorModeChange = (mode: EditorMode) => {
@@ -3983,9 +4073,10 @@ const App: React.FC = () => {
       return;
     }
     setInputMethod(method);
-    // Surface-scoped persistence: an explicit choice made on the HTML surface
-    // sticks for HTML sessions only; markdown keeps its own preference.
-    saveInputMethod(method, isHtmlSurface ? 'html' : 'markdown');
+    // Only the markdown surface reaches here (HTML returned above). Its choice
+    // goes through the config registry, so it syncs to config.json's
+    // displayOptions.inputMethod; the cookie is the same one utils/inputMethod reads.
+    configStore.set('inputMethod', method);
   };
 
   // Raw-HTML surfaces resolve their own input-method preference (default:
@@ -3996,10 +4087,25 @@ const App: React.FC = () => {
   useEffect(() => {
     if (prevSurfaceRef.current === isHtmlSurface) return;
     prevSurfaceRef.current = isHtmlSurface;
-    const method = getInputMethod(isHtmlSurface ? 'html' : 'markdown');
+    const method = isHtmlSurface ? getInputMethod('html') : configStore.get('inputMethod');
     setInputMethod(method);
     setCompactInputMethod(method);
   }, [isHtmlSurface]);
+
+  // The markdown selection mode can arrive from config.json after mount:
+  // configStore.init() runs once /api/plan answers, after the initial state was
+  // taken from the cookie. Apply the stored value when it changes (not on
+  // mount, where the cookie read above already decided).
+  const storedInputMethod = useConfigValue('inputMethod');
+  const prevStoredInputMethodRef = useRef(storedInputMethod);
+  useEffect(() => {
+    if (prevStoredInputMethodRef.current === storedInputMethod) return;
+    prevStoredInputMethodRef.current = storedInputMethod;
+    if (isHtmlSurface || liveApp) return;
+    setInputMethod(storedInputMethod);
+    setCompactInputMethod(storedInputMethod);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- only a stored-value change applies; a surface flip is handled above
+  }, [storedInputMethod]);
 
   // Alt/Option key: hold to temporarily switch, double-tap to toggle
   useInputMethodSwitch(effectiveInputMethod, handleInputMethodChange);
@@ -4073,7 +4179,7 @@ const App: React.FC = () => {
         if (!res.ok) throw new Error('Not in API mode');
         return res.json();
       })
-      .then((data: { plan: string; origin?: Origin; mode?: 'annotate' | 'annotate-last' | 'annotate-folder' | 'annotate-app' | 'annotate-bundle' | 'archive' | 'goal-setup'; bundle?: unknown; goalSetup?: GoalSetupBundle; filePath?: string; appUrl?: string; targetUrl?: string; liveToken?: string; sourceInfo?: string; title?: string; sourceConverted?: boolean; sourceSave?: SourceSaveCapability; gate?: boolean; approvalNotesSupported?: boolean; clientLease?: AnnotateClientLeaseConfig; renderAs?: DocumentRenderAs; rawHtml?: string; shareHtml?: string; diffHtml?: string; convertHtml?: boolean; sharingEnabled?: boolean; shareBaseUrl?: string; pasteApiUrl?: string; repoInfo?: { display: string; branch?: string; host?: string }; previousPlan?: string | null; versionInfo?: { version: number; totalVersions: number; project: string }; liveVersions?: boolean; planRevision?: number; serverSession?: string; archivePlans?: ArchivedPlan[]; projectRoot?: string; planDir?: string; planPath?: string; planFilePath?: string; isWSL?: boolean; notion?: boolean; markdownExtensions?: string[]; documentDrafts?: boolean; serverConfig?: { displayName?: string; gitUser?: string; autoUpdate?: boolean; autoUpdateEnv?: boolean; updateCheck?: boolean; updateCheckEnv?: boolean }; autoUpdateNotice?: unknown; updateAvailable?: unknown; updateCheckFailing?: unknown; autoUpdateSupported?: boolean; autoUpdateActive?: boolean; recentMessages?: PickerMessage[]; hostMessages?: unknown; agentTerminal?: AgentTerminalCapability; feedbackTemplates?: AnnotateFeedbackTemplates }) => {
+      .then((data: { plan: string; origin?: Origin; mode?: 'annotate' | 'annotate-last' | 'annotate-folder' | 'annotate-app' | 'annotate-bundle' | 'archive' | 'goal-setup'; bundle?: unknown; goalSetup?: GoalSetupBundle; filePath?: string; appUrl?: string; targetUrl?: string; liveToken?: string; sourceInfo?: string; title?: string; sourceConverted?: boolean; sourceSave?: SourceSaveCapability; gate?: boolean; approvalNotesSupported?: boolean; clientLease?: AnnotateClientLeaseConfig; renderAs?: DocumentRenderAs; rawHtml?: string; shareHtml?: string; diffHtml?: string; convertHtml?: boolean; sharingEnabled?: boolean; shareBaseUrl?: string; pasteApiUrl?: string; repoInfo?: { display: string; branch?: string; host?: string }; previousPlan?: string | null; versionInfo?: { version: number; totalVersions: number; project: string }; liveVersions?: boolean; planRevision?: number; serverSession?: string; archivePlans?: ArchivedPlan[]; projectRoot?: string; planDir?: string; planPath?: string; planFilePath?: string; isWSL?: boolean; notion?: boolean; markdownExtensions?: string[]; documentDrafts?: boolean; serverConfig?: { displayName?: string; gitUser?: string; annotateView?: unknown; autoUpdate?: boolean; autoUpdateEnv?: boolean; updateCheck?: boolean; updateCheckEnv?: boolean }; autoUpdateNotice?: unknown; updateAvailable?: unknown; updateCheckFailing?: unknown; autoUpdateSupported?: boolean; autoUpdateActive?: boolean; recentMessages?: PickerMessage[]; hostMessages?: unknown; agentTerminal?: AgentTerminalCapability; feedbackTemplates?: AnnotateFeedbackTemplates }) => {
         // Initialize config store with server-provided values (config file > cookie > default)
         configStore.init(data.serverConfig);
         // Save to Notion: offered only when the server has NOTION_TOKEN and the session is local.
@@ -4116,8 +4222,6 @@ const App: React.FC = () => {
           // proxy origin. No rawHtml, no version fields, no sharing.
           setRenderAs('html');
           setMarkdown('');
-          // Live sessions open ARMED like every HTML surface (htmlAnnotateArmed
-          // defaults true): pinpoint is the default, Esc drops to Interact.
           setLiveApp({
             appUrl: data.appUrl,
             origin: new URL(data.appUrl).origin,
@@ -4170,14 +4274,14 @@ const App: React.FC = () => {
         setApprovalNotesSupported(data.approvalNotesSupported === true);
         if (data.mode === 'annotate' || data.mode === 'annotate-last' || folderLike || data.mode === 'annotate-app') {
           setAnnotateMode(true);
+          setAnnotateSource(data.mode === 'annotate-last' ? 'message' : folderLike ? 'folder' : 'file');
+          setHtmlAnnotateArmed(configStore.get('htmlAnnotateOnStartup'));
+          setConfiguredAnnotateView(parseAnnotateOpenView(data.serverConfig?.annotateView));
           setGate(data.gate ?? false);
           setClientLease(data.clientLease ?? null);
         }
         if (folderLike) {
           sidebar.open('files');
-        }
-        if (data.mode === 'annotate' || data.mode === 'annotate-last' || folderLike || data.mode === 'annotate-app') {
-          setAnnotateSource(data.mode === 'annotate-last' ? 'message' : folderLike ? 'folder' : 'file');
         }
         if (data.mode === 'annotate-last' && data.recentMessages && data.recentMessages.length > 0) {
           messageStateCacheRef.current = new Map();
@@ -4290,7 +4394,7 @@ const App: React.FC = () => {
     if (typeof EventSource === 'undefined') return;
     if (!shouldConnectAnnotateClientLease({ annotateMode, isSharedSession, submitted, clientLease })) return;
 
-    const stream = openAnnotateClientLeaseStream(EventSource);
+    const stream = openAnnotateClientLeaseStream(SharedEventSource);
     return () => stream.close();
   }, [annotateMode, isSharedSession, submitted, clientLease]);
 
@@ -4757,8 +4861,10 @@ const App: React.FC = () => {
       if (planEnd) body.reviewEnd = planEnd;
       sentFeedback = body.feedback;
 
+      flushToolbarCounts();
       const res = await fetch(withDraftClient('/api/approve'), {
         method: 'POST',
+        signal: decisionSendSignal(),
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(withServerSession(body)),
       }).catch(throwUnreachable);
@@ -4968,8 +5074,10 @@ const App: React.FC = () => {
       const planSaveSettings = getPlanSaveSettings();
       const payload = getCurrentFeedbackPayload(checkedSavedFileChanges);
       sentPayload = payload;
+      flushToolbarCounts();
       const res = await fetch(withDraftClient('/api/deny'), {
         method: 'POST',
+        signal: decisionSendSignal(),
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(withServerSession({
           draftGeneration: getDraftGeneration(),
@@ -5107,8 +5215,10 @@ const App: React.FC = () => {
         ...(isEmptyFeedbackSentinel(feedback) ? { nothingToSend: true } : {}),
         ...(ending ? { reviewEnd: ending } : {}),
       };
+      flushToolbarCounts();
       const res = await fetch(withDraftClient('/api/feedback'), {
         method: 'POST',
+        signal: decisionSendSignal(),
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(withServerSession(body)),
       }).catch(throwUnreachable);
@@ -5178,8 +5288,10 @@ const App: React.FC = () => {
       const end = reviewLoop.available ? reviewLoopEndState(reviewLoop.index, 'approved') : null;
       const feedback = notes;
       sentFeedback = feedback;
+      flushToolbarCounts();
       const res = await fetch(withDraftClient('/api/approve'), {
         method: 'POST',
+        signal: decisionSendSignal(),
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ ...withServerSession(buildAnnotateApprovalBody({
           supported: approvalNotesSupported,
@@ -5219,6 +5331,7 @@ const App: React.FC = () => {
   const handleAnnotateExit = useCallback(async () => {
     setIsExiting(true);
     try {
+      flushToolbarCounts();
       // The review loop: Close tells the agent how the review ended too (today's Close posts no body).
       const closing = reviewLoop.available ? reviewLoopEndState(reviewLoop.index, 'closed') : null;
       const res = await fetch(withDraftClient(withServerSessionQuery(withDraftGeneration('/api/exit'))), {
@@ -5333,7 +5446,7 @@ const App: React.FC = () => {
       // Don't intercept if any modal is open
       if (showExport || showImport ||
           showSourceFileEditWarning ||
-          showExitWarning || showAgentWarning || showPermissionModeSetup || pendingPasteImage) return;
+          showExitWarning || showPermissionModeSetup || pendingPasteImage) return;
 
       // Don't intercept if already submitted, submitting, or exiting
       if (submitted || isSubmitting || isExiting || goalSetupAction.isSubmitting) return;
@@ -5365,6 +5478,12 @@ const App: React.FC = () => {
 
       e.preventDefault();
 
+      // Mod+Shift+Enter opens the note composer instead of submitting.
+      if (e.shiftKey) {
+        setDecisionNoteRequest((n) => n + 1);
+        return;
+      }
+
       // Mod+Enter always equals the visible header primary, in annotate and
       // plan review alike: one submitPrimaryDecision for keyboard, header and
       // compact (spec §4; #1057 brought plan review onto it).
@@ -5374,7 +5493,7 @@ const App: React.FC = () => {
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [
-    showExport, showImport, showSourceFileEditWarning, showExitWarning, showAgentWarning,
+    showExport, showImport, showSourceFileEditWarning, showExitWarning,
     showPermissionModeSetup, pendingPasteImage,
     submitted, isSubmitting, isExiting, goalSetupAction.isSubmitting, isApiMode, documentReadOnly, isEditingMarkdown, linkedDocHook.isActive, annotations.length, codeAnnotations.length, externalAnnotations.length, annotateMode,
     hasFeedbackToSend, goalSetupMode, goalSetupAction.canSubmit, isAgentTerminalReady,
@@ -6129,6 +6248,7 @@ const App: React.FC = () => {
   const askDocumentLatchRef = useRef<AskDocumentLatch>(EMPTY_ASK_DOCUMENT_LATCH);
 
   const aiChat = useAIChat({
+    storageKey: isLoading ? null : aiChatStorageKey(currentServerSession(), 'editor'),
     context: aiContext,
     providerId: aiConfig.providerId,
     model: aiConfig.model,
@@ -6329,6 +6449,9 @@ const App: React.FC = () => {
   // If a user adds code comments and hits the callback button, those comments are silently dropped.
   // Fix: either disable callbacks when codeAnnotations exist, or include annotationsOutput in the payload.
   const callbackConfig = React.useMemo(() => getCallbackConfig(), []);
+  // The bot's answer may name where the link came from: the done screen shows
+  // it as a link the person clicks (never an automatic move; see callback.ts).
+  const [callbackReturnLink, setCallbackReturnLink] = useState<ReturnLink | null>(null);
 
   const callCallback = React.useCallback(async (action: CallbackAction) => {
     if (!callbackConfig || isSubmitting) return;
@@ -6343,6 +6466,7 @@ const App: React.FC = () => {
       if (result) {
         if (result.type === 'success') {
           toast.success(result.message);
+          setCallbackReturnLink(result.returnLink ?? null);
           setSubmitted(action === CallbackAction.Approve ? 'approved' : 'denied');
         } else {
           toast.error(result.message);
@@ -6675,7 +6799,7 @@ const App: React.FC = () => {
 
       if (showExport ||
           showSourceFileEditWarning ||
-          showExitWarning || showAgentWarning || showPermissionModeSetup || pendingPasteImage) return;
+          showExitWarning || showPermissionModeSetup || pendingPasteImage) return;
 
       if (submitted || !isApiMode) return;
 
@@ -6712,7 +6836,7 @@ const App: React.FC = () => {
     window.addEventListener('keydown', handleSaveShortcut);
     return () => window.removeEventListener('keydown', handleSaveShortcut);
   }, [
-    showExport, showSourceFileEditWarning, showExitWarning, showAgentWarning,
+    showExport, showSourceFileEditWarning, showExitWarning,
     showPermissionModeSetup, pendingPasteImage,
     submitted, isApiMode, documentReadOnly, isEditingMarkdown, handleSaveEditedSourceFile, displayedMarkdown, annotationsOutput,
   ]);
@@ -6730,7 +6854,7 @@ const App: React.FC = () => {
     const handlePrintShortcut = (e: KeyboardEvent) => {
       const blocked = showExport ||
           showSourceFileEditWarning ||
-          showExitWarning || showAgentWarning || showPermissionModeSetup || !!pendingPasteImage || submitted;
+          showExitWarning || showPermissionModeSetup || !!pendingPasteImage || submitted;
       if (!shouldPrintOnKey(e, blocked)) return;
 
       e.preventDefault();
@@ -6740,7 +6864,7 @@ const App: React.FC = () => {
     window.addEventListener('keydown', handlePrintShortcut);
     return () => window.removeEventListener('keydown', handlePrintShortcut);
   }, [
-    showExport, showSourceFileEditWarning, showExitWarning, showAgentWarning,
+    showExport, showSourceFileEditWarning, showExitWarning,
     showPermissionModeSetup, pendingPasteImage, submitted, handlePrint,
   ]);
 
@@ -6790,36 +6914,22 @@ const App: React.FC = () => {
 
   // --- Plan review's decision control (#1057) -----------------------------
   // Every plan approval goes through requestPlanApprove, so the unsaved file
-  // edit warning and OpenCode's "Agent Not Found" check run on every approve
-  // path (the primary, Approve with notes, the discard confirm, a note). The
-  // Agent Not Found dialog's "Approve Anyway" runs the captured continuation,
-  // so a confirmed discard stays a bare approval there too. Both resolve true
-  // only once the decision is recorded.
-  const agentWarningContinuationRef = useRef<(() => void) | null>(null);
+  // edit warning runs on every approve path (the primary, Approve with notes,
+  // the discard confirm, a note). It resolves true only once the decision is
+  // recorded. An OpenCode agent set to run after approval that OpenCode does
+  // not have never holds the approval up: OpenCode approves without
+  // switching and its toast names the agent it could not find (agent-switch.ts).
   const requestPlanApprove = useCallback((options?: { discardFeedback?: boolean }): Promise<boolean> =>
     new Promise<boolean>((resolve) => {
       const approve = () => {
-        const h = headerHandlersRef.current;
-        if (origin === 'opencode') {
-          const warning = h.getAgentWarning();
-          if (warning) {
-            agentWarningContinuationRef.current = () => {
-              void headerHandlersRef.current.handleApprove(options);
-            };
-            setAgentWarningMessage(warning);
-            setShowAgentWarning(true);
-            resolve(false);
-            return;
-          }
-        }
-        void h.handleApprove(options).then(resolve);
+        void headerHandlersRef.current.handleApprove(options).then(resolve);
       };
       if (maybeConfirmUnsavedSourceFileEdits('approve', approve)) {
         resolve(false);
         return;
       }
       approve();
-    }), [maybeConfirmUnsavedSourceFileEdits, origin]);
+    }), [maybeConfirmUnsavedSourceFileEdits]);
 
   // Deny carries every kind of feedback (direct edits included): on Claude
   // Code's classic hook it is the only channel whose output reaches the agent.
@@ -6852,11 +6962,11 @@ const App: React.FC = () => {
     if (pendingDispatchInFlightRef.current) return;
     const { route, approvalFraming } = pending;
     if (!annotateMode) {
-      // Plan review: the request helpers own the unsaved-edit and agent
-      // warnings. A note queued on 'approve' rides the approval's notes.
+      // Plan review: the request helpers own the unsaved-edit warning. A note
+      // queued on 'approve' rides the approval's notes.
       // Unlike annotate (L3), a plan decision is NEVER left armed: after a
-      // refusal (409 plan_revised), a cancelled warning (Agent Not Found,
-      // unsaved file edits) or a failed POST, the note is an ordinary general
+      // refusal (409 plan_revised), a cancelled warning (unsaved file edits)
+      // or a failed POST, the note is an ordinary general
       // comment and the primary means what its label says (Send Feedback),
       // so the reviewer decides again from scratch. A warning confirmed later
       // runs its own continuation, which posts the decision on its own.
@@ -7471,9 +7581,8 @@ const App: React.FC = () => {
           : []),
         // HTML/live surfaces on the compact touch shell: the desktop pen and
         // eye toggles are header-only and hidden here, and Mod+Shift+A is
-        // keyboard-only, so without these menu actions a touch user has NO
-        // way to disarm annotate mode (every tap annotates, the page beneath
-        // is unreachable) or to bring hidden tools back.
+        // keyboard-only. These menu actions let touch users switch modes
+        // and bring hidden tools back.
         ...(isHtmlSurface && !documentReadOnly
           ? [{
               id: 'annotate' as const,
@@ -7509,10 +7618,8 @@ const App: React.FC = () => {
           : []),
       ];
 
-  const planMaxWidth = useMemo(() => {
-    const widths: Record<PlanWidth, number> = { compact: 832, default: 1040, wide: 1280 };
-    return widths[uiPrefs.planWidth] ?? 832;
-  }, [uiPrefs.planWidth]);
+  // Wide has no cap: the document fills the space between the side panels.
+  const planMaxWidth = useMemo(() => getPlanMaxWidth(uiPrefs.planWidth), [uiPrefs.planWidth]);
   const annotateReaderMaxWidth = canUseWideMode && wideModeType === 'wide' ? null : planMaxWidth;
   const agentTerminalPanel = shouldRenderAgentTerminal && agentTerminalCapability ? (
     <div
@@ -7566,6 +7673,17 @@ const App: React.FC = () => {
     !isSharedSession &&
     !goalSetupMode &&
     !showPermissionModeSetup;
+  // The launch dialog (the launch switch; LaunchAnnouncement.tsx): FIRST on the load it is due, as the page opens and
+  // before the reader starts working, ahead of every announcement below and the star ask, which yield on that load
+  // (`launch.holds`). It waits behind the look-and-feel chooser and the two setup flows, as they do. Never on a
+  // shared, archive or read-only page, or the share portal; the VS Code panel shows it too.
+  const launch = useLaunchAnnouncement({
+    ready: !isLoading,
+    eligible:
+      isApiMode && !isSharedSession && !archive.archiveMode
+      && !goalSetupMode && !showPermissionModeSetup && !shouldShowLookAndFeelAnnouncement,
+    firstRunWindow: true,
+  });
   // LAST in this app's first-run sequence: it asks for no decision, so it waits
   // behind the look-and-feel chooser and the two setup flows. Archive browsing
   // and a read-only shared plan have no one to address, so it is deferred there
@@ -7580,7 +7698,7 @@ const App: React.FC = () => {
     readOnlySession: isSharedSession || archive.archiveMode || !isApiMode,
     compact: isCompactTouchLayout,
     otherFirstRunDialogVisible:
-      shouldShowLookAndFeelAnnouncement || goalSetupMode || showPermissionModeSetup,
+      shouldShowLookAndFeelAnnouncement || goalSetupMode || showPermissionModeSetup || launch.holds,
   });
   const terminalToolsShownThisLoad = useLatchedTrue(shouldShowTerminalToolsAnnouncement);
   // The Plannotator Inbox announcement: after the terminal-tools one (never on
@@ -7597,7 +7715,8 @@ const App: React.FC = () => {
       shouldShowLookAndFeelAnnouncement
       || goalSetupMode
       || showPermissionModeSetup
-      || shouldShowTerminalToolsAnnouncement,
+      || shouldShowTerminalToolsAnnouncement
+      || launch.holds,
     earlierAnnouncementTakesThisLoad:
       terminalToolsShownThisLoad || (terminalToolsIntroPending && !isCompactTouchLayout),
   });
@@ -7626,7 +7745,8 @@ const App: React.FC = () => {
       || goalSetupMode
       || showPermissionModeSetup
       || shouldShowTerminalToolsAnnouncement
-      || inboxTakesThisLoad,
+      || inboxTakesThisLoad
+      || launch.holds,
   });
   const showAskSessionAnnouncement = useFirstRunAnnouncementWindow({
     pending: askSessionIntroPending,
@@ -7655,7 +7775,8 @@ const App: React.FC = () => {
         || showPermissionModeSetup
         || shouldShowTerminalToolsAnnouncement
         || showInboxAnnouncement
-        || showAskSessionAnnouncement,
+        || showAskSessionAnnouncement
+        || launch.holds,
       earlierAnnouncementMayShow:
         inboxTakesThisLoad
         || askSessionShownThisLoad
@@ -7674,9 +7795,19 @@ const App: React.FC = () => {
       || shouldShowTerminalToolsAnnouncement
       || showInboxAnnouncement
       || showAskSessionAnnouncement
-      || showAgentToolAnnouncement,
+      || showAgentToolAnnouncement
+      || launch.open,
     autoUpdateActive,
     suppressed: openedWithHash || isSharedSession || archive.archiveMode || !isApiMode,
+  });
+  // The "Star the repo" ask (approval "star-ask"): claimed once the page loads (the server stops on the decision),
+  // shown on the done screen only, once a decision was sent (approved, feedback, done; never a closed session or goal
+  // setup's answers), with the announcements' gates (never a shared, archive or read-only page, the share portal, or
+  // the VS Code webview), and never on a load that showed the launch dialog. The server decides the rest.
+  const starAskFooter = useStarAskDoneScreen({
+    ready: !isLoading,
+    decided: (submitted === 'approved' || submitted === 'denied' || submitted === 'done') && !goalSetupMode,
+    eligible: isApiMode && !goalSetupMode && !isSharedSession && !archive.archiveMode && !isVSCodeWebview() && !launch.shownThisLoad,
   });
   // Read from the host alone, not agentToolOfferApplies: once "Turn it on"
   // succeeds the setting is on, and the open offer must stay to say so.
@@ -7694,6 +7825,17 @@ const App: React.FC = () => {
   const effectiveCompactNavigatorTab = compactNavigatorTabs.includes(compactNavigatorTab)
     ? compactNavigatorTab
     : (compactNavigatorTabs[0] ?? 'toc');
+
+  useEdgeSwipe({
+    enabled: isCompactTouchLayout && (compactNavigatorAvailable || isCompactAnnotationsOpen || isCompactAIOpen)
+      && compactPlanSurface.type !== 'review' && !goalSetupMode,
+    drag: { left: navigatorDrag.gesture },
+    panel: isCompactNavigatorOpen ? {
+      side: 'left', selector: navigatorSelector, onClose: closeCompactNavigator, trackDrag: true,
+    } : isCompactAnnotationsOpen || isCompactAIOpen ? {
+      side: 'right', selector: `#pn-compact-plan-${compactPlanSurface.type}`, onClose: closeCompactPlanSurface,
+    } : undefined,
+  });
 
   useEffect(() => {
     if (isCompactNavigatorOpen && !compactNavigatorAvailable) {
@@ -7766,6 +7908,8 @@ const App: React.FC = () => {
     return (
       <SidebarContainer
         presentation={presentation}
+        closing={compact && navigatorPresence.closing}
+        scrollPositions={compact ? navigationScrollPositions.current : undefined}
         activeTab={compact ? effectiveCompactNavigatorTab : sidebar.activeTab}
         onTabChange={handleNavigatorTabChange}
         onClose={compact ? closeCompactNavigator : sidebar.close}
@@ -7962,12 +8106,14 @@ const App: React.FC = () => {
 
   return (
     <ThemeProvider defaultTheme="dark" manageFavicon>
+      <NativeDiagramProvider>
       <TooltipProvider disableHoverableContent>
       <div
         ref={refCardRootRef}
         data-print-region="root"
         data-pn-browser-canvas={browserCanvas}
         data-pn-compact-touch-layout={usesDocumentScroll ? 'true' : undefined}
+        data-pn-swipe-surface={usesDocumentScroll || undefined}
         data-pn-document-scroll={usesDocumentScroll ? 'true' : undefined}
         className={`pn-app-viewport flex flex-col ${usesDocumentScroll ? 'overflow-visible' : 'overflow-hidden'} ${browserCanvas === 'card' ? 'bg-card' : 'bg-background'}`}
       >
@@ -8017,6 +8163,7 @@ const App: React.FC = () => {
           reviewLiveMode={reviewLoop.available && !documentReadOnly && !submitted ? { on: reviewLoop.liveMode, onToggle: toggleLiveMode } : undefined}
           annotateDecision={annotateMode ? annotateDecision : undefined}
           planDecision={annotateMode ? undefined : planDecision}
+          decisionNoteRequest={decisionNoteRequest}
           callbackConfig={callbackConfig}
           taterMode={taterMode}
           mobileSettingsOpen={mobileSettingsOpen}
@@ -8041,7 +8188,7 @@ const App: React.FC = () => {
           onArchiveDone={archive.done}
           onTaterModeChange={handleTaterModeChange}
           onIdentityChange={handleIdentityChange}
-          onUIPreferencesChange={setUiPrefs}
+          onUIPreferencesChange={handleUIPreferencesChange}
           onPermissionModeChange={setPermissionMode}
           onOpenSettings={handleOpenSettings}
           onCloseSettings={handleCloseSettings}
@@ -8072,11 +8219,12 @@ const App: React.FC = () => {
             viewport, which makes every "jump to heading" tap a silent no-op. */}
         <ScrollViewportProvider viewport={scrollViewport}>
 
-        {isCompactNavigatorOpen && compactNavigatorAvailable && renderPlanSidebar('overlay')}
+        {navigatorPresence.present && compactNavigatorAvailable && renderPlanSidebar('overlay')}
 
-        {isCompactAnnotationsOpen && (
+        {annotationsPresence.present && (
           <CompactPlanStage
             id="pn-compact-plan-annotations"
+            closing={annotationsPresence.closing}
             title="Annotations"
             subtitle={compactDocumentTitle}
             count={feedbackAnnotationCount}
@@ -8088,9 +8236,10 @@ const App: React.FC = () => {
           </CompactPlanStage>
         )}
 
-        {isCompactAIOpen && canUseAskAI && (
+        {aiPresence.present && canUseAskAI && (
           <CompactPlanStage
             id="pn-compact-plan-ai"
+            closing={aiPresence.closing}
             title="Ask AI"
             subtitle={compactDocumentTitle}
             count={visibleAIMessages.length}
@@ -8105,6 +8254,7 @@ const App: React.FC = () => {
         {isCompactReviewOpen && compactReviewActions.length > 0 && (
           <CompactPlanStage
             id="pn-compact-plan-review"
+            animated={false}
             title="Review"
             subtitle={compactDocumentTitle}
             onClose={closeCompactPlanSurface}
@@ -8297,7 +8447,7 @@ const App: React.FC = () => {
                   <GoalSetupSurface
                     ref={goalSetupSurfaceRef}
                     bundle={goalSetupBundle}
-                    maxWidth={planMaxWidth}
+                    maxWidth={goalSetupMaxWidth(uiPrefs.planWidth)}
                     onActionStateChange={setGoalSetupAction}
                     onSubmitted={() => setSubmitted('approved')}
                   />
@@ -8566,6 +8716,11 @@ const App: React.FC = () => {
                     maxWidth={annotateReaderMaxWidth}
                     onOpenLinkedDoc={handleOpenLinkedDoc}
                     onOpenCodeFile={codeFilePopout.open}
+                    onOpenDiagramFile={!projectRoot || !isApiMode ? undefined : (ref) => {
+                      const path = `${projectRoot.replace(/[\\/]$/, '')}/${ref.path}`;
+                      if (/\.(?:mdx?|adoc|asciidoc|html?|diagram\.json)$/i.test(ref.path)) handleOpenLinkedDoc(path);
+                      else codeFilePopout.open(path + (ref.start ? `:${ref.start}${ref.end ? `-${ref.end}` : ''}` : ''));
+                    }}
                     linkedDocInfo={
                       linkedDocHook.isActive
                         ? {
@@ -8824,32 +8979,6 @@ const App: React.FC = () => {
           />
         )}
 
-        {/* OpenCode agent not found warning dialog */}
-        <ConfirmDialog
-          isOpen={showAgentWarning}
-          onClose={() => {
-            agentWarningContinuationRef.current = null;
-            setShowAgentWarning(false);
-          }}
-          onConfirm={() => {
-            const approve = agentWarningContinuationRef.current ?? (() => { void handleApprove(); });
-            agentWarningContinuationRef.current = null;
-            setShowAgentWarning(false);
-            approve();
-          }}
-          title="Agent Not Found"
-          message={agentWarningMessage}
-          subMessage={
-            <>
-              You can change the agent in <strong>Settings</strong>, or approve anyway and OpenCode will use the default agent.
-            </>
-          }
-          confirmText="Approve Anyway"
-          cancelText="Cancel"
-          variant="warning"
-          showCancel
-        />
-
         {/* Shared URL load failure warning */}
         <ConfirmDialog
           isOpen={!!shareLoadError && !isApiMode}
@@ -8951,6 +9080,10 @@ const App: React.FC = () => {
                     : `${agentName} will revise the plan based on your feedback.`
           }
           agentLabel={agentName}
+          footer={starAskFooter}
+          links={callbackReturnLink && (submitted === 'approved' || submitted === 'denied')
+            ? [{ ...callbackReturnLink, sameTab: true }]
+            : undefined}
         />}
 
         <LookAndFeelAnnouncementDialog
@@ -8960,6 +9093,9 @@ const App: React.FC = () => {
           onToggleGrid={(v) => configStore.set('gridEnabled', v)}
           onDismiss={dismissLookAndFeelAnnouncement}
         />
+
+        {/* The launch dialog: first on the load it is due; the others yield. */}
+        {launch.dialog}
 
         {/* One-time Plannotator TUI + Herdr Annotate announcement, shared with
             the code review editor. Renders only once the look-and-feel chooser
@@ -9015,6 +9151,7 @@ const App: React.FC = () => {
         />
       </div>
       </TooltipProvider>
+      </NativeDiagramProvider>
     </ThemeProvider>
   );
 };

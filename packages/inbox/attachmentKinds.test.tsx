@@ -7,11 +7,15 @@
  * an image comment names its marked-up copy, a code comment its lines.
  */
 import { afterEach, expect, test } from 'bun:test';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import type { InboxAnnotationRecord, InboxAttachmentState } from '@plannotator/core/inbox-types';
 import { attachmentFeedback, codeCommentAnnotation, imageCommentAnnotation } from './attachments';
 import { inboxImageSrcResolver } from './images';
+import { parseSheet } from '../ui/scripts/build-inbox-thread-css';
+import { expectFocusOn } from '../../tests/helpers/focus';
 
 const hasDom = typeof document !== 'undefined';
 const { AttachmentPane } = (hasDom ? await import('./components/AttachmentPane') : {}) as typeof import('./components/AttachmentPane');
@@ -74,14 +78,39 @@ test.skipIf(!hasDom)('an image shows inline in the message and as a tile with it
   const inline = host!.querySelector<HTMLButtonElement>(`[data-gallery-image="${shot.id}"]`)!;
   expect(inline).not.toBeNull();
   // (happy-dom fails every image load, so the frame's src is read off the frame.)
-  expect(inline.querySelector('.ib-gal-frame')!.getAttribute('data-src')).toBe(route);
+  // A frame is a few hundred pixels wide: the 1280-wide picture loads as a copy 800 wide.
+  expect(inline.querySelector('.ib-gal-frame')!.getAttribute('data-src')).toBe(`${route}?w=800`);
   expect(inline.getAttribute('aria-label')).toBe('View checkout.png, PNG image, 2 comments');
   expect(inline.textContent).toContain('1280 × 800');
   const tile = host!.querySelector<HTMLButtonElement>(`button[data-attachment-id="${shot.id}"]`)!;
-  expect(tile.querySelector('.ib-thumb img')!.getAttribute('src')).toBe(route);
+  // The 30-pixel icon loads a copy 128 wide, not the 1280-wide picture (images.ts `drawnImageUrl`).
+  expect(tile.querySelector('.ib-thumb img')!.getAttribute('src')).toBe(`${route}?w=128`);
   await act(async () => inline.click());
   await act(async () => tile.click());
   expect(opened).toEqual([shot.id, shot.id]);
+});
+
+// A tab with dozens of big screenshots died of decoding them at full size: where the window draws a picture small,
+// it asks for a smaller copy; a picture that is already small, or of unknown size, loads as it is.
+test.skipIf(!hasDom)('the gallery and the tile icons load a big picture as a smaller copy, lazily and decoded async', async () => {
+  const big = file('att_01K7EEEEEEEEEEEEEEEEEEEEEE', 'wide.png', 'image', { media_type: 'image/png', width: 3840, height: 2242 });
+  const small = file('att_01K7FFFFFFFFFFFFFFFFFFFFFF', 'small.png', 'image', { media_type: 'image/png', width: 640, height: 400 });
+  const unknown = file('att_01K7GGGGGGGGGGGGGGGGGGGGGG', 'unknown.png', 'image', { media_type: 'image/png' });
+  await render(<AttachmentTiles attachments={[big, small, unknown]} annotationCounts={new Map()} onOpen={() => {}} />);
+  // (happy-dom fails every image load, so the gallery's src is read off its frame.)
+  const gallery = (a: InboxAttachmentState) => host!.querySelector(`[data-gallery-image="${a.id}"] .ib-gal-frame`)!.getAttribute('data-src');
+  const icon = (a: InboxAttachmentState) => host!.querySelector(`button[data-attachment-id="${a.id}"] .ib-thumb img`)!;
+  const route = (a: InboxAttachmentState) => `/api/inbox/attachments/${a.id}/image`;
+  expect(gallery(big)).toBe(`${route(big)}?w=800`);
+  expect(icon(big).getAttribute('src')).toBe(`${route(big)}?w=128`);
+  expect(gallery(small)).toBe(route(small));
+  expect(icon(small).getAttribute('src')).toBe(`${route(small)}?w=128`);
+  expect(gallery(unknown)).toBe(route(unknown));
+  expect(icon(unknown).getAttribute('src')).toBe(route(unknown));
+  for (const img of host!.querySelectorAll('.ib-thumb img')) {
+    expect(img.getAttribute('loading')).toBe('lazy');
+    expect(img.getAttribute('decoding')).toBe('async');
+  }
 });
 
 test.skipIf(!hasDom)('a PDF, a plain file and an unknown kind are Download links, never opened in the window', async () => {
@@ -231,13 +260,13 @@ test.skipIf(!hasDom)('a PDF has no comments panel or Comments button, unless oth
   const close = panel.querySelector<HTMLButtonElement>('button[aria-label="Close the comments"]')!;
   await act(async () => close.click());
   expect(button.getAttribute('aria-expanded')).toBe('false');
-  expect(document.activeElement).toBe(button);
+  expectFocusOn(button, 'the Comments button, after Close');
   await act(async () => button.click());
   await act(async () => {
     close.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
   });
   expect(button.getAttribute('aria-expanded')).toBe('false');
-  expect(document.activeElement).toBe(button);
+  expectFocusOn(button, 'the Comments button, after Escape');
 });
 
 // Row 52: a 1×1 image was blown up to a block of one colour; row 51: a panorama became a sliver.
@@ -252,6 +281,32 @@ test.skipIf(!hasDom)('a tiny image draws at its own size in its thumbnail, and a
   expect(frame(pano).classList.contains('ib-wide')).toBe(true);
   expect(frame(pano).getAttribute('style')).toMatch(/aspect-ratio: 4( \/ 1)?;/);
   expect(frame(shot).classList.contains('ib-wide')).toBe(false);
+});
+
+// The phone rule that hid keyboard hints (`.ib-wide { display: none }`) also hid every wide picture's frame on a phone.
+test.skipIf(!hasDom)("on a phone no display:none rule hides a wide picture's frame", async () => {
+  const pano = file('att_01K7JJJJJJJJJJJJJJJJJJJJJJ', 'pano.png', 'image', { media_type: 'image/png', width: 8000, height: 300 });
+  await render(<AttachmentTiles attachments={[pano, shot]} annotationCounts={new Map()} onOpen={() => {}} />);
+  const frame = host!.querySelector<HTMLElement>(`[data-gallery-image="${pano.id}"] .ib-gal-frame`)!;
+  expect(frame.classList.contains('ib-wide')).toBe(true);
+  const hiding: string[] = [];
+  parseSheet(readFileSync(join(import.meta.dir, 'inbox.css'), 'utf8')).walkAtRules('media', (media) => {
+    if (!/max-width:\s*767px/.test(media.params)) return;
+    media.walkRules((rule) => {
+      if (!rule.nodes.some((node) => node.type === 'decl' && node.prop === 'display' && node.value === 'none')) return;
+      hiding.push(...rule.selectors.filter((selector) => !selector.includes('::')));
+    });
+  });
+  expect(hiding.length).toBeGreaterThan(0);
+  // happy-dom cannot parse some selectors (a relative `:has(~ …)`): one of those counts if it names a class the frame has.
+  const hides = (selector: string) => {
+    try {
+      return frame.closest(selector) !== null;
+    } catch {
+      return [...frame.classList].some((name) => new RegExp(`\\.${name}(?![\\w-])`).test(selector));
+    }
+  };
+  expect(hiding.filter(hides)).toEqual([]);
 });
 
 function record(attachment: InboxAttachmentState, annotation: object, id: string): InboxAnnotationRecord {

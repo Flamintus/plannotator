@@ -17,7 +17,7 @@
  * is handed over again by the same key (the server writes nothing twice).
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { ReviewAnchor } from '@plannotator/core/review-threads';
+import type { ReviewAnchor } from '@plannotator/core/review-loop-threads';
 import { EMPTY_REVIEW_LOOP_INDEX, indexReviewLoop, readReviewLoopState, type ReviewLoopCommentInput, type ReviewLoopIndex, type ReviewLoopState } from '../reviewLoop';
 
 export const REVIEW_THREADS_URL = '/api/threads';

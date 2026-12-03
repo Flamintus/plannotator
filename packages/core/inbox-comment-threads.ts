@@ -39,7 +39,7 @@
  *   passage is in with it (`parent`), so it never has to look them up.
  *
  * The rules are the review loop's, shared with every other client
- * (review-threads.ts): this module reads the Inbox's records through
+ * (review-loop-threads.ts): this module reads the Inbox's records through
  * `INBOX_COMMENT_READING` and keeps the Inbox's names.
  *
  * Browser-safe and zero-dep.
@@ -89,7 +89,7 @@ import {
   type ReviewSubThreadParent,
   type ReviewThread,
   type ReviewThreadMessage,
-} from "./review-threads";
+} from "./review-loop-threads";
 import { ulid } from "./ulid";
 
 /** Where a sent comment is. */
@@ -110,7 +110,7 @@ export type InboxCommentAnchor =
 
 /**
  * One comment of a thread once sent (or, when asked, a draft of the
- * person's): the review loop's thread (review-threads.ts) on the Inbox's
+ * person's): the review loop's thread (review-loop-threads.ts) on the Inbox's
  * anchors. `reply_id` names what carried it: the person's reply, or a comment
  * send (`snd_…`, inbox-comment-sends.ts).
  */
@@ -367,7 +367,7 @@ export function isInboxCommentSent(record: Pick<InboxAnnotationRecord, "sent_rep
 /**
  * Each reply that carried comments, and each comment send (`sends`), by id,
  * with its round (from 1), in the thread's order (messages and comment sends
- * by time), as the review loop counts them (review-threads.ts
+ * by time), as the review loop counts them (review-loop-threads.ts
  * `reviewRounds`): a `now` send leaves its round open and only the person's
  * Finish ends it; with no sends, a round ends when an agent writes in the
  * thread (a message, or replies sent alone: `agentReplies`), so the person's
@@ -645,7 +645,7 @@ export function inboxCommentEntry(
 export type InboxCommentEntryDetail = ReviewEntryDetail;
 
 /**
- * How the review loop's rules (review-threads.ts) read the Inbox's comment
+ * How the review loop's rules (review-loop-threads.ts) read the Inbox's comment
  * records: the anchor from the record (`inboxCommentAnchor`), the words from
  * Plannotator's annotation, a guided review's draft held back (it goes with
  * the person's verdict), and places as `read_thread` words them.

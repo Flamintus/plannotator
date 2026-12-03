@@ -32,6 +32,7 @@ import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { AGENT_CONFIG } from "@plannotator/shared/agents";
+import { INBOX_CARD_INITIATIVE_RULE } from "@plannotator/core/inbox-types";
 import { QUESTION_AUTHORING_GUIDE } from "@plannotator/shared/question-block";
 import {
   formatTopLevelHelp,
@@ -130,12 +131,23 @@ for (const m of indexSource.matchAll(/args\[0\] === "([a-z][a-z0-9-]*)"/g)) {
 const skillDoc = readFileSync(SKILL_MD_PATH, "utf-8");
 const annotateSkillDoc = readFileSync(ANNOTATE_SKILL_MD_PATH, "utf-8");
 
-const documentedSubcommands = new Set<string>();
-for (const fence of skillDoc.matchAll(/```[a-z]*\n([\s\S]*?)```/g)) {
-  for (const m of fence[1].matchAll(/^\s*plannotator\s+([a-z][a-z0-9-]*)/gm)) {
-    documentedSubcommands.add(m[1]);
+// A fenced usage line documents a subcommand, and so does an inline pointer to
+// its own help (`plannotator <command> --help`), for a section that hands the whole
+// guide to that help.
+function documentedSubcommandsOf(doc: string): Set<string> {
+  const subs = new Set<string>();
+  for (const fence of doc.matchAll(/```[a-z]*\n([\s\S]*?)```/g)) {
+    for (const m of fence[1].matchAll(/^\s*plannotator\s+([a-z][a-z0-9-]*)/gm)) {
+      subs.add(m[1]);
+    }
   }
+  for (const m of doc.matchAll(/(?<!`)`plannotator ([a-z][a-z0-9-]*) --help`/g)) {
+    subs.add(m[1]);
+  }
+  return subs;
 }
+
+const documentedSubcommands = documentedSubcommandsOf(skillDoc);
 
 const documentedFlags = new Set<string>();
 for (const m of skillDoc.matchAll(/(?<![\w-])--[a-z][a-z0-9-]*/g)) {
@@ -320,6 +332,12 @@ describe("plannotator skill: question authoring section", () => {
   });
 });
 
+// Shape is gone: the skill an agent reads never names `plannotator shape`, which is now an unknown command.
+test("the plannotator skill names no `plannotator shape`", () => {
+  expect(skillDoc.toLowerCase()).not.toContain("plannotator shape");
+  expect(documentedSubcommandsOf(skillDoc).has("shape")).toBe(false);
+});
+
 // Thread steps (approval "inbox-thread-steps") are off by default, and an optional feature's instructions reach an
 // agent only while it is on: the tool text and `plannotator inbox --help` teach steps then. A skill is shipped text
 // every agent reads whatever the person chose, so no shipped skill may name the feature. (The bare word stays fine
@@ -329,8 +347,22 @@ test("no shipped skill teaches thread steps, which are off by default", () => {
   const skills = [...new Bun.Glob("**/SKILL.md").scanSync({ cwd: root })];
   expect(skills).toContain(join("core", "plannotator", "SKILL.md"));
   const feature = /`steps`|inbox steps|thread steps|steps action|steps_off|steps field|\bsteps\s*:\s*\[/i;
+  // A diagram has a legend field named `steps` too. In the diagram skill the bare field name is that one, not this
+  // feature; every other wording still counts there.
+  const diagramSkill = join("core", "diagram", "SKILL.md");
+  const diagramFeature = /inbox steps|thread steps|steps action|steps_off|\bsteps\s*:\s*\[/i;
   for (const skill of skills) {
     const text = readFileSync(join(root, skill), "utf-8");
-    expect({ skill, mentions: text.match(feature)?.[0] ?? null }).toEqual({ skill, mentions: null });
+    const pattern = skill === diagramSkill ? diagramFeature : feature;
+    expect({ skill, mentions: text.match(pattern)?.[0] ?? null }).toEqual({ skill, mentions: null });
   }
+});
+
+// The initiative rule lives once (INBOX_CARD_INITIATIVE_RULE); the skill is markdown, so it pastes the rule. An edit
+// to the constant that misses the skill (or the reverse) would teach agents two different rules.
+test("the skill's card section carries the initiative rule word for word", () => {
+  expect(skillDoc).toContain(INBOX_CARD_INITIATIVE_RULE);
+  expect(skillDoc).toContain("--initiative <name>");
+  // Clearing out is in `plannotator card --help` and the nudge only (the owner: "Try not to bloat main instruction").
+  expect(skillDoc).not.toMatch(/work is done, delete|\bdelete it \(/);
 });

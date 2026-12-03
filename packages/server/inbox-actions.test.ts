@@ -17,7 +17,7 @@ import { join } from "node:path";
 import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 import { inboxActionTime } from "@plannotator/core/inbox-actions";
 import type { InboxListRow, InboxListSection, InboxQuestion } from "@plannotator/core/inbox-types";
-import { INBOX_BRIDGE_POLL_PATH, INBOX_WAKE_INSTRUCTION, inboxWakeText, parseInboxBridgeCommands } from "@plannotator/shared/inbox/connection";
+import { INBOX_BRIDGE_POLL_PATH, INBOX_WAKE_CLOSING_LINE, INBOX_WAKE_INSTRUCTION, inboxWakeText, parseInboxBridgeCommands } from "@plannotator/shared/inbox/connection";
 import { startInboxServer, type InboxServer } from "./inbox";
 
 const roots: string[] = [];
@@ -123,6 +123,25 @@ describe("an agent sends an action item", () => {
   });
 });
 
+describe("a message with questions and an action item", () => {
+  test("send_message lists each new ref with its prompt; read_thread counts questions and action items apart", async () => {
+    const { server, send } = await setup();
+    const asked = await send({ body: `${BODY}\n\n:::question\nWhich database should invoices live in?\n- [ ] Postgres\n- [ ] SQLite\n:::\n\n:::question\nShip it behind a flag?\n- [ ] Yes\n- [ ] No\n:::` });
+    const id = asked.structuredContent.message_id;
+    const text = asked.content[0]!.text;
+    const action = asked.structuredContent.actions![0]!.key;
+    const question = (asked.structuredContent as unknown as { questions: { key: string }[] }).questions[0]!.key;
+    expect(text).toContain(`\n- ${id}/${question}: "Which database should invoices live in?"`);
+    expect(text).toContain(`\n- ${id}/${action}: "Approve the production deploy on Vercel"`);
+    const { client } = await setupClientFor(server);
+    const list = (await client.callTool({ name: "read_thread", arguments: { asked_by: "anyone", project_path: (asked.structuredContent as unknown as { project: { root: string } }).project.root } })) as { content: { text: string }[] };
+    const row = list.content[0]!.text.split("\n").find((line) => line.startsWith(`- ${asked.structuredContent.thread_id}`))!;
+    expect(row).toContain(" · 2 questions, 1 action item: ");
+    const thread = (await client.callTool({ name: "read_thread", arguments: { thread_id: asked.structuredContent.thread_id } })) as { content: { text: string }[] };
+    expect(thread.content[0]!.text).toContain("Waiting on the person (2 questions, 1 action item):");
+  });
+});
+
 describe("the person's Done", () => {
   test("nothing goes inside the Undo window; then one reply, delivered over the bridge with the exact wake text and shown by read_thread", async () => {
     const { server, client, sent } = await setup();
@@ -151,7 +170,7 @@ describe("the person's Done", () => {
       "Note: Approved. I also fixed the preview env var while I was there.",
     ].join("\n");
     expect(command).toMatchObject({ type: "reply", reply_to: sent.message_id, body });
-    expect(inboxWakeText(command)).toBe(`Plannotator Inbox: a reply (${command.id})\n${INBOX_WAKE_INSTRUCTION}\n\n${body}\n\n[thread ${command.thread_id} · more: plannotator_inbox read_thread · how it works: plannotator inbox --help]`);
+    expect(inboxWakeText(command)).toBe(`Plannotator Inbox: a reply (${command.id})\n${INBOX_WAKE_INSTRUCTION}\n[Thread ${command.thread_id}: 2 messages, nothing open. Your last message was just now]\n\n${body}\n\n${INBOX_WAKE_CLOSING_LINE}`);
 
     const replied = (await client.callTool({ name: "read_thread", arguments: { thread_id: sent.thread_id, agent_session: SESSION } })) as {
       content: { text: string }[];
@@ -303,7 +322,7 @@ describe("supersedes on an action item", () => {
   test("the result names a superseded action item as an action item, not a question", async () => {
     const { send, sent } = await setup();
     const replaced = await send({ body: "The deploy was promoted by CI; no need.", reply_to: sent.message_id, supersedes: [`${sent.message_id}/${sent.actions![0]!.key}`] });
-    expect(replaced.content[0]!.text).toContain(", superseding 1 earlier action item (");
+    expect(replaced.content[0]!.text).toContain(", superseding 1 earlier action item, thread ");
     expect(replaced.content[0]!.text).not.toContain("earlier question");
   });
 });
