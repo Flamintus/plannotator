@@ -18,7 +18,7 @@
  * deletion, a quick label's).
  */
 import type { ReviewThreadsState } from '@plannotator/core/external-annotation';
-import type { ReviewAnchor, ReviewPlaceFields, ReviewReplyNode, ReviewThreadNode, ReviewThreadView } from '@plannotator/core/review-threads';
+import type { ReviewAnchor, ReviewPlaceFields, ReviewReplyNode, ReviewThreadNode, ReviewThreadView } from '@plannotator/core/review-loop-threads';
 import { blockAtLine, linesText, placeBase, textHash, trackPlace } from '@plannotator/ui/utils/place';
 import { AnnotationType, type Annotation } from '@plannotator/ui/types';
 import { PASSAGE_ANNOTATION_PREFIX } from '@plannotator/ui/utils/annotationOwnsHighlight';

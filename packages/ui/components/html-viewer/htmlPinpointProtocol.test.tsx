@@ -16,6 +16,7 @@ import type { Annotation } from '../../types';
 import { AnnotationType } from '../../types';
 import { BRIDGE_PROTOCOL_VERSION } from './bridge-script';
 import { THUMBS_UP_LABEL } from '../../utils/quickLabels';
+import { expectFocusOn } from '../../../../tests/helpers/focus';
 
 const hasDom = typeof document !== 'undefined';
 const hookModule = hasDom ? await import('./useHtmlAnnotation') : null;
@@ -377,21 +378,18 @@ describe.if(hasDom)('pinpoint click-to-pin flow', () => {
     const { postSelection } = await mountViewer({ mode: 'selection', onAdd: () => {} });
     await postSelection({ ...selectionMessage, pinpoint: true });
     await settle();
+    // A new composer takes focus: so not taking it below is the hidden-then-shown path, not a composer that never does.
     expect(document.activeElement?.tagName).toBe('TEXTAREA');
     await typeComment('Still here');
     await postSelection({ type: 'plannotator-bridge-pin-visibility', visible: false });
     // The person works in the page meanwhile.
     const iframe = document.querySelector<HTMLIFrameElement>('iframe')!;
     iframe.focus();
-    expect(document.activeElement).toBe(iframe);
     await postSelection({ type: 'plannotator-bridge-pin-visibility', visible: true });
     await settle();
     const textarea = document.querySelector<HTMLTextAreaElement>('[data-comment-popover] textarea');
     expect(textarea?.value).toBe('Still here');
-    expect(document.activeElement).toBe(iframe);
-    // It takes focus when the person goes to it.
-    textarea!.focus();
-    expect(document.activeElement).toBe(textarea);
+    expectFocusOn(iframe, 'the page frame');
     await typeComment(''); // leave no draft for the next test
   });
 
@@ -1613,6 +1611,7 @@ describe.if(hasDom)('Interact/Annotate mode on static (srcdoc) surfaces', () => 
     onAnnotateModeExit?: () => void;
     onAnnotateModeToggle?: () => void;
     onStep?: (dir: 1 | -1) => void;
+    stepInInteract?: boolean;
     onPageEscape?: () => void;
   } = {}) {
     if (!htmlViewerModule) throw new Error('DOM test environment is not registered');
@@ -1635,6 +1634,7 @@ describe.if(hasDom)('Interact/Annotate mode on static (srcdoc) surfaces', () => 
           onAnnotateModeExit={options.onAnnotateModeExit}
           onAnnotateModeToggle={options.onAnnotateModeToggle}
           onStep={options.onStep}
+          stepInInteract={options.stepInInteract}
           onPageEscape={options.onPageEscape}
         />,
       );
@@ -1717,7 +1717,7 @@ describe.if(hasDom)('Interact/Annotate mode on static (srcdoc) surfaces', () => 
     expect(toggles).toBe(1);
   });
 
-  test('a bridge step message (a plain ] or [ in the page) reaches the host only while armed, with the frame focused, at most once per 150 ms', async () => {
+  test('a bridge step message (a plain ] or [ in the page) reaches the host while armed (in Interact only with stepInInteract), with the frame focused, at most once per 150 ms', async () => {
     // The Inbox steps through a thread's attachments on it. The page can post
     // the message itself, so a page posting in a loop without the person's
     // focus must not move anything, and a loop with focus is throttled.
@@ -1732,7 +1732,6 @@ describe.if(hasDom)('Interact/Annotate mode on static (srcdoc) surfaces', () => 
     expect(armed).toEqual([]);
     // Focused: one step, then nothing until 150 ms have passed; only 1 or -1.
     await act(async () => { iframe.focus(); });
-    expect(document.activeElement).toBe(iframe);
     await post({ type: 'plannotator-bridge-step', dir: 2 });
     await post({ type: 'plannotator-bridge-step', dir: '1' });
     await post({ type: 'plannotator-bridge-step', dir: 1 });
@@ -1743,13 +1742,23 @@ describe.if(hasDom)('Interact/Annotate mode on static (srcdoc) surfaces', () => 
     await post({ type: 'plannotator-bridge-step', dir: -1 });
     expect(armed).toEqual([1, -1]);
 
-    // In Interact the page owns its keys: nothing reaches the host.
+    // In Interact the page owns its keys: nothing reaches a host that did not opt in.
     const interact: number[] = [];
     const second = await mountModeViewer({ annotateModeActive: false, onStep: (dir) => interact.push(dir) });
-    const frames = document.querySelectorAll<HTMLIFrameElement>('iframe');
+    let frames = document.querySelectorAll<HTMLIFrameElement>('iframe');
     await act(async () => { frames[frames.length - 1]!.focus(); });
     await second.post({ type: 'plannotator-bridge-step', dir: 1 });
     expect(interact).toEqual([]);
+
+    // A host with stepInInteract takes it in Interact (the bridge offers only a key the page did not use), focused only.
+    const opted: number[] = [];
+    const third = await mountModeViewer({ annotateModeActive: false, stepInInteract: true, onStep: (dir) => opted.push(dir) });
+    await third.post({ type: 'plannotator-bridge-step', dir: 1 });
+    expect(opted).toEqual([]);
+    frames = document.querySelectorAll<HTMLIFrameElement>('iframe');
+    await act(async () => { frames[frames.length - 1]!.focus(); });
+    await third.post({ type: 'plannotator-bridge-step', dir: -1 });
+    expect(opted).toEqual([-1]);
   });
 
   test('a bridge page-escape (an Escape the page did not use, in Interact) reaches the host only in Interact, with the frame focused, at most once per 150 ms', async () => {

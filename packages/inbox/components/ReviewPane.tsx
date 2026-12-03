@@ -1,12 +1,34 @@
 /**
  * The full-window review (code review in the Inbox, approval
- * "inbox-code-review-direction", concept A take B): what Start review on a
- * review card opens, while the person has Settings → Capabilities → Code
- * review on.
+ * "inbox-code-review-direction", concept A take B): what opens every guide or
+ * review an agent sends (approval "inbox-one-review-screen": the guide pane
+ * it replaced is gone), from the review card's Start review or the guide
+ * tile's Open.
  *
- * - The agent's walkthrough is the spine: the overview and its chapters down
- *   the left rail, with a "Walkthrough | All files" switch that turns the same
- *   rail into the list of changed files.
+ * - What Code review brings shows only while it is on (Settings →
+ *   Capabilities → Code review) and the agent sent a review (`review: true`):
+ *   the verdict, Viewed ticks, Ask on selected lines and Post to
+ *   GitHub/GitLab. Open in follows the switch
+ *   alone. Otherwise (a guide, or a review with Code review off) there is no
+ *   verdict to give: the comments ride the person's next Send from the
+ *   thread, and the header's Write the reply goes back to it with the reply
+ *   box open.
+ *
+ * - The agent's walkthrough is the spine. Walkthrough has no left rail
+ *   (approval "review-deslop", r7): the top bar holds the "Walkthrough | All files"
+ *   switch, the menu of chapters or changed files (ReviewJump) and the review's
+ *   title in quiet grey. The diff controls (one Split / Unified button,
+ *   Collapse all, the "Diff display" gear: DiffControls, approval
+ *   "diff-controls-headers") sit in the bar only, never on the chapters. A
+ *   phone's bar is one row: the same menu holds its title and switch, and no
+ *   diff control. Of those a phone keeps only the gear (its Whole file is the
+ *   way back from whole files chosen in code review), at the right end of the
+ *   heading's row of the review's own actions (renderHeadActions), so the
+ *   bar's place keeps its room.
+ * - All files has the PR page's file tree on the left (approval
+ *   "review-allfiles-tree", the PR page's `PullChangesTree`): a click on a file goes to
+ *   it. As on the PR page, a phone has no rail: the bar's Files button opens the
+ *   same tree as a sheet over the diff.
  * - The diff is Plannotator's own (`GuideReader` over review-editor's
  *   `AllFilesCodeView`): line comments as in code review, and a Viewed tick on
  *   each file's header, kept on the message.
@@ -18,25 +40,56 @@
  *   app's export format. It wakes the agent like any reply, and the card in
  *   the thread then shows the outcome.
  *
- * No new keyboard shortcuts: Escape and "Thread" go back as the guide pane's do.
+ * - Selecting lines offers Comment · Ask. Ask opens the Inbox's Ask window
+ *   with the lines named.
+ *
+ * No new keyboard shortcuts: "Thread" goes back to the thread.
  */
 
-import { lazy, Suspense, useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
-import type { InboxMessageWire, InboxPull, InboxThread } from '@plannotator/core/inbox-types';
-import { parseDiffToFiles } from '@plannotator/core/diff-files';
-import { formatCount, plural } from '@plannotator/core/inbox-format';
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react';
+import { flushSync } from 'react-dom';
+import { GuideReaderPart, PanePart, PullChangesTreePart, ReaderPart, ReviewKeysHere } from '../lazyParts';
+import { FieldVoice } from './FieldVoice';
+import { CommentPictures } from '../commentPictures';
+import { inboxPullIsOpen, inboxPullUrlOfKey, type InboxMessageWire, type InboxPull, type InboxThread } from '@plannotator/core/inbox-types';
+import { parseDiffToFiles, type DiffFile } from '@plannotator/core/diff-files';
+import type { CodeAnnotation } from '@plannotator/ui/types';
+import { groupByFileKind } from '@plannotator/core/file-kind';
+import { plural } from '@plannotator/core/inbox-format';
 import { AnnotationPanel } from '@plannotator/ui/components/AnnotationPanel';
 import { DecisionControl, type DecisionHandler } from '@plannotator/ui/components/DecisionControl';
 import { buildDecisionSpec, type DecisionActionId } from '@plannotator/ui/utils/decisionSpec';
+import { guideDiagramIsDrawn } from '@plannotator/core/guide-format';
+import { inboxReviewLines } from '@plannotator/core/inbox-review';
+import { ContextNotesProvider, useContextNotes } from '../contextNotes/ContextNotes';
+import { askAgainWords, baseName, noteHolds } from '../contextNotes/model';
+import { useReviewNotes } from '../contextNotes/useReviewNotes';
+import { useCanAsk } from '../ask/useCanAsk';
+import { useLineInView } from './reviewLineInView';
+import type { ReviewAt } from '../app/reviewAt';
+import type { GuideSelectionActions } from '../guide/types';
+import { reviewSourceLine } from '../guide/sourceLine';
 import { InboxApiError, inboxApi } from '../api';
-import { agentName } from '../format';
+import type { MachineView, OutboxView } from '@plannotator/core/inbox-wire-models';
+import { heldViewed } from '../guide/heldViewed';
+import { useViewedTicks } from '../guide/useViewedTicks';
+import { ownerSwitch, readsServedFor, useLinkedReadsRev } from '../linkedReads';
+import { linkedMachineFacts, machineOf } from '../inboxUrl';
+import { outboxLine } from '../machines';
+import { OutboxStateLine } from './HeldWrites';
+import { guideReviewImages } from '../reviewImages';
+import { agentName, whenTime } from '../format';
 import { Icon } from '../icons';
 import { useNarrowerThan } from '../narrower';
 import { usePhone } from '../phone';
+import { holdBarAfterClose, usePhoneCommentsSheet } from './phoneCommentsSheet';
 import { clearReviewNotes, readReviewNotes, saveReviewNotes, VerdictKeys, verdictOf, verdictReply } from '../reviewVerdict';
-import { useGuideState } from './GuidePane';
+import { verdictRecheckBlock } from '../skills';
+import { useGuideState } from './useGuideState';
 import { PostEnding, reviewEnding, useReviewDestination } from '../pulls/PostEnding';
-import { postedWords } from '../pulls/postRules';
+import { onPullDiff, postedSignature, postedWords } from '../pulls/postRules';
+import { DetailsButton, DetailsTitle } from '../pulls/PullDetails';
+import { ThreadPullDetailsPanel, ThreadPullTitleRow, useThreadPullDetails } from '../pulls/ThreadPullDetails';
 import { useLiveSessions } from './NewMessage';
 import {
   AskerEndedNote,
@@ -51,10 +104,19 @@ import {
   type AskingSession,
   type RouteState,
 } from './ReplyRoute';
+import { DiffControls, nextCollapseAll, type CollapseAllState } from './DiffControls';
+import { DropdownMenuRadioGroup, DropdownMenuRadioItem } from '@plannotator/ui/components/ui/dropdown-menu';
+import { chapterInView, fileInView, ReviewJump } from './ReviewJump';
+import { OpenInCodeSpans, OpenInFile } from './OpenIn';
 import { Tip } from './Tip';
+import { RailFilesHead } from '../pulls/RailFilesHead';
+import type { PullChangesTreeHandle } from '../guide/pullRepoTypes';
+import { reviewFiles } from '../pulls/reviewFiles';
+import { FileTreeMark } from '../pulls/fileTreeMark';
+import { failedCommentWrite, watchCommentWrites, withCommentWrites } from '../commentSaves';
 
 // `#guide-reader` is packages/inbox/guide/GuideReader.tsx (package.json `imports`).
-const GuideReader = lazy(() => import('#guide-reader'));
+const GuideReader = GuideReaderPart.Part;
 
 export interface ReviewPaneProps {
   thread: InboxThread;
@@ -65,6 +127,25 @@ export interface ReviewPaneProps {
   onClose: () => void;
   /** The verdict went: the thread reads again (the card shows the outcome). */
   onSent: () => void | Promise<void>;
+  /** A review went to the PR on the forge: Reviews reads its rows again. */
+  onPosted?: () => void;
+  /** Plain Ask on selected lines: the Inbox's Ask window opens with these words in its box. Absent: no Ask. */
+  onAsk?: (words: string) => void;
+  /** Settings → Capabilities → Code review is on (this computer's: a linked machine's review follows its own). */
+  codeReview: boolean;
+  /** Settings → Capabilities → Chapter diagrams (on unless turned off). Off: a chapter's diagram draws folded under its Diagram header. */
+  chapterDiagrams?: boolean;
+  /** No verdict here (a guide, or Code review off): back to the thread with its reply box open. */
+  onWriteReply?: () => void;
+  /**
+   * Where to open (`&code=`, `&step=`, `&files`): a file at a line, a chapter, or All files.
+   * Once there, `onLanded` (the window drops it from the address, so a reload starts at the top). A context note's
+   * "Open in the review" names its side: `side: 'old'` is a removed line's number.
+   */
+  at?: ReviewAt | null;
+  onLanded?: () => void;
+  /** The window's outbox: a Viewed tick held for the review's machine (away) shows as ticked until it lands. */
+  outbox?: ReadonlyMap<string, OutboxView>;
 }
 
 /** Below this width the comments panel folds into the header's Comments button: the rail and the diff keep the room. */
@@ -72,37 +153,72 @@ export const REVIEW_FOLD_PANEL_BELOW = 1500;
 
 const NO_BLOCKS: never[] = [];
 const NO_ANNOTATIONS: never[] = [];
+const NO_VIEWED: ReadonlySet<string> = new Set();
 
 type RailMode = 'walkthrough' | 'files';
 
-export function ReviewPane({ thread, message, onBack, onClose, onSent }: ReviewPaneProps) {
-  const state = useGuideState(thread, message);
-  const { snapshot, error, reviewed, saveError, setSaveError, records, setRecords, comments, selectedId, setSelectedId, readOnly, changeReviewed, remove, edit, showComment, readerComments: stateComments } = state;
+/** The chapter that holds the file, or null (All files). */
+function chapterOf(chapters: readonly { diffs: readonly { file: string }[] }[], path: string): number | null {
+  const at = chapters.findIndex((chapter) => chapter.diffs.some((ref) => ref.file === path));
+  return at < 0 ? null : at;
+}
+
+export function ReviewPane({ thread, message, onBack, onClose, onSent, onPosted, onAsk, codeReview: codeReviewHere, chapterDiagrams = true, onWriteReply, at = null, onLanded, outbox }: ReviewPaneProps) {
+  const state = useGuideState(thread, message, outbox);
+  // Moves when a linked machine's marks arrive: a review opened before the merged list was read gets its reads then.
+  const linkedRev = useLinkedReadsRev();
+  // The Inbox that holds the review decides: a linked machine's, as it answered with the snapshot (an older one says
+  // nothing: this computer's, as before), so nothing shows that its Inbox would refuse.
+  const codeReview = ownerSwitch(message.id, codeReviewHere, state.codeReviewThere ?? codeReviewHere);
+  const { snapshot, error, reviewed, saveError, setSaveError, held, records, setRecords, commentsRead, comments, selectedId, setSelectedId, readOnly, changeReviewed, remove, edit, showComment, readerComments: stateComments, fileContents } = state;
+  // Code review's own review: the agent sent it as one (`review: true`) while Code review is on. A guide, or a review
+  // while Code review is off, reads with none of it: no verdict, Viewed ticks or Post. With Code review off the server
+  // refuses the verdict, Viewed ticks and posting; the rest is the window's choice.
+  const isReview = codeReview && message.guide?.review === true;
   // A teammate's pull request takes no verdict (the owner's direction): its review reads, comments stay for the
   // conversation in the thread, and no Approve or Request changes is offered.
-  const verdict = !thread.pull_theirs;
+  // A walkthrough (approval "code-review-launch-build" item 6) is code as it is: nothing to approve, no counts, no Split.
+  const walkthrough = !!message.guide?.walkthrough;
+  const verdict = isReview && !thread.pull_theirs && !walkthrough;
+  // Nor does a walkthrough take ticks (the owner, on the walkthrough's pictures): no chapter "Reviewed", no file
+  // "Viewed", and so no "N of M" line in the chapter menu. A review keeps all three. Viewed is kept on the message's
+  // own machine: a linked machine too old to take it (no `linked-reads`) shows none, as no write could reach it.
+  const viewedTicks = isReview && !walkthrough && readsServedFor(message.id);
   // Post to GitHub/GitLab (the owner's answer C on #2590): a review of the one PR this thread was handed can go on
   // that PR instead. A teammate's posts with its full verdict; its agent path stays verdict-free (no control here).
   // A stack's review spans several PRs and posts from each layer's own review (Pull requests) instead.
-  const postKey = !state.readOnly && thread.pull_keys?.length === 1 ? thread.pull_keys[0]! : null;
+  const postKey = isReview && !state.readOnly && thread.pull_keys?.length === 1 ? thread.pull_keys[0]! : null;
   const [postPull, setPostPull] = useState<InboxPull | null>(null);
-  // `pull_moved` on a post: the PR was pushed since it was read here. Read again from the forge, then offered at its new
-  // head (the review's comments ride the body, so they do not depend on the commit).
+  /** The pull list answered (or failed) for this review's PR: until then its ending is not known, and none shows. */
+  const [pullsRead, setPullsRead] = useState(false);
+  // A post refused at its commit (`pull_commit_gone` on GitHub after a force-push, `pull_moved` on GitLab after any push;
+  // GitHub takes a commit still on the PR). Read again from the forge, then offered at its new head.
   const [moved, setMoved] = useState<'reading' | 'read' | 'failed' | null>(null);
   const [reread, setReread] = useState(0);
   useEffect(() => {
-    if (reread === 0) setPostPull(null);
+    if (reread === 0) {
+      setPostPull(null);
+      setPullsRead(false);
+    }
     if (!postKey) return;
     const controller = new AbortController();
     inboxApi.pulls(reread > 0, controller.signal).then(
-      (answer) => {
+      async (answer) => {
         if (controller.signal.aborted) return;
-        setPostPull(answer.pulls.find((pull) => pull.key === postKey) ?? null);
+        // A PR reached by its link is on no list: its own read, while it's open.
+        const url = answer.pulls.some((pull) => pull.key === postKey) ? null : inboxPullUrlOfKey(postKey);
+        const linked = url ? await inboxApi.reviewLink(url, controller.signal).catch(() => null) : null;
+        if (controller.signal.aborted) return;
+        const unlisted = linked?.ok && inboxPullIsOpen(linked.pull) ? linked.pull : null;
+        setPostPull(answer.pulls.find((pull) => pull.key === postKey) ?? unlisted);
+        setPullsRead(true);
         if (reread > 0) setMoved('read');
       },
       () => {
         // The list could not be read: the agent's ending alone, as before.
-        if (!controller.signal.aborted && reread > 0) setMoved('failed');
+        if (controller.signal.aborted) return;
+        setPullsRead(true);
+        if (reread > 0) setMoved('failed');
       },
     );
     return () => controller.abort();
@@ -111,26 +227,66 @@ export function ReviewPane({ thread, message, onBack, onClose, onSent }: ReviewP
     setMoved(null);
     setReread(0);
   }, [postKey]);
+  // The PR's own diff, read with the PR: a comment whose lines read the same there goes inline, at that diff's commit.
+  // Kept only with the commit it is of (`head_sha`): lines read on a diff of no known commit vouch for none.
+  const [pullDiff, setPullDiff] = useState<{ files: DiffFile[]; head: string } | null>(null);
+  useEffect(() => {
+    setPullDiff(null);
+    if (!postKey || !postPull) return;
+    const controller = new AbortController();
+    inboxApi
+      .pullDiff(postKey, 'layer', controller.signal)
+      .then((answer) => {
+        if (controller.signal.aborted || typeof answer.patch !== 'string' || typeof answer.head_sha !== 'string' || !answer.head_sha) return;
+        setPullDiff({ files: parseDiffToFiles(answer.patch), head: answer.head_sha });
+      })
+      .catch(() => {
+        // Not read: every comment in the review body, as with a PR of another diff.
+      });
+    return () => controller.abort();
+  }, [postKey, postPull?.head_sha, reread]);
   const [picked, pick] = useReviewDestination();
   const ending = reviewEnding(postPull, verdict, picked);
   const [posted, setPosted] = useState<{ label: string; url: string; action: string } | null>(null);
   useEffect(() => setPosted(null), [message.id]);
   const phone = usePhone();
+  // With Code review on, its diff headers offer Open in (the thread's project; nothing when the file is not there).
+  // Code review's image previews on changed images, from the patch the agent sent (reviewImages.ts).
+  // eslint-disable-next-line react-hooks/exhaustive-deps -- `linkedRev`: the marks `guideReviewImages` reads.
+  const images = useMemo(() => guideReviewImages(message.id), [message.id, linkedRev]);
+  const fileOpenIn = useCallback((path: string) => <OpenInFile scope={{ thread: thread.thread_id, message: message.id, from: 'root' }} path={path} />, [thread.thread_id, message.id]);
   const [mode, setMode] = useState<RailMode>('walkthrough');
   const [reveal, setReveal] = useState<{ path: string; token: number } | null>(null);
   const [current, setCurrent] = useState<number | null>(null);
-  const [viewed, setViewed] = useState<string[]>(() => message.guide_viewed ?? []);
   const [sending, setSending] = useState(false);
   const [sendError, setSendError] = useState<string | null>(null);
   const bodyRef = useRef<HTMLDivElement>(null);
+  const contentRef = useRef<HTMLDivElement>(null);
   const [paneRef, folded] = useNarrowerThan<HTMLElement>(REVIEW_FOLD_PANEL_BELOW, true);
+  // The comments panel opens and closes from the header's Comments button at every width: docked beside the diff
+  // where there is room, over it (a sheet) below REVIEW_FOLD_PANEL_BELOW. Docked, it starts open when the review
+  // already has comments and closed with none; the sheet starts closed. Closed, nothing of it stays on screen.
   const [sheet, setSheet] = useState(false);
+  const [panelDocked, setPanelDocked] = useState<boolean | null>(null);
+  useEffect(() => {
+    if (commentsRead && panelDocked === null) setPanelDocked(comments.length > 0);
+    // Chosen once, when the comments are first read; after that the person's choice holds.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [commentsRead]);
+  const panelOpen = folded ? sheet : panelDocked === true;
+  const setPanelOpen = (open: boolean) => (folded ? setSheet(open) : setPanelDocked(open));
   const sheetButtonRef = useRef<HTMLButtonElement>(null);
+  const sheetCloseRef = useRef<HTMLButtonElement>(null);
   const sheetId = useId();
   useEffect(() => {
     if (!folded) setSheet(false);
   }, [folded]);
-  // A global comment chosen in the guide: selected in the panel, and the folded panel opens on it.
+  // The PR page's Details, when this thread was handed one PR: one thing over the code at a time.
+  const pullDetails = useThreadPullDetails(thread, postKey ? postPull : undefined, () => setSheet(false));
+  useEffect(() => {
+    if (sheet) pullDetails.shut();
+  }, [sheet]); // eslint-disable-line react-hooks/exhaustive-deps
+  // A global comment chosen in the guide: selected in the panel, and a closed panel opens on it.
   const readerComments = useMemo(
     () =>
       stateComments && {
@@ -138,18 +294,68 @@ export function ReviewPane({ thread, message, onBack, onClose, onSent }: ReviewP
         onShowGlobalComment: (id: string) => {
           setSelectedId(id);
           if (folded) setSheet(true);
+          else setPanelDocked(true);
         },
       },
     [stateComments, setSelectedId, folded],
   );
-  useEffect(() => setViewed(message.guide_viewed ?? []), [message.id]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const files = useMemo(() => (snapshot ? parseDiffToFiles(snapshot.review.rawPatch) : []), [snapshot]);
+  const commentsForPost = useMemo(() => (pullDiff ? onPullDiff(comments, files, pullDiff.files) : comments), [comments, files, pullDiff]);
+  // What the forge took is on the forge: it leaves here, so a verdict to the agent doesn't send it again.
+  const forgetWent = (went: readonly CodeAnnotation[]) => {
+    const sent = new Set(went.map(postedSignature));
+    for (const c of comments) if (sent.has(postedSignature(c))) remove(c.id);
+  };
+  // All files' tree: the PR page's, over the same patch.
+  const tree = useMemo(() => (snapshot ? reviewFiles(snapshot.review.rawPatch) : null), [snapshot]);
+  // A phone's tree is a sheet over the diff, opened from the bar's Files button.
+  const [filesSheet, setFilesSheet] = useState(false);
+  const filesButtonRef = useRef<HTMLButtonElement>(null);
+  const filesSheetId = useId();
+  const railRef = useRef<HTMLElement>(null);
   const chapters = snapshot?.guide.sections ?? [];
-  const reviewedCount = chapters.filter((_, i) => reviewed[i] ?? snapshot?.guide.reviewed[i] ?? false).length;
 
   const move = (path: string) => setReveal((was) => ({ path, token: (was?.token ?? 0) + 1 }));
+  // Where the person is: the top bar's chapter (or file) follows the scroll. A jump holds the one picked until the
+  // person moves the page themselves, so the name does not run through the chapters a smooth scroll passes, and a
+  // last chapter too short to reach the top of the scroll keeps its name.
+  const [fileSpot, setFileSpot] = useState<string | null>(null);
+  const jumped = useRef(false);
+  // The top bar's Collapse all (DiffControls): every file's diff, this view only.
+  const [collapseAll, setCollapseAll] = useState<CollapseAllState | null>(null);
+  useEffect(() => {
+    const body = bodyRef.current;
+    if (!body) return;
+    let frame = 0;
+    const read = () => {
+      cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(() => {
+        if (jumped.current) return;
+        if (mode === 'walkthrough') setCurrent(chapterInView(body, chapters.length));
+        else setFileSpot(fileInView(body));
+      });
+    };
+    const release = () => {
+      jumped.current = false;
+    };
+    const HAND = ['wheel', 'touchmove', 'pointerdown', 'keydown'] as const;
+    read();
+    body.addEventListener('scroll', read, { passive: true });
+    for (const kind of HAND) body.addEventListener(kind, release, { passive: true });
+    // Where the person is changes with no scroll too: a taller or shorter window, and a file or chapter that folds.
+    const resized = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(read);
+    resized?.observe(body);
+    if (contentRef.current) resized?.observe(contentRef.current);
+    return () => {
+      resized?.disconnect();
+      cancelAnimationFrame(frame);
+      body.removeEventListener('scroll', read);
+      for (const kind of HAND) body.removeEventListener(kind, release);
+    };
+  }, [mode, snapshot, chapters.length]);
   const toChapter = (index: number | null) => {
+    jumped.current = true;
     setCurrent(index);
     if (mode !== 'walkthrough') setMode('walkthrough');
     if (index === null) {
@@ -161,23 +367,173 @@ export function ReviewPane({ thread, message, onBack, onClose, onSent }: ReviewP
     else bodyRef.current?.querySelector(`[data-guide-section="${index}"]`)?.scrollIntoView({ block: 'start', behavior: 'smooth' });
   };
   const toFile = (path: string) => {
+    jumped.current = true;
+    setFileSpot(path);
     if (mode !== 'files') setMode('files');
     move(path);
   };
+  /** A file picked in the tree. From the phone's sheet it closes, showing the file, and focus goes back to its button. */
+  const pickFile = (path: string, how?: { via: 'focus' }) => {
+    toFile(path);
+    if (filesSheet && how?.via !== 'focus') queueMicrotask(closeFiles);
+  };
+  const closeFiles = () => {
+    setFilesSheet(false);
+    filesButtonRef.current?.focus({ preventScroll: true });
+  };
+  const showTree = mode === 'files' && !!tree && tree.files.length > 0;
+  useEffect(() => {
+    if (!phone || !showTree) setFilesSheet(false);
+  }, [phone, showTree]);
+  // Opening the Files sheet, focus goes to the file open, else the first.
+  const changesTree = useRef<PullChangesTreeHandle>(null);
+  useEffect(() => {
+    if (filesSheet) changesTree.current?.focus();
+  }, [filesSheet]);
+  /** The switch keeps the person's place: the file at the top of the view stays there in the other mode. */
+  const flip = (next: RailMode) => {
+    const body = bodyRef.current;
+    const path = body ? fileInView(body) : null;
+    jumped.current = true;
+    setMode(next);
+    if (next === 'files') setFileSpot(path);
+    // A file no chapter placed sits after the last chapter: the name a scroll by hand gives it there.
+    else setCurrent(path ? (chapterOf(chapters, path) ?? Math.max(chapters.length - 1, 0)) : null);
+    if (path) move(path);
+    else body?.scrollTo({ top: 0 });
+  };
 
-  const viewedSet = useMemo(() => new Set(viewed), [viewed]);
-  const toggleViewed = useCallback(
-    (path: string) => {
-      const next = viewed.includes(path) ? viewed.filter((p) => p !== path) : [...viewed, path];
-      setViewed(next);
-      inboxApi.saveGuideViewed(message.id, next).then(
-        (saved) => setViewed(saved.viewed),
-        (cause: unknown) => setSaveError(cause instanceof Error ? cause.message : 'The Viewed tick was not saved.'),
-      );
-    },
-    [viewed, message.id, setSaveError],
+  const author = agentName(message.author);
+  // Whether the thread's owner can take a question now: the review's Ask on selected lines shows only then.
+  const canAsk = useCanAsk(thread.thread_id, !readOnly && isReview);
+  // Context notes (approval "inbox-context-notes"): the guide's and the thread agent's `:::note` blocks, each a row
+  // under its lines. Never comments: the count, the panel and the verdict don't see them.
+  const contextNotes = useReviewNotes({
+    enabled: !!snapshot,
+    messages: thread.messages,
+    message,
+    snapshot,
+    files,
+  });
+  const noteRows = useContextNotes(contextNotes, {
+    ...(onAsk && !readOnly ? { onAskAgain: (note) => onAsk(askAgainWords(note)) } : {}),
+  });
+  /** A place opened from the thread (a note's "Open in the review"): its note opens once it is drawn. */
+  const noteAt = useRef<{ path: string; line: number; side: 'new' | 'old' } | null>(null);
+  useEffect(() => {
+    const want = noteAt.current;
+    if (!want) return;
+    const hit = contextNotes.find((note) => noteHolds(note, want));
+    if (!hit) return;
+    noteAt.current = null;
+    noteRows.show(hit.id);
+  }, [contextNotes, noteRows.show]); // eslint-disable-line react-hooks/exhaustive-deps
+  const [highlight, setHighlight] = useState<{ path: string; start: number; end: number; token: number; side?: 'old' } | null>(null);
+  // Painted lines come into view.
+  useLineInView(bodyRef, highlight);
+  /** The chapter that holds the file (else All files), and the review moves to it. */
+  const showFile = (path: string) => {
+    const index = chapterOf(chapters, path);
+    jumped.current = true;
+    if (index === null) {
+      setFileSpot(path);
+      if (mode !== 'files') setMode('files');
+    } else {
+      setCurrent(index);
+      if (mode !== 'walkthrough') setMode('walkthrough');
+    }
+    move(path);
+  };
+  /** A file at a line opens: its file, the line painted. `side: 'old'`: a removed line's number (a context note on it). */
+  const openCode = (target: { path: string; line: number }, side?: 'old'): boolean => {
+    if (!files.some((file) => file.path === target.path)) return false;
+    showFile(target.path);
+    setHighlight((was) => ({ path: target.path, start: target.line, end: target.line, token: (was?.token ?? 0) + 1, ...(side ? { side } : {}) }));
+    return true;
+  };
+  const jump = (to: ReviewAt) => {
+    if (to.path && to.line) openCode({ path: to.path, line: to.line }, to.side);
+    else if (to.path && files.some((file) => file.path === to.path)) toFile(to.path);
+    else if (to.step && to.step <= chapters.length) {
+      // A chapter with no diff has only its heading to scroll to: wait for the reader to draw it.
+      const index = to.step - 1;
+      if (chapters[index]?.diffs.some((ref) => files.some((file) => file.path === ref.file))) toChapter(index);
+      else {
+        jumped.current = true;
+        setCurrent(index);
+        let tries = 0;
+        const look = () => {
+          const heading = bodyRef.current?.querySelector(`[data-guide-section="${index}"]`);
+          if (heading) heading.scrollIntoView({ block: 'start' });
+          else if (tries++ < 120) requestAnimationFrame(look);
+        };
+        look();
+      }
+    } else if (to.files) flip('files');
+  };
+  // A place to open at (a context note's "Open in the review"): once the review is read, then the address lets it go.
+  const placed = useRef<string | null>(null);
+  useEffect(() => {
+    if (!at || !snapshot) return;
+    const key = JSON.stringify(at);
+    if (placed.current === key) return;
+    placed.current = key;
+    if (at.path && at.line) {
+      const want = { path: at.path, line: at.line, side: at.side ?? ('new' as const) };
+      const hit = contextNotes.find((note) => noteHolds(note, want));
+      if (hit) noteRows.show(hit.id);
+      else noteAt.current = want;
+    }
+    jump(at);
+    onLanded?.();
+    // The place is read once per review; the jumps read the latest render.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [at, snapshot]);
+  // The actions are made once per switch (a new object each render would re-render every diff): Comment and Ask.
+  const selectionActions = useMemo<GuideSelectionActions | undefined>(
+    () =>
+      canAsk && onAsk
+        ? {
+            onAsk: (selection) =>
+              onAsk(`${baseName(selection.filePath)} ${selection.lineStart === selection.lineEnd ? 'line' : 'lines'} ${inboxReviewLines([selection.lineStart, selection.lineEnd])}: `),
+          }
+        : undefined,
+    [canAsk, onAsk],
   );
-  const viewedProp = useMemo(() => (readOnly ? undefined : { files: viewedSet, onToggle: toggleViewed }), [readOnly, viewedSet, toggleViewed]);
+  // A drawn Overview picture (snapshot version 3) is left out, with no note in its place (the guide viewer's "custom
+  // picture" note); the Overview's words stay. Any other diagram keeps the guide viewer's own.
+  const readerSnapshot = useMemo(() => {
+    const overview = snapshot?.guide.overview;
+    if (!snapshot || !overview || !(overview.diagram?.kind === 'html' && guideDiagramIsDrawn(overview.diagram))) return snapshot;
+    const { diagram: _drawn, ...words } = overview;
+    return { ...snapshot, guide: { ...snapshot.guide, overview: words } };
+  }, [snapshot]);
+  // A phone's Diff display gear is one of the review's own actions, at the heading row's right end: the bar's room is
+  // the place's (its label stays whole).
+  const renderHeadActions = useCallback(
+    (): ReactNode | null =>
+      phone ? <DiffControls files={files.length} collapseAll={null} onCollapseAll={() => {}} layout={!walkthrough} /> : null,
+    [phone, files.length, walkthrough],
+  );
+
+  // What its Inbox keeps, with each tick still held for it (its machine away) laid over: as the person ticked them.
+  const { shown: shownViewed, toggle: toggleViewed } = useViewedTicks(message.id, message.guide_viewed, outbox, setSaveError);
+  const viewedSet = useMemo(() => new Set(shownViewed), [shownViewed]);
+  // While a tick waits for its machine: the thread's own held line ("Will send when Laptop is back"), never an error.
+  const viewedMachine = linkedMachineFacts(machineOf(message.id) ?? '');
+  const heldTick = heldViewed(outbox, message.id).at(-1);
+  const heldLine = heldTick ? outboxLine(heldTick, viewedMachine as { name: string; state: MachineView['state'] } | null) : null;
+  // Viewed ticks are Code review's: the server takes them only on a review, and only while Code review is on.
+  const viewedProp = useMemo(() => (readOnly || !viewedTicks ? undefined : { files: viewedSet, onToggle: toggleViewed }), [readOnly, viewedTicks, viewedSet, toggleViewed]);
+  const railViewed = viewedProp ? viewedSet : NO_VIEWED;
+  const filesHead = tree ? <RailFilesHead files={tree.files} viewed={railViewed} /> : null;
+  const treeActive = reveal?.path ?? null;
+  // The top bar's menu lists what the review draws, in the order it draws it (code, then tests, then generated).
+  const jumpChapters = chapters.map((chapter, index) => ({ title: chapter.title, reviewed: !walkthrough && (reviewed[index] ?? snapshot?.guide.reviewed[index] ?? false) }));
+  const jumpFiles = groupByFileKind(files, (file) => file.path)
+    .flatMap((group) => group.items)
+    .map((file) => ({ path: file.path, additions: file.additions, deletions: file.deletions, viewed: viewedTicks && viewedSet.has(file.path) }));
+  const jumpAt = mode === 'walkthrough' ? current : Math.max(0, jumpFiles.findIndex((file) => file.path === fileSpot));
 
   // The notes the person writes on a decision: kept per review until its verdict went (a failed send, a close
   // and a reload keep them), the way the reply box keeps its draft.
@@ -210,7 +566,7 @@ export function ReviewPane({ thread, message, onBack, onClose, onSent }: ReviewP
         : null,
     [message],
   );
-  const { model: live } = useLiveSessions(thread.thread_id, asking && askerCanEnd(asking) ? asking.session : null, !readOnly && asking !== null && askerCanEnd(asking));
+  const { model: live } = useLiveSessions(thread.thread_id, asking && askerCanEnd(asking) ? asking.session : null, verdict && !readOnly && asking !== null && askerCanEnd(asking));
   const askerEnded = askerHasEnded(asking, live);
   const anyOtherLive = asking !== null && othersLive(asking, live).length > 0;
   const [route, setRoute] = useState<RouteState>(CLOSED_ROUTE);
@@ -240,13 +596,27 @@ export function ReviewPane({ thread, message, onBack, onClose, onSent }: ReviewP
       const plan = verdictOf(id, records.length > 0);
       setSending(true);
       setSendError(null);
+      const commentWrites = watchCommentWrites();
       try {
+        // As a reply's Send does (Thread.tsx): a verdict that carries the comments carries one still saving too, and
+        // one that failed stops it. The verdict itself stays the one the person pressed.
+        const writes = await commentWrites.settled();
+        const failed = failedCommentWrite(writes, new Set([message.id, ...records.map((r) => r.id)]));
+        if (failed) {
+          if (!mounted.current) return;
+          setSendError(failed.remove ? 'The comment was not removed.' : 'The comment was not saved.');
+          setSending(false);
+          return;
+        }
+        const carried = withCommentWrites(records, writes, thread.thread_id).filter((r) => r.guide && r.message_id === message.id);
         if (plan.discard) {
-          for (const record of records) await inboxApi.removeAnnotation(record.id);
+          for (const record of carried) await inboxApi.removeAnnotation(record.id);
           setRecords([]);
         }
-        const parts = verdictReply(plan, message.guide?.title ?? snapshot.guide.title, plan.discard ? [] : records, note);
-        const input = { words: parts.words, questions: [], ...(parts.feedback ? { feedback: parts.feedback, annotation_ids: parts.annotation_ids } : {}), review_verdict: plan.verdict, ...(to ? { to } : {}) };
+        // Only the session that wrote this review is asked for just what changed since it: no other one saw it.
+        const toReviewer = asking !== null && !to && !askerEnded;
+        const parts = verdictReply(plan, message.guide?.title ?? snapshot.guide.title, plan.discard ? [] : carried, note, verdictRecheckBlock(plan.verdict, toReviewer));
+        const input = { words: parts.words, questions: [], ...(parts.feedback ? { feedback: parts.feedback, annotation_ids: parts.annotation_ids } : {}), ...(parts.uploads ? { uploads: parts.uploads } : {}), review_verdict: plan.verdict, ...(to ? { to } : {}) };
         await inboxApi.reply(message.id, { idempotency_key: keys.current.keyFor(input), ...input });
         keys.current.done();
         clearReviewNotes(message.id);
@@ -264,9 +634,11 @@ export function ReviewPane({ thread, message, onBack, onClose, onSent }: ReviewP
           setSendError(cause instanceof InboxApiError || cause instanceof Error ? cause.message : 'Your verdict was not sent.');
         }
         setSending(false);
+      } finally {
+        commentWrites.stop();
       }
     },
-    [sending, snapshot, records, setRecords, message.id, message.guide?.title, onSent, onBack, askerEnded, anyOtherLive, asking, live],
+    [sending, snapshot, records, setRecords, message.id, message.guide?.title, thread.thread_id, onSent, onBack, askerEnded, anyOtherLive, asking, live],
   );
   const spec = useMemo(
     () => buildDecisionSpec({ app: 'review', gate: true, count: comments.length, hasFeedback: comments.length > 0, approvalNotesSupported: true }),
@@ -284,23 +656,43 @@ export function ReviewPane({ thread, message, onBack, onClose, onSent }: ReviewP
     [sendVerdict],
   );
 
+  /** Close the panel from inside it (its close, Escape): focus goes back to the button that opens it. */
   const closeSheet = () => {
-    setSheet(false);
+    // At once: on a phone the button can take focus only once the page shows again.
+    flushSync(() => setPanelOpen(false));
     sheetButtonRef.current?.focus({ preventScroll: true });
+    if (phone) holdBarAfterClose(sheetButtonRef.current);
   };
+  usePhoneCommentsSheet(phone && sheet, sheetCloseRef, closeSheet);
+  // Escape closes the open panel before it closes the review (App's handler skips a used Escape).
   const onSheetKey = (event: React.KeyboardEvent) => {
-    if (event.key === 'Escape' && folded && sheet && !event.defaultPrevented) {
+    if (event.key === 'Escape' && panelOpen && !event.defaultPrevented) {
       event.preventDefault();
       closeSheet();
     }
   };
 
-  const author = agentName(message.author);
+  const title = message.guide?.title ?? snapshot?.guide.title ?? 'Review';
+  // With no verdict and no post here, what the comments do: ride the person's next Send from the thread.
+  const rides = !readOnly && !verdict && !postPull && comments.length > 0 ? `${plural(comments.length, 'comment')} ${comments.length === 1 ? 'goes' : 'go'} with your next reply to ${author}.` : null;
+  // Who sent it and when, as the thread's message says (the old guide pane's line).
+  const from = `from ${author} in ${thread.project.name}, sent ${whenTime(message.created_at)}`;
+  const source = snapshot ? reviewSourceLine(snapshot) : '';
+  const titleTip = (
+    <span className="ib-tip-proj">
+      <bdi className="ib-tip-name">{title}</bdi>
+      {source && (
+        <span className="ib-tip-path" dir="ltr" data-review-source="">
+          {source}
+        </span>
+      )}
+    </span>
+  );
   const railModes = (
     <div className="ib-seg ib-rv-modes" role="radiogroup" aria-label="Review by">
       {(['walkthrough', 'files'] as const).map((value) => (
         <label key={value} className="ib-seg-o" data-on={mode === value ? '' : undefined} data-review-mode-choice={value}>
-          <input type="radio" name={`ib-rv-mode-${sheetId}`} checked={mode === value} onChange={() => setMode(value)} />
+          <input type="radio" name={`ib-rv-mode-${sheetId}`} checked={mode === value} onChange={() => flip(value)} />
           {value === 'walkthrough' ? 'Walkthrough' : 'All files'}
         </label>
       ))}
@@ -308,40 +700,125 @@ export function ReviewPane({ thread, message, onBack, onClose, onSent }: ReviewP
   );
 
   return (
+    <CommentPictures thread={thread.thread_id} records={records}>
     <section
       ref={paneRef}
-      className={`ib-viewer ib-review${folded ? ' ib-fold' : ''}${folded && sheet ? ' ib-panel-open' : ''}`}
-      aria-label="Review"
+      className={`ib-viewer ib-wlayer ib-review ib-rv-walk${folded ? ' ib-fold' : ''}${folded && sheet ? ' ib-panel-open' : ''}${!folded && !panelOpen ? ' ib-rv-shut' : ''}${showTree ? ' ib-rv-tree' : ''}${filesSheet ? ' ib-files-open' : ''}`}
+      aria-label={walkthrough ? 'Walkthrough' : 'Review'}
       data-review-message={message.id}
       data-review-mode={mode}
     >
       <div className="ib-vhead">
-        <button type="button" className="ib-back" onClick={onBack}>
-          <Icon name="back" size={15} />
-          Thread
-        </button>
-        <span className="ib-vsep" />
-        <span className="ib-fn">Review</span>
-        <span className="ib-from">
-          <bdi>{message.guide?.title ?? ''}</bdi> · from {author}
-        </span>
+        <Tip content="Thread">
+          <button type="button" className="ib-back" aria-label="Thread" onClick={onBack}>
+            <Icon name="back" size={15} />
+          </button>
+        </Tip>
+        {!phone && <span className="ib-vsep" />}
+        {!phone && (
+          <span className="ib-rv-nav" data-review-nav="">
+            {railModes}
+            {snapshot && <ReviewJump mode={mode} chapters={jumpChapters} files={jumpFiles} current={jumpAt} onChapter={toChapter} onFile={toFile} counts={!walkthrough} viewedTicks={viewedTicks} progress={!walkthrough} />}
+          </span>
+        )}
+        {/* A phone's bar is one row: the place, and in its menu the title and the switch that had rows of their own. */}
+        {phone && snapshot && (
+          <ReviewJump
+            mode={mode}
+            chapters={jumpChapters}
+            files={jumpFiles}
+            current={jumpAt}
+            onChapter={toChapter}
+            onFile={toFile}
+            counts={!walkthrough}
+            viewedTicks={viewedTicks}
+            progress={!walkthrough}
+            head={
+              <>
+                <div className="ib-rj-head">
+                  <bdi className="ib-rj-title" data-review-title="">
+                    {title}
+                  </bdi>
+                  {source && (
+                    <span className="ib-rj-source" dir="ltr" data-review-source="">
+                      {source}
+                    </span>
+                  )}
+                  <span className="ib-rj-source" data-review-from="">
+                    {from}
+                  </span>
+                </div>
+                <DropdownMenuRadioGroup className="ib-rj-modes" aria-label="Review by" value={mode} onValueChange={(value) => flip(value as typeof mode)}>
+                  {(['walkthrough', 'files'] as const).map((value) => (
+                    <DropdownMenuRadioItem key={value} value={value} className="ib-rj-mode" data-review-mode-choice={value}>
+                      {value === 'walkthrough' ? 'Walkthrough' : 'All files'}
+                    </DropdownMenuRadioItem>
+                  ))}
+                </DropdownMenuRadioGroup>
+              </>
+            }
+          />
+        )}
+        {!phone && <span className="ib-vsep ib-rv-titlesep" aria-hidden="true" />}
+        {/* The review's title, quiet; where it gives way (a short bar) the heading holds the same facts. */}
+        {!phone && !pullDetails.pull && (
+          <Tip content={titleTip}>
+            <span className="ib-fn ib-rv-title" data-review-title="">
+              <bdi>{title}</bdi>
+            </span>
+          </Tip>
+        )}
+        {/* A review of one PR: its title opens the PR's details (and with `DETAILS_BUTTON`, the Details button beside it). */}
+        {!phone && pullDetails.pull && (
+          <>
+            <DetailsTitle name={title} tip={titleTip} open={pullDetails.open} data={pullDetails.details.data} onToggle={pullDetails.toggle} className="ib-fn ib-rv-title" data-review-title="">
+              <bdi>{title}</bdi>
+            </DetailsTitle>
+            <DetailsButton open={pullDetails.open} data={pullDetails.details.data} onToggle={pullDetails.toggle} />
+          </>
+        )}
+        {!phone && (
+          <span className="ib-from ib-rv-from" data-review-from="">
+            {from}
+          </span>
+        )}
         <span className="ib-sp" />
-        {folded && (
+        {!phone && snapshot && <DiffControls files={files.length} collapseAll={collapseAll} onCollapseAll={() => setCollapseAll(nextCollapseAll)} layout={!walkthrough} />}
+        {phone && showTree && tree && (
           <button
+            ref={filesButtonRef}
             type="button"
-            ref={sheetButtonRef}
-            className={`ib-btn ib-sm ib-vcomments${sheet ? ' ib-on' : ''}`}
-            onClick={() => setSheet((v) => !v)}
-            onKeyDown={onSheetKey}
-            aria-expanded={sheet}
-            aria-controls={sheetId}
-            aria-label={`Comments, ${comments.length}`}
-            data-guide-comments-sheet=""
+            className={`ib-btn ib-sm ib-rv-filesbtn${filesSheet ? ' ib-on' : ''}`}
+            aria-expanded={filesSheet}
+            aria-controls={filesSheetId}
+            aria-label={`Files, ${tree.files.length}`}
+            onClick={() => {
+              setFilesSheet(!filesSheet);
+              setPanelOpen(false);
+            }}
+            data-review-files-button=""
           >
-            <Icon name="comment" size={15} />
-            {comments.length}
+            <FileTreeMark />
+            {tree.files.length}
           </button>
         )}
+        <button
+          type="button"
+          ref={sheetButtonRef}
+          className={`ib-btn ib-sm ib-vcomments${panelOpen ? ' ib-on' : ''}`}
+          onClick={() => {
+            setPanelOpen(!panelOpen);
+            setFilesSheet(false);
+          }}
+          onKeyDown={onSheetKey}
+          aria-expanded={panelOpen}
+          aria-controls={sheetId}
+          aria-label={`Comments, ${comments.length}`}
+          data-guide-comments-sheet=""
+        >
+          <Icon name="comment" size={15} />
+          {comments.length}
+        </button>
         {!readOnly && snapshot && postPull ? (
           <PostEnding
             pull={postPull}
@@ -358,27 +835,41 @@ export function ReviewPane({ thread, message, onBack, onClose, onSent }: ReviewP
                   }
                 : null
             }
-            comments={comments}
+            comments={commentsForPost}
             anchor="guide"
+            {...(pullDiff ? { headSha: pullDiff.head } : {})}
             busy={sending || route.open}
             picked={picked}
             onPick={pick}
+            onWent={forgetWent}
             onPosted={(result) => {
               setMoved(null);
+              forgetWent(result.posted);
               setPosted({ label: result.label, url: result.url, action: result.action });
+              onPosted?.();
             }}
             onMoved={() => {
               setMoved('reading');
               setReread((n) => n + 1);
             }}
           />
+        ) : !readOnly && snapshot && verdict ? (
+          <span className="ib-rv-decide" data-review-decision="">
+            <DecisionControl spec={spec} handlers={handlers} busy={sending || route.open} isLoading={sending} labelBreakpoint="md" drafts={notes} onDraftsChange={changeNotes} />
+          </span>
         ) : (
+          // No verdict to give: the comments ride the next Send, from the thread's reply box.
+          // A PR's review waits for the pull list: Post may take this place (no Write the reply flashing first).
           !readOnly &&
-          verdict &&
-          snapshot && (
-            <span className="ib-rv-decide" data-review-decision="">
-              <DecisionControl spec={spec} handlers={handlers} busy={sending || route.open} isLoading={sending} labelBreakpoint="md" drafts={notes} onDraftsChange={changeNotes} />
-            </span>
+          snapshot &&
+          onWriteReply &&
+          (!postKey || pullsRead) && (
+            <Tip content={rides}>
+              <button type="button" className="ib-btn ib-sm ib-pri" onClick={onWriteReply} aria-label="Write the reply" data-review-write-reply="">
+                <Icon name="reply" size={14} />
+                {phone ? 'Reply' : 'Write the reply'}
+              </button>
+            </Tip>
           )
         )}
         <Tip content="Close">
@@ -388,114 +879,38 @@ export function ReviewPane({ thread, message, onBack, onClose, onSent }: ReviewP
         </Tip>
       </div>
       <div className="ib-rsplit">
-        <nav className="ib-rrail" aria-label="Review">
-          {railModes}
-          {mode === 'walkthrough' ? (
-            <ol className="ib-rv-list" data-review-chapters="">
-              <li>
-                <button type="button" className="ib-rv-row" data-on={current === null ? '' : undefined} onClick={() => toChapter(null)}>
-                  <span className="ib-rv-mark ib-rv-overview" aria-hidden="true">
-                    <Icon name="book" size={13} />
-                  </span>
-                  <span className="ib-rv-t">Overview</span>
-                </button>
-              </li>
-              {chapters.map((chapter, index) => {
-                const done = reviewed[index] ?? snapshot?.guide.reviewed[index] ?? false;
-                const count = chapter.diffs.length;
-                return (
-                  <li key={`${chapter.title}:${index}`}>
-                    <button
-                      type="button"
-                      className="ib-rv-row"
-                      data-on={current === index ? '' : undefined}
-                      onClick={() => toChapter(index)}
-                      aria-label={`Chapter ${index + 1}: ${chapter.title}${done ? ', reviewed' : ''}`}
-                    >
-                      <span className="ib-rv-mark" data-done={done ? '' : undefined} aria-hidden="true">
-                        {done ? <Icon name="check" size={12} /> : index + 1}
-                      </span>
-                      <span className="ib-rv-t">{chapter.title}</span>
-                      <span className="ib-rv-n">{count}</span>
-                    </button>
-                  </li>
-                );
-              })}
-            </ol>
-          ) : (
-            <ul className="ib-rv-list" data-review-files="">
-              {files.map((file) => {
-                const seen = viewedSet.has(file.path);
-                const slash = file.path.lastIndexOf('/');
-                return (
-                  <li key={file.path}>
-                    <button type="button" className="ib-rv-row ib-rv-file" onClick={() => toFile(file.path)} aria-label={`${file.path}${seen ? ', viewed' : ''}`}>
-                      <span className="ib-rv-mark" data-done={seen ? '' : undefined} aria-hidden="true">
-                        {seen ? <Icon name="check" size={12} /> : null}
-                      </span>
-                      <span className="ib-rv-t">
-                        <Tip content={file.path} cut>
-                          <span className="ib-rv-path">
-                            {/* Cut at the start (the box is right to left); the path itself reads left to right, a leading dot included. */}
-                            <bdi dir="ltr">
-                              {slash >= 0 && <span className="ib-rv-dir">{file.path.slice(0, slash + 1)}</span>}
-                              {file.path.slice(slash + 1)}
-                            </bdi>
-                          </span>
-                        </Tip>
-                      </span>
-                      <span className="ib-rv-n">
-                        <span className="ib-add">+{formatCount(file.additions)}</span> <span className="ib-del">-{formatCount(file.deletions)}</span>
-                      </span>
-                    </button>
-                  </li>
-                );
-              })}
-            </ul>
-          )}
-          <div className="ib-rv-progress" aria-live="polite">
-            {mode === 'walkthrough'
-              ? `${reviewedCount} of ${plural(chapters.length, 'chapter')} reviewed`
-              : `${viewed.filter((path) => files.some((file) => file.path === path)).length} of ${plural(files.length, 'file')} viewed`}
-          </div>
-        </nav>
+        {showTree && tree && (
+          <nav
+            className="ib-rrail"
+            id={filesSheetId}
+            ref={railRef}
+            aria-label="Changed files"
+            onKeyDown={(event) => {
+              // Escape closes the phone's sheet before it closes the review (App's handler skips a used Escape).
+              if (event.key === 'Escape' && filesSheet && !event.defaultPrevented) {
+                event.preventDefault();
+                closeFiles();
+              }
+            }}
+            data-review-tree=""
+          >
+            <PanePart loading={<div className="ib-prp-files">{filesHead}</div>}>
+              <PullChangesTreePart.Part
+                files={tree.files}
+                viewed={railViewed}
+                showViewed={!!viewedProp}
+                comments={comments}
+                activePath={treeActive}
+                head={filesHead}
+                onSelect={pickFile}
+                handleRef={changesTree}
+              />
+            </PanePart>
+          </nav>
+        )}
+        {phone && <ThreadPullTitleRow state={pullDetails} />}
+        <ThreadPullDetailsPanel state={pullDetails} phone={phone} inDiff={(path) => files.some((file) => file.path === path)} onFile={toFile} />
         <div className="ib-gbody" ref={bodyRef}>
-          {phone && (
-            // A phone has no rail: its switch, and the chapters or files as a native list to jump to.
-            <div className="ib-rv-phonebar" data-review-phonebar="">
-              {railModes}
-              <select
-                className="ib-rv-jump"
-                aria-label={mode === 'walkthrough' ? 'Go to a chapter' : 'Go to a file'}
-                value=""
-                onChange={(event) => {
-                  const value = event.target.value;
-                  if (mode === 'walkthrough') toChapter(value === 'overview' ? null : Number(value));
-                  else if (value) toFile(value);
-                }}
-              >
-                <option value="" disabled>
-                  {mode === 'walkthrough' ? `Chapters · ${reviewedCount} of ${chapters.length} reviewed` : `Files · ${plural(files.length, 'file')}`}
-                </option>
-                {mode === 'walkthrough' ? (
-                  <>
-                    <option value="overview">Overview</option>
-                    {chapters.map((chapter, index) => (
-                      <option key={`${chapter.title}:${index}`} value={String(index)}>
-                        {`${index + 1}. ${chapter.title}${(reviewed[index] ?? snapshot?.guide.reviewed[index]) ? ' ✓' : ''}`}
-                      </option>
-                    ))}
-                  </>
-                ) : (
-                  files.map((file) => (
-                    <option key={file.path} value={file.path}>
-                      {`${file.path}${viewedSet.has(file.path) ? ' ✓' : ''}`}
-                    </option>
-                  ))
-                )}
-              </select>
-            </div>
-          )}
           {moved && (
             <p className="ib-prr-note" role="status" data-review-pull-moved={moved}>
               {moved === 'reading'
@@ -538,9 +953,10 @@ export function ReviewPane({ thread, message, onBack, onClose, onSent }: ReviewP
               )}
             </div>
           )}
-          {(saveError || sendError) && (
-            <div className="ib-error ib-gerror" role="alert">
-              {sendError ?? saveError}
+          {held.view(sendError ?? saveError, (text) => <div className="ib-error ib-gerror" role="alert">{text}</div>, 'ib-rv-held')}
+          {heldLine && viewedProp && (
+            <div className="ib-rv-held" data-review-held="">
+              <OutboxStateLine line={heldLine} machine={viewedMachine as Pick<MachineView, 'state'> | null} />
             </div>
           )}
           {error ? (
@@ -548,41 +964,65 @@ export function ReviewPane({ thread, message, onBack, onClose, onSent }: ReviewP
               {error}
             </div>
           ) : snapshot ? (
-            <Suspense fallback={null}>
+            // The reader is a chunk loaded on first use: one that cannot arrive says so here (ReaderPart).
+            <div ref={contentRef}>
+            <ReaderPart diff={snapshot.review.rawPatch} images={images}>
+              <ReviewKeysHere diff={snapshot.review.rawPatch} viewed={!!viewedProp} />
+              <OpenInCodeSpans scope={{ thread: thread.thread_id, message: message.id }} on={codeReview}>
+              <ContextNotesProvider api={noteRows.api}>
               <GuideReader
-                snapshot={snapshot}
+                lineFeedbackTools={message.guide && !isReview ? FieldVoice : null}
+                snapshot={readerSnapshot!}
                 reviewed={reviewed}
                 onReviewedChange={changeReviewed}
+                chapterTicks={!walkthrough}
                 comments={readerComments}
                 mode={mode}
                 reveal={reveal}
                 viewed={viewedProp}
+                fileContents={fileContents}
+                {...(codeReview ? { fileOpenIn } : {})}
+                {...(selectionActions ? { selectionActions } : {})}
+                {...(chapterDiagrams ? {} : { chapterDiagramsFolded: true })}
+                renderHeadActions={renderHeadActions}
+                highlight={highlight}
+                threadHeading
+                signComments={isReview}
+                hostDiffControls
+                {...(collapseAll ? { collapseAll } : {})}
+                {...(noteRows.anchors.length > 0 ? { contextNotes: noteRows.anchors, renderContextNote: noteRows.renderContextNote } : {})}
               />
-            </Suspense>
+              </ContextNotesProvider>
+              </OpenInCodeSpans>
+            </ReaderPart>
+            </div>
           ) : null}
         </div>
         <div
           className="ib-apanel ib-gpanel"
           id={sheetId}
           onKeyDown={onSheetKey}
-          role={folded ? 'region' : undefined}
-          aria-label={folded ? 'Comments' : undefined}
+          role="region"
+          aria-label="Comments"
           data-guide-comments={comments.length}
+          data-review-panel={panelOpen ? 'open' : 'closed'}
         >
-          {folded && (
+          {panelOpen && (
             <div className="ib-sheet-h">
               <b>Comments</b>
               <span className="ib-mut">{comments.length}</span>
               <span className="ib-sp" />
-              <button type="button" className="ib-iconbtn" onClick={closeSheet} aria-label="Close the comments">
+              <button ref={sheetCloseRef} type="button" className="ib-iconbtn" onClick={closeSheet} aria-label="Close the comments">
                 <Icon name="x" />
               </button>
             </div>
           )}
           <AnnotationPanel
+            title="Comments"
             emptyHint={readOnly ? undefined : 'Click a line number, drag across lines, or select code to comment'}
             isOpen
-            presentation={folded ? 'embedded' : undefined}
+            // The panel's own head (title, count, close) is above: the list draws as embedded at every width.
+            presentation="embedded"
             annotations={NO_ANNOTATIONS}
             blocks={NO_BLOCKS}
             codeAnnotations={comments}
@@ -601,8 +1041,14 @@ export function ReviewPane({ thread, message, onBack, onClose, onSent }: ReviewP
             width="100%"
             readOnly={readOnly}
           />
+          {rides && (
+            <p className="ib-gstrip" data-review-rides="">
+              {rides}
+            </p>
+          )}
         </div>
       </div>
     </section>
+    </CommentPictures>
   );
 }
