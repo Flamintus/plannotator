@@ -27,6 +27,9 @@ import {
 import { createFakeAgents, type FakeAgents } from "../../tests/helpers/fake-agents";
 import { createAgentEnvironmentFor } from "./inbox-agents";
 import { startInboxServer, type InboxServer } from "./inbox";
+import { commentSendSkillOffered } from "./inbox-comment-send-delivery";
+import { inboxSkillEntries } from "./inbox-skills";
+import { inboxSkillFilter } from "../ui/components/inbox-thread/field/skillFilter";
 
 const roots: string[] = [];
 const restores: (() => void)[] = [];
@@ -370,4 +373,13 @@ test("off: a send written while it was on waits untouched: nothing hands it, not
   await call(client, "read_thread", { thread_id: sent.thread_id, agent_session: A.agent_session });
   expect(off.store.commentSend(alone!.id)!.read_at ?? null).toBeNull();
   expect((await post(off, `/api/inbox/messages/${alone!.id}/send-now`, { serverSession: off.serverSession })).status).toBe(409);
+});
+
+test("a comment send's skills are the window composer's, /canvas aside: the server's copy of ui's inboxSkillFilter", () => {
+  // Every built-in (Code review and Routines on) and a person's own skill.
+  const catalog = inboxSkillEntries({ codeReview: true, routines: true }, () => [{ name: "deploy", root: "claude", dir: "/skills/deploy" }] as never);
+  for (const reviewed of [false, true]) {
+    expect(catalog.filter(commentSendSkillOffered(reviewed)).map((entry) => `${entry.root}/${entry.name}`)).toEqual(catalog.filter(inboxSkillFilter(reviewed, false)).map((entry) => `${entry.root}/${entry.name}`));
+  }
+  expect(catalog.filter(commentSendSkillOffered(false)).length).toBeLessThan(catalog.filter(commentSendSkillOffered(true)).length);
 });
