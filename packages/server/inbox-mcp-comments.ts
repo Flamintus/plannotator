@@ -216,10 +216,16 @@ export function planCommentReplies(
 }
 
 /** What goes only with a message: refused on a send of replies alone, before anything is written. */
-export function checkCommentRepliesAlone(planned: readonly unknown[], input: { attachments?: readonly string[]; supersedes?: readonly string[]; done?: readonly string[] }): void {
+export function checkCommentRepliesAlone(
+  planned: readonly unknown[],
+  input: { attachments?: readonly string[]; supersedes?: readonly string[]; done?: readonly string[]; answered_in_reply?: readonly unknown[]; pulls?: readonly string[]; priority?: boolean; branch?: unknown },
+): void {
   if (planned.length === 0) throw new InboxError("validation_error", "body: write the message, or send comment_replies alone.", { field: "body" });
-  for (const field of ["attachments", "supersedes", "done"] as const) {
+  for (const field of ["attachments", "supersedes", "done", "answered_in_reply", "pulls"] as const) {
     if (input[field]?.length) throw new InboxError("validation_error", `${field}: goes with a message; write a body.`, { field });
+  }
+  for (const field of ["priority", "branch"] as const) {
+    if (input[field] !== undefined) throw new InboxError("validation_error", `${field}: goes with a message; write a body.`, { field });
   }
 }
 

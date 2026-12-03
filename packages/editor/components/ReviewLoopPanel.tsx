@@ -30,7 +30,7 @@
  */
 import React, { useCallback, useMemo } from 'react';
 import type { TextPassage } from '@plannotator/core/passage';
-import type { ReviewThreadNode, ReviewReplyNode } from '@plannotator/core/review-threads';
+import type { ReviewThreadNode, ReviewReplyNode } from '@plannotator/core/review-loop-threads';
 import { CommentListMeta } from '@plannotator/ui/components/inbox-thread/CommentListMeta';
 import { SENT_STATUS_WORDS, SentThreads, useSentThreadsView } from '@plannotator/ui/components/inbox-thread/SentThreads';
 import { placeThreads, sentThreadsFromView, type SentReplyRow, type SentThreadRecord } from '@plannotator/ui/components/inbox-thread/sentCommentsTree';

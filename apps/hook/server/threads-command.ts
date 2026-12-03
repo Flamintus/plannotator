@@ -20,7 +20,7 @@
  */
 
 import { inboxAgentName } from "@plannotator/core/inbox-types";
-import { reviewAnchorPlace, reviewThreadViewText, type ReviewAnchor } from "@plannotator/core/review-threads";
+import { reviewAnchorPlace, reviewThreadViewText, type ReviewAnchor } from "@plannotator/core/review-loop-threads";
 import {
   ReviewJournalError,
   anchorReviewComment,

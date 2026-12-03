@@ -3,7 +3,7 @@
  * disk, by target, as crit keeps a review in its `review.json`: the person's
  * comments, replies and sub-threads, their resolutions, the sends that carry
  * them to the agent session, and the agent's replies under them by id. The
- * rules that read it are packages/core/review-threads.ts.
+ * rules that read it are packages/core/review-loop-threads.ts.
  *
  * - One folder per review under the data directory,
  *   `reviews/<key>/journal.jsonl`. The key comes from the target alone
@@ -53,7 +53,7 @@ import {
   type ReviewSend,
   type ReviewSendMode,
   type ReviewThreadView,
-} from "@plannotator/core/review-threads";
+} from "@plannotator/core/review-loop-threads";
 import { passageOffset } from "@plannotator/core/passage";
 
 /** What a review is on, which names its journal. */

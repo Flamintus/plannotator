@@ -4,7 +4,7 @@ import { annotationOf, recordQuote, recordTag } from '../attachments';
 import { plural } from '../format';
 import { Icon } from '../icons';
 import { useConfigValue } from '@plannotator/ui/config';
-import { isCommentSubmitKey } from '@plannotator/ui/utils/commentSubmitKey';
+import { isCommentSubmitKey, isImeCompositionKey } from '@plannotator/ui/utils/commentSubmitKey';
 
 /** The list is open, at this comment (null: from the top). The thread holds it: a highlight opens the list too. */
 export interface CommentsListAt {
@@ -125,7 +125,7 @@ export function AnnotationsList({
       focusHere.current = !!popRef.current?.contains(event.target as Node);
     };
     const onKey = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape') return;
+      if (event.key !== 'Escape' || isImeCompositionKey(event)) return;
       event.stopPropagation();
       if (editingRef.current) {
         editingRef.current = null;
@@ -185,10 +185,12 @@ export function AnnotationsList({
   const name = (record: InboxAnnotationRecord) =>
     record.message
       ? (messageName?.(record) ?? 'Message')
-      : record.guide
-        ? record.guide.scope === 'general'
-          ? record.guide.title
-          : record.path
+      : record.live
+        ? `${record.live.url.replace(/^https?:\/\//, '').replace(/\/$/, '')}${record.live.page_url ?? ''} (live)`
+        : record.guide
+          ? record.guide.scope === 'general'
+            ? record.guide.title
+            : record.path
         : (attachments.find((a) => a.id === record.attachment_id) ?? attachments.find((a) => a.path === record.path))?.name ?? record.path;
 
   const run = async (work: () => Promise<void>) => {

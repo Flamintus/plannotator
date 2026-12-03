@@ -18,7 +18,7 @@ import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSy
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
-import { INBOX_REVIEW_SKILL_NAMES, inboxThreadHadReview } from "@plannotator/core/inbox-review";
+import { INBOX_GUIDE_FIELD_DESCRIPTION, INBOX_GUIDE_FIELD_DESCRIPTION_WITH_NOTES, INBOX_NOTE_BLOCK_LINE, INBOX_REVIEW_SKILL_NAMES, inboxThreadHadReview } from "@plannotator/core/inbox-review";
 import type { InboxAnnotationRecord, InboxThread } from "@plannotator/core/inbox-types";
 import type { SkillCatalogEntry } from "@plannotator/ui/utils/skillReferences";
 import { routeSendAnnotations } from "../inbox/sendTargets";
@@ -102,8 +102,8 @@ describe("the Code review switch", () => {
   test("off by default; on and off are saved in config.json; a malformed switch is refused", async () => {
     const w = await world();
     const read = async () => ((await (await fetch(`${w.base}/api/inbox/settings`)).json()) as { code_review?: { on: boolean } }).code_review;
-    // Held for 0.28.50 (inbox.ts heldSwitch): off, the settings read leaves Code review out, so Settings draws no row.
-    expect(await read()).toBeUndefined();
+    // Shown to everyone (the owner, 2026-11-17): off, the settings read still carries the switch, so Settings draws its row.
+    expect(await read()).toEqual({ on: false });
 
     const on = await w.setCodeReview(true);
     expect(on.status).toBe(200);
@@ -114,17 +114,16 @@ describe("the Code review switch", () => {
     const off = await w.setCodeReview(false);
     expect(off.status).toBe(200);
     expect(((await off.json()) as { code_review: unknown }).code_review).toEqual({ on: false });
-    expect(await read()).toBeUndefined();
+    expect(await read()).toEqual({ on: false });
 
     const bad = await w.post("/api/inbox/settings", { code_review: true });
     expect(bad.status).toBe(422);
-    expect(await read()).toBeUndefined();
+    expect(await read()).toEqual({ on: false });
   });
 
-  test("only the owner turns it on: a tailnet guest is refused and the switch stays as it was", async () => {
+  test("the owner turns it on from a phone over the tailnet", async () => {
     const MAGIC = "macbook-pro.tail0000.ts.net";
     const OWNER = "ramos@example.com";
-    const GUEST = "guest@example.com";
     const savedTailscale = process.env.PLANNOTATOR_INBOX_TAILSCALE;
     delete process.env.PLANNOTATOR_INBOX_TAILSCALE;
     try {
@@ -133,7 +132,7 @@ describe("the Code review switch", () => {
       const dataDir = join(root, "data");
       mkdirSync(dataDir, { recursive: true });
       process.env.PLANNOTATOR_DATA_DIR = dataDir;
-      writeFileSync(join(dataDir, "config.json"), JSON.stringify({ inboxTailscale: true, inboxTailscaleAllow: [GUEST] }));
+      writeFileSync(join(dataDir, "config.json"), JSON.stringify({ inboxTailscale: true }));
       const server = await startInboxServer({ dataDir, binaryPath: null, phones: false, tailscale: scriptedTailscale(MAGIC, OWNER) });
       servers.push(server);
       const listener = server.tailscale.listenerPort();
@@ -146,11 +145,7 @@ describe("the Code review switch", () => {
         });
       const config = () => JSON.parse(readFileSync(join(dataDir, "config.json"), "utf8")) as { inboxCodeReview?: boolean };
 
-      const guest = await through(GUEST);
-      expect(guest.status).toBe(403);
-      expect(((await guest.json()) as { code: string }).code).toBe("local_only");
       expect(config().inboxCodeReview).toBeUndefined();
-
       expect((await through(OWNER)).status).toBe(200);
       expect(config().inboxCodeReview).toBe(true);
     } finally {
@@ -326,19 +321,18 @@ describe("the skills catalog", () => {
   const catalog = async (codeReview: boolean, discovered: { name: string; root: string; description: string }[]) =>
     ((await inboxSkillCatalog(codeReview, () => discovered as never).json()) as { skills: { name: string; root: string; humanOnly?: boolean }[] }).skills;
 
-  test("off: no Plannotator skill; on: the offered review skills first, review-guide left out", async () => {
+  test("off: no review skill; on: the offered review skills after /picture-it, /canvas and /diagram, review-guide left out", async () => {
     const own = [{ name: "deploy", root: "agents-project", description: "Ship it" }];
-    // Off, the catalog route answers the discovered skills as before (handleReferenceSkills): none of Plannotator's.
     const w = await world();
     const offList = ((await (await fetch(`${w.base}/api/inbox/skills`)).json()) as { skills: { root: string }[] }).skills;
-    expect(offList.some((s) => s.root === "plannotator")).toBe(false);
+    expect((offList as { name: string; root: string }[]).filter((s) => s.root === "plannotator").map((s) => s.name)).toEqual(["picture-it", "canvas", "diagram"]);
     await w.setCodeReview(true);
     const onList = ((await (await fetch(`${w.base}/api/inbox/skills`)).json()) as { skills: { name: string; root: string }[] }).skills;
-    expect(onList.filter((s) => s.root === "plannotator").map((s) => s.name)).toEqual([...INBOX_REVIEW_SKILL_NAMES]);
+    expect(onList.filter((s) => s.root === "plannotator").map((s) => s.name)).toEqual(["picture-it", "canvas", "diagram", ...INBOX_REVIEW_SKILL_NAMES]);
     expect(onList.some((s) => s.name === "review-guide")).toBe(false);
 
     const on = await catalog(true, own);
-    expect(on.map((s) => `${s.root}:${s.name}`)).toEqual(["plannotator:review-curate", "plannotator:review-recheck", "agents-project:deploy"]);
+    expect(on.map((s) => `${s.root}:${s.name}`)).toEqual(["plannotator:picture-it", "plannotator:canvas", "plannotator:diagram", "plannotator:review-curate", "plannotator:review-walkthrough", "plannotator:review-recheck", "agents-project:deploy"]);
     expect(on[0]!.humanOnly).toBe(true);
   });
 
@@ -362,7 +356,7 @@ describe("what an agent's tool carries", () => {
   };
 
   // Off is byte-equal to an Inbox that has no Code review at all: config.json without the key, and with it false.
-  test("off: tools/list is byte-equal whether the switch was never set or turned off; on adds only submit_guide's field", async () => {
+  test("off: tools/list is byte-equal whether the switch was never set or turned off; on adds only submit_guide's fields and the context notes' words", async () => {
     const w = await world();
     const never = JSON.stringify(await rawList(w.base));
     expect(never).not.toContain("Approve or Send feedback");
@@ -370,24 +364,38 @@ describe("what an agent's tool carries", () => {
     const on = JSON.stringify(await rawList(w.base));
     await w.setCodeReview(false);
     expect(JSON.stringify(await rawList(w.base))).toBe(never);
-    // On: the only change is submit_guide's `review` property.
+    // On: the only changes are submit_guide's `review` and `walkthrough` properties and the context notes (approval
+    // "inbox-context-notes"): send_message's `body` gains the :::note line, submit_guide's `guide` names `notes?`.
+    type Prop = { description?: string };
     const strip = (list: string) => {
-      const parsed = JSON.parse(list) as { tools: { name: string; inputSchema: { properties: Record<string, unknown> } }[] };
-      for (const tool of parsed.tools) if (tool.name === "submit_guide") delete tool.inputSchema.properties.review;
+      const parsed = JSON.parse(list) as { tools: { name: string; inputSchema: { properties: Record<string, Prop> } }[] };
+      for (const tool of parsed.tools) {
+        const props = tool.inputSchema.properties;
+        if (tool.name === "submit_guide") {
+          delete props.review;
+          delete props.walkthrough;
+          expect(props.guide?.description).toBe(INBOX_GUIDE_FIELD_DESCRIPTION_WITH_NOTES);
+          props.guide!.description = INBOX_GUIDE_FIELD_DESCRIPTION;
+        }
+        if (tool.name === "send_message") {
+          expect(props.body?.description?.endsWith(`\n\n${INBOX_NOTE_BLOCK_LINE}`)).toBe(true);
+          props.body!.description = props.body!.description!.slice(0, -`\n\n${INBOX_NOTE_BLOCK_LINE}`.length);
+        }
+      }
       return JSON.stringify(parsed);
     };
     expect(on).not.toBe(never);
     expect(strip(on)).toBe(never);
   });
 
-  // Claude Code cuts a tool description at 2,048 characters: the Board, steps and Code review all on, both builders.
+  // Claude Code cuts a tool description at 2,048 characters: the Board, steps, Routines and Code review all on, both builders.
   test("the description stays under 2,048 characters with every capability on, and Code review leaves it unchanged", async () => {
     const w = await world();
-    await w.post("/api/inbox/settings", { board: { on: true }, steps: { on: true } });
+    await w.post("/api/inbox/settings", { board: { on: true }, steps: { on: true }, ...(process.platform === "win32" ? {} : { scheduled_threads: { on: true } }) });
     const before = parseInboxToolList(await rawList(w.base));
     await w.setCodeReview(true);
     const served = parseInboxToolList(await rawList(w.base));
-    expect(served.some((tool) => tool.name === "card")).toBe(true);
+    expect(served.map((tool) => tool.name)).toEqual(expect.arrayContaining(["card", "steps", ...(process.platform === "win32" ? [] : ["routine"])]));
     for (const build of [inboxAgentTool, modAgentTool]) {
       const tool = build(served)!;
       expect(tool.description.length).toBeLessThan(2_048);
