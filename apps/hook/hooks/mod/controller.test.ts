@@ -1839,6 +1839,62 @@ describe('the review loop: reply, threads, and last\'s next messages', () => {
     expect(host.runs.some((run) => run.argv[3] === 'plannotator-cleanup' && run.argv[4] === dir)).toBe(true)
   })
 
+  // The review of the phase 2 merge: Claude Code dropped the first decision's turn (the person stopped the session), and
+  // the person reopened the review and decided again before typing. The rearm took the second decision's file with
+  // the first's, and the reopen stopped the bridge until the first went in.
+  test('a reopen while a reopenable decision waits to go in: the bridge keeps polling, and the next decision is not lost', async () => {
+    const host = fakeHost()
+    serveOnLaunch(host)
+    const held = { value: true }
+    host.submit = async (text) => {
+      if (held.value) throw new PromptDropped('plugin input is held')
+      host.submits.push(text)
+    }
+    let reopenSend: unknown = null
+    let polls = 0
+    let closing = false
+    host.onFetch = (url) => {
+      if (url.endsWith('/api/ai/bridge/poll')) {
+        polls += 1
+        const commands = reopenSend ? [reopenSend] : []
+        reopenSend = null
+        return { status: 200, ok: true, text: JSON.stringify({ commands, ...(closing ? { closing: true } : {}) }) }
+      }
+      return { status: 404, ok: false, text: '' }
+    }
+    const mod = new PlannotatorMod(host, LOOP_SESSION)
+    await mod.runCommand('annotate', 'a.md')
+    const [call] = launches(host)
+    for (let tick = 0; tick < 3; tick += 1) await host.tick()
+    decide(host, call!, { surface: 'annotate', decision: 'annotated', message: '# Markdown Annotations\n\nfix it', noop: false, annotationCount: 1, reopenable: true })
+    for (let tick = 0; tick < 3; tick += 1) await host.tick()
+    expect(host.submits).toEqual([])
+
+    // The person reopens it: the bridge still polls while the first decision waits.
+    reopenSend = { type: 'send', sendId: 'reopen-1', text: 'The person reopened this review after ending it.', mode: 'reopen', round: 2, comments: 0 }
+    for (let tick = 0; tick < 3; tick += 1) await host.tick()
+    const polled = polls
+    for (let tick = 0; tick < 3; tick += 1) await host.tick()
+    expect(polls).toBeGreaterThan(polled)
+
+    // They decide again (the CLI writes the same file), then type in Claude Code: both decisions go in, in order.
+    decide(host, call!, { surface: 'annotate', decision: 'annotated', message: '# Markdown Annotations\n\nand this', noop: false, annotationCount: 1, reopenable: true })
+    await host.tick()
+    held.value = false
+    mod.onPromptEntered({ text: 'carry on', fromUs: false, originKind: 'composer' })
+    await mod.onTurnStart('turn-1', 'carry on')
+    for (let tick = 0; tick < 6 && host.submits.length < 3; tick += 1) await host.tick()
+    // Its server closes, so the bridge's loop ends with the test.
+    closing = true
+    await host.tick()
+    expect(host.submits.map((text) => text.split('\n')[0])).toEqual([
+      'Plannotator: a.md (pn-ababab) — Feedback · 1 comment.',
+      'Plannotator: a.md (pn-ababab) — Reopened. The person reopened this review after ending it.',
+      'Plannotator: a.md (pn-ababab) — Feedback · 1 comment.',
+    ])
+    expect(host.submits[2]).toContain('and this')
+  })
+
   test('a code review has no comment threads: reply is refused without asking its server', async () => {
     const host = fakeHost()
     serveOnLaunch(host)

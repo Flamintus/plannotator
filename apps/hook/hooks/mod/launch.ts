@@ -117,6 +117,8 @@ export const LAUNCH_FILES = {
 /** The claim directory `claimArgv` makes, and the file in it naming the claimant. */
 export const SETTLED_DIR = 'settled'
 export const SETTLED_BY = 'settled/by'
+/** A reopenable review's decision, taken under its claim (`takeResultArgv`). */
+export const SETTLED_RESULT = 'settled/result.json'
 
 export function fileIn(dir: string, name: keyof typeof LAUNCH_FILES): string {
   return `${dir}/${LAUNCH_FILES[name]}`
@@ -309,7 +311,7 @@ export function cleanupArgv(dir: string): string[] {
     [
       'dir=$1; shift',
       'for f in "$@"; do rm -f "$dir/$f"; done',
-      `if [ ! -e "$dir/${LAUNCH_FILES.overflow}" ]; then rm -f "$dir/${SETTLED_BY}" "$dir/${SETTLED_DIR}/delivered" "$dir/${SETTLED_DIR}/reported"; rmdir "$dir/${SETTLED_DIR}" 2>/dev/null; rmdir "$dir" 2>/dev/null; fi`,
+      `if [ ! -e "$dir/${LAUNCH_FILES.overflow}" ]; then rm -f "$dir/${SETTLED_BY}" "$dir/${SETTLED_RESULT}" "$dir/${SETTLED_DIR}/delivered" "$dir/${SETTLED_DIR}/reported"; rmdir "$dir/${SETTLED_DIR}" 2>/dev/null; rmdir "$dir" 2>/dev/null; fi`,
       'exit 0',
     ].join('\n'),
     'plannotator-cleanup',
@@ -318,12 +320,21 @@ export function cleanupArgv(dir: string): string[] {
 }
 
 /**
+ * A reopenable review's decision, claimed: its record moves under the claim
+ * (`settled/result.json`), so the next decision, which the CLI writes to the
+ * same file while this one waits to go in, is never taken with it.
+ */
+export function takeResultArgv(dir: string): string[] {
+  return ['/bin/sh', '-c', `mv -f "$1/${LAUNCH_FILES.result}" "$1/${SETTLED_RESULT}"`, 'plannotator-take-result', dir]
+}
+
+/**
  * A decision delivered for a review its tab may reopen (the review loop): its
- * record goes, then its claim, so the review's next decision is claimed afresh
- * (in that order: a process that sees the claim gone sees no decision left).
+ * claim goes, with the record taken under it, so the review's next decision
+ * is claimed afresh.
  */
 export function rearmArgv(dir: string): string[] {
-  return ['/bin/sh', '-c', `rm -f "$1/${LAUNCH_FILES.result}" && rm -rf "$1/${SETTLED_DIR}"`, 'plannotator-rearm', dir]
+  return ['/bin/sh', '-c', `rm -rf "$1/${SETTLED_DIR}"`, 'plannotator-rearm', dir]
 }
 
 /** Exit codes of `CLAIM_SCRIPT`. */
@@ -378,7 +389,7 @@ export const PRUNE_SCRIPT = [
   '  if [ ! -e "$d/stdin" ]; then echo "$d"; continue; fi',
   `  if [ -e "$d/${SETTLED_DIR}" ]; then`,
   // Delivered, reported, or a claim on a server that stopped without a decision.
-  `    if [ -e "$d/${SETTLED_DIR}/delivered" ] || [ -e "$d/${SETTLED_DIR}/reported" ] || { [ ! -e "$d/result.json" ] && [ ! -e "$d/exit" ]; }; then echo "$d"; continue; fi`,
+  `    if [ -e "$d/${SETTLED_DIR}/delivered" ] || [ -e "$d/${SETTLED_DIR}/reported" ] || { [ ! -e "$d/result.json" ] && [ ! -e "$d/${SETTLED_RESULT}" ] && [ ! -e "$d/exit" ]; }; then echo "$d"; continue; fi`,
   // Claimed and maybe never delivered: kept until its session reports it, or it expires.
   '    [ "$mode" = expired ] || continue',
   '  fi',

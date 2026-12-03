@@ -22,6 +22,7 @@ import {
   claimArgv,
   cleanupArgv,
   rearmArgv,
+  takeResultArgv,
   stopArgv,
   STOP_EXIT,
   cliArgvFor,
@@ -46,6 +47,7 @@ import {
   recentAssistantTexts,
   SETTLED_BY,
   SETTLED_DIR,
+  SETTLED_RESULT,
   subjectFor,
   subjectFromServerTarget,
   wordsOf,
@@ -290,6 +292,7 @@ function recordOf(launch: LiveLaunch): LaunchRecord {
     checking: _checking,
     messagePushed: _messagePushed,
     sendStates: _sendStates,
+    keptWatched: _keptWatched,
     ...record
   } = launch
   return record
@@ -327,6 +330,11 @@ interface LiveLaunch extends LaunchRecord {
   messagePushed?: string
   /** The review loop: what became of each send this process took for the review, across bridge loops. */
   sendStates?: Map<string, 'received' | 'delivered'>
+  /**
+   * The review loop: the decision being settled leaves the review watched (its tab may reopen it). The bridge keeps
+   * polling while it goes in, whatever a `reopen` does to `ended` meanwhile; cleared once rearmed.
+   */
+  keptWatched?: boolean
 }
 
 interface WatcherLease {
@@ -675,7 +683,9 @@ export class PlannotatorMod {
     if (await this.host.exists(`${dir}/${SETTLED_REPORTED}`)) return 'done'
     if (!(await this.host.exists(fileIn(dir, 'stdin')))) return 'done'
     let decision: string | null = null
-    if (await this.host.exists(fileIn(dir, 'result'))) decision = fileIn(dir, 'result')
+    // A reopenable review's decision is taken under its claim (`takeResultArgv`); a newer one may wait in `result.json`.
+    if (await this.host.exists(`${dir}/${SETTLED_RESULT}`)) decision = `${dir}/${SETTLED_RESULT}`
+    else if (await this.host.exists(fileIn(dir, 'result'))) decision = fileIn(dir, 'result')
     else if ((await this.host.readFile(fileIn(dir, 'exit')).catch(() => '')).trim() === '0') decision = fileIn(dir, 'stdout')
     // A claim on a server that stopped without a decision: nothing was lost.
     if (!decision) return 'done'
@@ -1808,11 +1818,21 @@ export class PlannotatorMod {
       }
     }
     if (await this.host.exists(resultPath)) {
-      const record = parseHostResult(await this.host.readFile(resultPath))
+      let record = parseHostResult(await this.host.readFile(resultPath))
       if (record) {
         // Before the claim: the bridge keeps polling while it is delivered, so the review stays reopenable.
-        if (this.reopens(record)) launch.ended = true
+        if (this.reopens(record)) launch.ended = launch.keptWatched = true
         if (!(await this.claimSettlement(launch))) return
+        if (launch.keptWatched) {
+          // Its record moves under the claim: the next decision, written to the same file meanwhile, stays for the rearm.
+          await this.host.run(takeResultArgv(launch.dir), { timeoutMs: 5_000 }).catch(() => undefined)
+          record = parseHostResult(await this.host.readFile(`${launch.dir}/${SETTLED_RESULT}`).catch(() => ''))
+          if (!record) {
+            // Not moved: the next tick tries again (this instance's claim wins again).
+            launch.settling = false
+            return
+          }
+        }
         this.host.debug(`result ${launch.id}: ${record.surface} ${record.decision}${record.noop ? ' (no-op)' : ''}${launch.ended ? ' (reopenable)' : ''}`)
         // Claude closed it from another process on this session: nothing to deliver.
         if (record.closedBy === 'agent') {
@@ -1990,7 +2010,7 @@ export class PlannotatorMod {
     const stored = recordOf(launch)
     this.awaitingIdle.set(launch.id, stored)
     // The review loop: a review its tab may reopen stays watched (its bridge, its next decision).
-    const reopenable = launch.ended === true && this.reopens(record)
+    const reopenable = launch.keptWatched === true && this.reopens(record)
     if (reopenable) this.refreshStatus()
     else await this.forget(launch)
     await this.host
@@ -2022,10 +2042,10 @@ export class PlannotatorMod {
     // Ended while a dropped decision waited for input: the claim stays undelivered, and a restore reports it.
     if (!delivered) return
     if (reopenable) {
-      // Ready for its next decision: the record and the claim go, so the next one is claimed afresh.
+      // Ready for its next decision: the claim goes, with the record taken under it, so the next one is claimed afresh.
       await this.host.run(rearmArgv(launch.dir), { timeoutMs: 5_000 }).catch(() => undefined)
       this.awaitingIdle.delete(launch.id)
-      launch.settling = false
+      launch.settling = launch.keptWatched = false
       await this.persist()
       return
     }
@@ -2100,7 +2120,7 @@ export class PlannotatorMod {
       token: launch.bridgeToken,
       turns: this.turns,
       isLive: () =>
-        !this.disposed && this.launches.get(launch.id) === launch && (!launch.settling || launch.ended === true) && !launch.closedByAgent && launch.leader,
+        !this.disposed && this.launches.get(launch.id) === launch && (!launch.settling || launch.keptWatched === true) && !launch.closedByAgent && launch.leader,
       // The review loop: this server's sends become turns of this session.
       ...(reviewLoop
         ? { sends: { toolReply: reviewLoop.toolReply, deliver: (command: BridgeSendCommand) => this.deliverSend(launch, command), states: (launch.sendStates ??= new Map()) } }
