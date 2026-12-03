@@ -88,16 +88,21 @@ function hostName(host: string | null | undefined): string {
 /** A word that starts with `/` or `$`, the only way a text names a skill: no catalog is read without one. */
 const SKILL_TRIGGER_RE = /(^|[\s(])[$/][A-Za-z0-9]/;
 
+/**
+ * What a comment may match, as the window's composer: a copy of ui's `inboxSkillFilter`
+ * (components/inbox-thread/field/skillFilter.ts), never /canvas here; /review-recheck only once reviewed. The server
+ * cannot import ui: change both together (inbox-comment-send-delivery.test.ts holds them equal).
+ */
+export function commentSendSkillOffered(reviewed: boolean): (entry: SkillCatalogEntry) => boolean {
+  return (entry) => entry.root !== INBOX_BUILTIN_SKILL_ROOT || (entry.name !== CANVAS_SKILL.name && (reviewed || inboxReviewSkill(entry.name)?.afterReview !== true));
+}
+
 function skillsBlock(context: InboxCommentSendDeliveryContext, texts: readonly string[], reviewed: boolean): string {
   const written = texts.filter((text) => text.trim() !== "" && SKILL_TRIGGER_RE.test(text));
   if (written.length === 0) return "";
   let catalog: SkillCatalogEntry[];
   try {
-    // What a comment may match, as the window's composer: a copy of ui's `inboxSkillFilter` (components/inbox-thread/field/skillFilter.ts),
-    // never /canvas here; /review-recheck only once reviewed. The server cannot import ui: change both together.
-    catalog = context.skillCatalog().filter(
-      (entry) => entry.root !== INBOX_BUILTIN_SKILL_ROOT || (entry.name !== CANVAS_SKILL.name && (reviewed || inboxReviewSkill(entry.name)?.afterReview !== true)),
-    );
+    catalog = context.skillCatalog().filter(commentSendSkillOffered(reviewed));
   } catch {
     return "";
   }
