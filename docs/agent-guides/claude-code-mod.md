@@ -579,7 +579,9 @@ undelivered launch whose decision is still on disk: while its claimant's lease
 is fresh it waits; once the lease is released or 60 s stale
 (`UNDELIVERED_AFTER_MS`) it logs once, with a toast, "A decision for <subject>
 arrived but wasn't delivered — it's saved in <dir>/result.json" (`stdout` for an
-older CLI) and writes `settled/reported`, so it is said once.
+older CLI; `settled/result.json` for a reopenable review, followed by ", and a
+later one in <dir>/result.json" when the person decided again meanwhile) and
+writes `settled/reported`, so it is said once.
 `cleanupArgv` removes `stdin` first and keeps `settled/` while `feedback.md`
 keeps the directory, so a claim made after cleanup started loses.
 `persist` keeps this session's records it does not know (the other process
