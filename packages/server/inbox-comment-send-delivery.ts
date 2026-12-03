@@ -216,6 +216,9 @@ function listedSends(store: InboxStore, threadId: string | null, value: unknown)
  * wake): a message's delivery (`recordDelivery`, which also settles the
  * sends its words carry), or the comment send's; and every send of the
  * command's list (`sends`). Refused for an item that is not this session's.
+ * A send's marks for `standsFor`, the other sessions the connection stands
+ * for (the sessions it continues), settle with it: a send to the session it
+ * continues that tags it went in once.
  */
 export function recordWakeDelivery(
   store: InboxStore,
@@ -224,19 +227,24 @@ export function recordWakeDelivery(
   sends: unknown,
   /** Sent comments are on: a message's delivery also settles the sends its words carry. */
   commentSends: boolean,
+  standsFor: readonly string[] = [],
 ): { delivery: unknown } {
+  const settle = (ids: string[]) => {
+    for (const session of standsFor) if (session !== by.session) store.recordCommentSendsDelivery(ids, { host: by.host, session });
+    return store.recordCommentSendsDelivery(ids, by);
+  };
   if (!isInboxCommentSendId(id)) {
     // The sends the command named went in with it, whatever the message's own answer.
     try {
       return { delivery: store.recordDelivery(id, { ...by, commentSends }).delivery };
     } finally {
-      store.recordCommentSendsDelivery(listedSends(store, store.message(id)?.thread_id ?? null, sends), by);
+      settle(listedSends(store, store.message(id)?.thread_id ?? null, sends));
     }
   }
   const send = store.commentSend(id);
   if (!send) throw new InboxError("message_not_found", `No comment send ${id}.`);
   if (!inboxCommentSendMark(send, by.session)) throw new InboxError("validation_error", "session: this comment send goes to another session.", { field: "session" });
-  const done = store.recordCommentSendsDelivery([id, ...listedSends(store, send.thread_id, sends)], by);
+  const done = settle([id, ...listedSends(store, send.thread_id, sends)]);
   return { delivery: inboxCommentSendMark(done.find((next) => next.id === id)!, by.session)?.delivery };
 }
 
