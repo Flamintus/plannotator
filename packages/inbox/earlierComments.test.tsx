@@ -175,6 +175,12 @@ describe('the comments button', () => {
     expect(button().getAttribute('aria-label')).toBe('Comments, 1, 1 earlier');
   });
 
+  test.skipIf(!hasDom)('a sent comment not drawn as a card here (another version of the file) still counts as earlier', async () => {
+    const onSent = { ...EARLIER, version: 'sent' } as InboxAnnotationRecord;
+    await render(<Pane sent={[onSent]} earlier={[onSent]} />);
+    expect(button().getAttribute('aria-label')).toBe('Comments, 1 earlier');
+  });
+
   test.skipIf(!hasDom)('phone: a muted "3" with no current comments, otherwise today\'s number alone', async () => {
     const three = [EARLIER, { ...EARLIER, id: 'b' }, { ...EARLIER, id: 'c' }];
     await render(<Pane phone earlier={three} />);
